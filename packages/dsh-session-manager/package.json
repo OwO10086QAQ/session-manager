@@ -1,0 +1,32 @@
+{
+  "name": "dsh-session-manager",
+  "version": "0.1.0",
+  "description": "让获得授权的主会话向其他主会话派活、接收回执，并管理会话；默认无工具、无提示词。",
+  "private": true,
+  "type": "module",
+  "main": "./lib/index.js",
+  "bin": {
+    "dsh-session-manager-access": "./lib/access-cli.js"
+  },
+  "exports": {
+    ".": "./lib/index.js",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "lib/index.js",
+    "lib/access-cli.js",
+    "cordis.patch.yml",
+    "dsh.plugin.json"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "engines": {
+    "dsh": ">=0.3.0-rc.5"
+  },
+  "scripts": {
+    "build": "node ../../scripts/build.mjs"
+  }
+}

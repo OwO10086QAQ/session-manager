@@ -1,0 +1,956 @@
+import { randomUUID } from 'node:crypto'
+import { basename } from 'node:path'
+import { Ledger, defaultLedgerPath } from '../../core/src/ledger.js'
+
+export const name = 'dsh-session-manager'
+export const inject = [
+  'agents', 'tools', 'sessionQuery', 'sessionController', 'workspaceRegistry',
+  'agentPresets', 'permissionPresets', 'agentDefaultModel',
+]
+
+const SANDBOX_RANK = { 'read-only': 0, 'workspace-write': 1, 'danger-full-access': 2 }
+const APPROVAL_RANK = { ask: 0, never: 1 }
+const ACTIVE_REQUEST = new Set(['queued', 'anchored', 'accepted'])
+const DONE_REQUEST = new Set(['completed', 'delivered', 'stopped', 'failed', 'unreachable', 'needs_user', 'unsupported'])
+const TASK_NAMES = ['session_task']
+const MANAGE_NAMES = ['session_task', 'session_manage']
+const MAX_REPLY = 12000
+const DEFAULT_WAIT_MS = 120000
+
+function fail(reason) {
+  return { status: 'failed', reason }
+}
+
+function errorText(error) {
+  const text = String(error?.message ?? error ?? '未知错误')
+  return text.length > 400 ? text.slice(0, 400) + '…' : text
+}
+
+function asText(value) {
+  return typeof value === 'string' ? value : ''
+}
+
+function norm(value) {
+  return asText(value).trim().toLowerCase()
+}
+
+function sessionKey(id) {
+  const raw = String(id)
+  return raw.startsWith('dsh:') ? raw : 'dsh:' + raw
+}
+
+function rawIdOf(key) {
+  return key.startsWith('dsh:') ? key.slice(4) : key
+}
+
+function sameSet(a, b) {
+  if (!a || !b || a.size !== b.size) return false
+  for (const value of a) if (!b.has(value)) return false
+  return true
+}
+
+function isMainAgent(agent) {
+  const origin = agent?.session?.header?.origin
+  return origin !== 'subagent' && origin !== 'side'
+}
+
+function waitTimeoutMs() {
+  const raw = Number(process.env.DSH_SESSION_MANAGER_WAIT_MS)
+  if (!Number.isFinite(raw) || raw < 0) return DEFAULT_WAIT_MS
+  return Math.min(raw, 10 * 60 * 1000)
+}
+
+function isPlainObject(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+}
+
+function extraFields(args, allowed) {
+  return Object.keys(args).filter(key => !allowed.includes(key))
+}
+
+function clipReply(reply) {
+  const text = asText(reply)
+  if (text.length <= MAX_REPLY) return { text, truncated: false }
+  return {
+    text: text.slice(0, MAX_REPLY) + '\n\n（回执已截断：原文 ' + text.length + ' 字符。可凭 request_id 请目标会话分段再发。）',
+    truncated: true,
+  }
+}
+
+function publicCandidate(record) {
+  return {
+    id: record.id,
+    title: record.title || '（未命名）',
+    workspace: record.workspace || '',
+    runtime: 'dsh',
+    live: record.live,
+    archived: record.archived,
+  }
+}
+
+function publicSession(record, access) {
+  return {
+    id: record.id,
+    title: record.title || '（未命名）',
+    runtime: 'dsh',
+    workspace: record.workspace || '',
+    live: record.live,
+    running: record.running,
+    archived: record.archived,
+    access: access || 'none',
+  }
+}
+
+function publicRequest(request) {
+  return {
+    request_id: request.id,
+    status: request.status,
+    from: request.from,
+    from_title: request.fromTitle,
+    to: request.to,
+    created_at: request.createdAt,
+    reason: request.reason || undefined,
+  }
+}
+
+export function apply(ctx) {
+  const ledger = new Ledger({ path: defaultLedgerPath(process.env) })
+  const visible = new WeakMap()
+  const toolMap = new Map()
+  const waiters = new Map()
+  const currentTurns = new Map()
+  const lastText = new Map()
+  let disposed = false
+  let eventQueue = Promise.resolve()
+  let syncPromise = null
+  let syncQueued = false
+
+  function logWarn(message, error) {
+    try {
+      if (typeof ctx.logger?.warn === 'function') {
+        if (error === undefined) ctx.logger.warn(message)
+        else ctx.logger.warn(message, error)
+      }
+    } catch {}
+  }
+
+  async function titleOf(rawId) {
+    try {
+      const title = await ctx.sessionQuery.readTitle(rawId)
+      return typeof title === 'string' ? title.trim() : ''
+    } catch {
+      return ''
+    }
+  }
+
+  async function getMainRecords() {
+    const workspaces = (await ctx.workspaceRegistry.list()) || []
+    const archived = new Set(ctx.workspaceRegistry.archivedSessionIds || [])
+    const workspaceBySession = new Map()
+    for (const workspace of workspaces) {
+      for (const sid of workspace.sessionIds || []) workspaceBySession.set(String(sid), workspace)
+    }
+    const records = []
+    const rawRecords = await ctx.sessionQuery.listSessions()
+    for (const raw of rawRecords) {
+      const header = raw.header || {}
+      if (header.origin === 'subagent' || header.origin === 'side') continue
+      const sid = String(header.id)
+      const agent = ctx.agents.get(sid)
+      const workspace = workspaceBySession.get(sid)
+        || workspaces.find(item => item.path === header.cwd)
+      const title = await titleOf(sid)
+      records.push({
+        rawId: sid,
+        id: sessionKey(sid),
+        title,
+        cwd: header.cwd || '',
+        runtime: 'dsh',
+        workspaceId: workspace?.id ? String(workspace.id) : '',
+        workspace: workspace?.title || (header.cwd ? basename(header.cwd) : ''),
+        workspacePath: workspace?.path || header.cwd || '',
+        live: Boolean(raw.live || agent),
+        running: agent?.status === 'running',
+        archived: archived.has(sid),
+      })
+    }
+    return records
+  }
+
+  function workspaceMatches(record, query) {
+    const q = norm(query)
+    if (!q) return true
+    return [record.workspaceId, record.workspace, record.workspacePath, record.cwd, basename(record.workspacePath || '')]
+      .some(value => norm(value).includes(q))
+  }
+
+  async function resolveTarget({ to, workspace }) {
+    if (typeof to !== 'string' || !to.trim()) return { ok: false, out: fail('缺少 to：请给目标主会话的稳定 ID 或唯一标题。') }
+    const ref = to.trim()
+    if (ref.startsWith('claude:')) {
+      return { ok: false, out: { status: 'unsupported', reason: '当前 profile 尚未安装 Claude Code 适配器；现在只能管理 DSH 主会话。' } }
+    }
+    let rows = await getMainRecords()
+    if (workspace !== undefined) rows = rows.filter(record => workspaceMatches(record, workspace))
+    let hit = rows.find(record => record.id === ref || record.rawId === ref)
+    if (!hit) {
+      const q = norm(ref)
+      let hits = rows.filter(record => norm(record.title) === q)
+      if (hits.length === 0) hits = rows.filter(record => record.title && norm(record.title).includes(q))
+      if (hits.length === 0) {
+        return { ok: false, out: { status: 'unreachable', reason: '没有找到匹配的主会话：' + ref } }
+      }
+      if (hits.length > 1) {
+        return {
+          ok: false,
+          out: {
+            status: 'needs_user',
+            reason: '目标标题匹配多个主会话，需要更明确的稳定 ID 或 workspace 限定；没有发送任何消息。',
+            candidates: hits.slice(0, 8).map(publicCandidate),
+            total_matches: hits.length,
+          },
+        }
+      }
+      hit = hits[0]
+    }
+    return { ok: true, record: hit }
+  }
+
+  async function resolveWorkspaceForCreate(workspaceArg, agent) {
+    const workspaces = (await ctx.workspaceRegistry.list()) || []
+    if (workspaceArg !== undefined) {
+      if (typeof workspaceArg !== 'string' || !workspaceArg.trim()) return { ok: false, out: fail('workspace 必须是非空的工作区名或路径。') }
+      const q = norm(workspaceArg)
+      const hits = workspaces.filter(workspace =>
+        norm(workspace.id) === q
+        || norm(workspace.path) === q
+        || norm(workspace.title) === q
+        || norm(workspace.path).includes(q)
+        || norm(workspace.title).includes(q))
+      if (hits.length === 0) {
+        return {
+          ok: false,
+          out: { status: 'unreachable', reason: '没有找到工作区：' + workspaceArg, candidates: workspaces.map(w => ({ id: String(w.id), title: w.title, path: w.path })) },
+        }
+      }
+      if (hits.length > 1) {
+        return { ok: false, out: { status: 'needs_user', reason: '工作区名匹配多个目录，请改用完整路径或工作区 ID。', candidates: hits.map(w => ({ id: String(w.id), title: w.title, path: w.path })) } }
+      }
+      return { ok: true, workspace: hits[0] }
+    }
+    const sid = String(agent.session.id)
+    const chosen = workspaces.find(w => (w.sessionIds || []).map(String).includes(sid))
+      || workspaces.find(w => w.path === agent.session.header?.cwd)
+    if (!chosen) return { ok: false, out: { status: 'needs_user', reason: '无法确定调用者当前工作区；请传 workspace（工作区名或路径）。' } }
+    return { ok: true, workspace: chosen }
+  }
+
+  function permissionWithin(callerSpec, requestedSpec) {
+    if (!callerSpec || !requestedSpec) return false
+    const callerSandbox = SANDBOX_RANK[callerSpec.sandbox]
+    const requestedSandbox = SANDBOX_RANK[requestedSpec.sandbox]
+    const callerApproval = APPROVAL_RANK[callerSpec.approval]
+    const requestedApproval = APPROVAL_RANK[requestedSpec.approval]
+    if (callerSandbox === undefined || requestedSandbox === undefined || callerApproval === undefined || requestedApproval === undefined) return false
+    return requestedSandbox <= callerSandbox && requestedApproval <= callerApproval
+  }
+
+  function safeJson(value) {
+    return JSON.stringify(value)
+  }
+
+  async function sendReceipt(request, status, reply, reason) {
+    const originAgent = ctx.agents.get(rawIdOf(request.from))
+    if (!originAgent || !isMainAgent(originAgent)) return false
+    const toTitle = request.toTitle || '（未命名目标）'
+    let text = '【跨会话回执 · 宿主自动投递，不是新的用户请求】\n'
+      + 'request_id: ' + request.id + '\n'
+      + '来自: ' + toTitle + ' (' + request.to + ')\n'
+      + '状态: ' + status + '\n'
+    if (status === 'completed') {
+      const clipped = clipReply(reply)
+      text += clipped.truncated ? '\n最终答复（已截断）:\n' + clipped.text : '\n最终答复:\n' + (clipped.text || '（目标完成了这一轮，但没有文字答复。）')
+    } else {
+      text += '\n' + (reason ? '原因: ' + reason + '\n' : '') + '这个请求没有可用的最终答复，不会自动重试。'
+    }
+    const message = {
+      id: randomUUID(),
+      role: 'user',
+      content: [{ type: 'text', text }],
+      source: {
+        kind: 'session-manager', form: 'relay', purpose: 'receipt', requestId: request.id,
+        fromSessionId: request.to, fromTitle: toTitle,
+      },
+    }
+    try {
+      await originAgent.followup(message)
+      await ledger.updateRequest(request.id, { receiptSentAt: Date.now() })
+      return true
+    } catch (error) {
+      logWarn('session-manager: 无法投递回执 ' + request.id, error)
+      return false
+    }
+  }
+
+  function waitOutcome(id, timeoutMs, signal) {
+    return new Promise(resolve => {
+      let settled = false
+      let timer
+      const onAbort = () => finish({ kind: 'aborted' })
+      const finish = outcome => {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        waiters.delete(id)
+        try { signal?.removeEventListener('abort', onAbort) } catch {}
+        resolve(outcome)
+      }
+      const waiter = { resolve: finish }
+      waiters.set(id, waiter)
+      timer = setTimeout(() => finish({ kind: 'timeout' }), timeoutMs)
+      if (signal?.aborted) finish({ kind: 'aborted' })
+      else signal?.addEventListener?.('abort', onAbort, { once: true })
+    })
+  }
+
+  async function deliverRequest({ agent, target, message, expectReply, signal }) {
+    const actorKey = sessionKey(agent.session.id)
+    const currentLevel = await ledger.levelOf(actorKey)
+    if (currentLevel !== 'contact' && currentLevel !== 'manage') {
+      return fail('当前会话没有「联络」或「管理」授权，未发送。')
+    }
+    const targetAgent = ctx.agents.get(target.rawId)
+    if (!targetAgent) return { status: 'unreachable', reason: '目标当前没有活进程，未发送。', to: target.id }
+    if (target.archived) return { status: 'unreachable', reason: '目标已归档；归档会话不接新任务。', to: target.id }
+    const fromTitle = (await titleOf(agent.session.id)) || '（未命名发起会话）'
+    const requestId = 'req-' + randomUUID()
+    await ledger.createRequest({
+      id: requestId,
+      from: actorKey,
+      fromTitle,
+      to: target.id,
+      toTitle: target.title || '（未命名目标会话）',
+      expectReply,
+    })
+    const text = '【跨会话请求 · 来自另一个主会话】\n'
+      + 'request_id: ' + requestId + '\n'
+      + '来自: ' + fromTitle + ' (' + actorKey + ')\n'
+      + '说明: 这不是当前用户的发言，是另一个主会话发来的请求；完成后由宿主把最终答复回传。\n'
+      + '---\n' + message
+    const relay = {
+      id: randomUUID(), role: 'user', content: [{ type: 'text', text }],
+      source: {
+        kind: 'session-manager', form: 'relay', purpose: 'request', requestId,
+        fromSessionId: actorKey, fromTitle,
+      },
+    }
+    try {
+      await targetAgent.followup(relay)
+    } catch (error) {
+      await ledger.updateRequest(requestId, { status: 'failed', finishedAt: Date.now(), reason: '投递失败：' + errorText(error) })
+      return fail('投递失败：' + errorText(error))
+    }
+    if (!expectReply) {
+      await ledger.updateRequest(requestId, { status: 'delivered', finishedAt: Date.now() })
+      return { status: 'delivered', request_id: requestId, to: target.id }
+    }
+    const outcome = await waitOutcome(requestId, waitTimeoutMs(), signal)
+    if (outcome.kind === 'timeout') {
+      await ledger.updateRequest(requestId, { status: 'accepted' }, { ifStatusIn: ['queued', 'anchored'] })
+      return {
+        status: 'accepted', request_id: requestId, to: target.id,
+        note: '目标还在处理；不用轮询，完成后宿主会给发起会话投递一次回执。',
+      }
+    }
+    if (outcome.kind === 'aborted') {
+      await ledger.updateRequest(requestId, { status: 'accepted' }, { ifStatusIn: ['queued', 'anchored'] })
+      return { status: 'accepted', request_id: requestId, to: target.id, note: '等待被中断；请求仍会继续，完成后宿主会投递回执。' }
+    }
+    return { status: outcome.status, request_id: requestId, to: target.id, ...(outcome.status === 'completed' ? { reply: outcome.reply } : {}), ...(outcome.reason ? { reason: outcome.reason } : {}) }
+  }
+
+  function latestTurn(session) {
+    try {
+      const events = session.snapshotEvents ? session.snapshotEvents() : []
+      for (let i = events.length - 1; i >= 0; i -= 1) {
+        if (events[i].type === 'turn/start' && events[i].data?.turn !== undefined) return events[i].data.turn
+      }
+    } catch {}
+    return undefined
+  }
+
+  function textBlocks(message) {
+    const blocks = Array.isArray(message?.content) ? message.content : []
+    return blocks
+      .filter(block => block && block.type === 'text' && typeof block.text === 'string')
+      .map(block => block.text)
+      .join('\n')
+      .trim()
+  }
+
+  async function onSessionEvent(session, event) {
+    if (disposed) return
+    const sid = String(session.id)
+    const key = sessionKey(sid)
+    if (event.type === 'turn/start') {
+      currentTurns.set(sid, event.data?.turn)
+      return
+    }
+    if (event.type === 'user/message') {
+      const source = event.data?.source
+      if (source?.kind === 'session-manager' && source.purpose === 'request') {
+        const request = await ledger.getRequest(source.requestId)
+        if (!request || request.to !== key) return
+        if (!ACTIVE_REQUEST.has(request.status)) return
+        let turn = currentTurns.get(sid)
+        if (turn === undefined) turn = latestTurn(session)
+        if (turn === undefined) return
+        currentTurns.set(sid, turn)
+        if (request.status === 'queued' || request.anchorTurn !== turn) {
+          await ledger.updateRequest(request.id, { status: request.status === 'queued' ? 'anchored' : request.status, anchorTurn: turn })
+        }
+      }
+      return
+    }
+    if (event.type === 'assistant/message') {
+      const turn = event.data?.turn ?? currentTurns.get(sid)
+      const text = textBlocks(event.data?.message)
+      if (turn !== undefined && text) lastText.set(sid + '\0' + String(turn), text)
+      return
+    }
+    if (event.type !== 'turn/end') return
+    const turn = event.data?.turn ?? currentTurns.get(sid)
+    const reason = event.data?.reason || {}
+    let status = 'failed'
+    let summary = null
+    if (reason.kind === 'completed') status = 'completed'
+    else if (reason.kind === 'aborted') { status = 'stopped'; summary = '目标当前轮被停止' }
+    else if (reason.kind === 'blocked') summary = '目标轮次被阻止'
+    else if (reason.kind === 'error') summary = '目标执行出错' + (reason.error?.message ? '：' + String(reason.error.message).slice(0, 240) : '')
+    else if (reason.kind === 'max-tokens') summary = '目标达到最大输出长度'
+    else if (reason.kind === 'interrupted') summary = '目标轮次被中断'
+    else if (reason.kind === 'forked') summary = '目标轮次在分叉处结束'
+    else summary = '目标轮次未正常完成（' + asText(reason.kind || 'unknown') + '）'
+    const requests = (await ledger.listRequests()).filter(request =>
+      request.to === key && request.anchorTurn === turn && (request.status === 'anchored' || request.status === 'accepted'))
+    const reply = status === 'completed' ? (lastText.get(sid + '\0' + String(turn)) || '') : undefined
+    for (const request of requests) {
+      const updated = await ledger.updateRequest(request.id, {
+        status, finishedAt: Date.now(), reason: summary,
+      }, { ifStatusIn: ['anchored', 'accepted'] })
+      if (!updated.changed) continue
+      const waiter = waiters.get(request.id)
+      if (waiter) {
+        waiters.delete(request.id)
+        waiter.resolve({ kind: 'done', status, reply, reason: summary })
+      } else {
+        await sendReceipt(updated.request || request, status, reply, summary)
+      }
+    }
+    currentTurns.delete(sid)
+    for (const mapKey of [...lastText.keys()]) {
+      if (mapKey.startsWith(sid + '\0') && mapKey.endsWith('\0' + String(turn))) lastText.delete(mapKey)
+    }
+  }
+
+  async function syncAll() {
+    if (disposed) return
+    if (syncPromise) {
+      syncQueued = true
+      return syncPromise
+    }
+    syncPromise = (async () => {
+      do {
+        syncQueued = false
+        const levels = await ledger.levels()
+        let changed = false
+        for (const agent of ctx.agents.list()) {
+          const sid = String(agent.session?.id)
+          const level = isMainAgent(agent) ? (levels.get(sessionKey(sid)) || 'none') : 'none'
+          const names = level === 'manage' ? MANAGE_NAMES : level === 'contact' ? TASK_NAMES : []
+          const next = new Set(names)
+          const prev = visible.get(agent)
+          if (!sameSet(prev, next)) {
+            visible.set(agent, next)
+            changed = true
+          }
+        }
+        if (changed) {
+          try { ctx.emit('tools/change') } catch (error) { logWarn('session-manager: tools/change', error) }
+        }
+      } while (syncQueued && !disposed)
+    })().catch(error => logWarn('session-manager: 同步工具可见性失败', error)).finally(() => { syncPromise = null })
+    return syncPromise
+  }
+
+  async function authorized(exec, minimum) {
+    const agent = exec?.agent
+    if (!agent || !agent.session?.id) return { error: fail('没有可识别的调用会话。') }
+    if (!isMainAgent(agent)) return { error: fail('只有主会话可以使用会话管理；子 Agent 不继承此授权。') }
+    const actorKey = sessionKey(agent.session.id)
+    const level = await ledger.levelOf(actorKey)
+    const ok = minimum === 'manage' ? level === 'manage' : (level === 'contact' || level === 'manage')
+    if (!ok) {
+      return { error: fail('当前会话没有' + (minimum === 'manage' ? '「管理」' : '「联络」或「管理」') + '授权。需要用户授权，或由有效管理会话转授。') }
+    }
+    return { agent, actorKey, level }
+  }
+
+  async function taskHandler(args, exec) {
+    const auth = await authorized(exec, 'contact')
+    if (auth.error) return auth.error
+    if (!isPlainObject(args)) return fail('参数必须是对象。')
+    const extra = extraFields(args, ['to', 'message', 'expect_reply', 'workspace'])
+    if (extra.length) return fail('不认识的字段：' + extra.join(', '))
+    if (typeof args.to !== 'string' || !args.to.trim()) return fail('缺少 to：目标主会话的稳定 ID 或唯一标题。')
+    if (typeof args.message !== 'string' || !args.message.trim()) return fail('缺少 message：要请目标做的具体事情或要告知的消息。')
+    if (args.expect_reply !== undefined && typeof args.expect_reply !== 'boolean') return fail('expect_reply 必须是 true 或 false。')
+    if (args.workspace !== undefined && typeof args.workspace !== 'string') return fail('workspace 必须是工作区名或路径字符串。')
+    const resolved = await resolveTarget({ to: args.to, workspace: args.workspace })
+    if (!resolved.ok) return resolved.out
+    const target = resolved.record
+    if (target.id === auth.actorKey) return fail('不能把 session_task 发给自己；请直接执行。')
+    if (target.archived) return { status: 'unreachable', reason: '目标已归档；归档会话不接新任务。', to: target.id }
+    if (!ctx.agents.get(target.rawId)) {
+      return { status: 'unreachable', to: target.id, reason: '目标当前没有活进程。可以先用 session_manage 的 resume 恢复（保留授权），再发任务。' }
+    }
+    return await deliverRequest({ agent: auth.agent, target, message: args.message, expectReply: args.expect_reply !== false, signal: exec.signal })
+  }
+
+  async function manageList(args, auth) {
+    let runtime = args.runtime === undefined ? '' : norm(args.runtime)
+    if (runtime && runtime !== 'dsh' && runtime !== 'all') {
+      return { status: 'unsupported', reason: '当前只能列出 DSH 主会话；尚未接入 runtime ' + String(args.runtime) + '。' }
+    }
+    let records = await getMainRecords()
+    if (!args.include_archived) records = records.filter(record => !record.archived)
+    if (args.workspace !== undefined) records = records.filter(record => workspaceMatches(record, args.workspace))
+    if (args.query !== undefined) {
+      const q = norm(args.query)
+      records = records.filter(record => [record.id, record.title, record.workspace, record.cwd].some(value => norm(value).includes(q)))
+    }
+    const levels = await ledger.levels()
+    const total = records.length
+    const shown = records.slice(0, 50).map(record => publicSession(record, levels.get(record.id)))
+    return {
+      status: 'completed', your_access: auth.level,
+      sessions: shown, total,
+      ...(total > shown.length ? { truncated: true, hint: '只显示前 50 条，请加 query 或 workspace 缩小范围。' } : {}),
+    }
+  }
+
+  async function manageStatus(args) {
+    if (typeof args.to !== 'string' || !args.to.trim()) return fail('缺少 to。')
+    const resolved = await resolveTarget({ to: args.to, workspace: args.workspace })
+    if (!resolved.ok) return resolved.out
+    const record = resolved.record
+    const requests = (await ledger.listRequests()).filter(request => request.to === record.id)
+    const pending = requests.filter(request => ACTIVE_REQUEST.has(request.status)).map(publicRequest)
+    const level = await ledger.levelOf(record.id)
+    return {
+      status: 'completed',
+      session: publicSession(record, level),
+      pending_requests: pending,
+      ...(record.archived ? { note: '目标已归档，不接新任务；可 unarchive 后再用。' } : {}),
+    }
+  }
+
+  async function manageCreate(args, auth, exec) {
+    if (args.runtime !== undefined && String(args.runtime).toLowerCase() !== 'dsh') {
+      return { status: 'unsupported', reason: '当前 profile 只接入 DSH；尚未安装 runtime ' + String(args.runtime) + ' 的适配器。' }
+    }
+    for (const field of ['title', 'mode', 'permission', 'model', 'provider', 'reasoning_effort', 'message', 'workspace']) {
+      if (args[field] !== undefined && typeof args[field] !== 'string') return fail(field + ' 必须是字符串。')
+    }
+    if (args.expect_reply !== undefined && typeof args.expect_reply !== 'boolean') return fail('expect_reply 必须是 true 或 false。')
+    if (args.message !== undefined && !args.message.trim()) return fail('message 不能为空字符串。')
+    const wsRes = await resolveWorkspaceForCreate(args.workspace, auth.agent)
+    if (!wsRes.ok) return wsRes.out
+    const workspace = wsRes.workspace
+
+    let modeId = null
+    if (args.mode !== undefined) {
+      const wanted = args.mode.trim()
+      let presets = []
+      try { presets = await ctx.agentPresets.list() } catch (error) { return fail('读取模式目录失败：' + errorText(error)) }
+      const found = presets.find(preset => preset.id === wanted) || presets.find(preset => preset.name === wanted)
+      if (!found) return { status: 'unsupported', reason: '没有这个 DSH 模式（agent preset）：' + wanted + '。可选：' + presets.filter(p => !p.broken).map(p => p.id).join(', ') }
+      if (found.broken) return { status: 'needs_user', reason: '模式 ' + found.id + ' 当前不可用（broken），不能创建。' }
+      modeId = found.id
+    }
+
+    const names = [...ctx.permissionPresets.names]
+    const defaultPreset = ctx.permissionPresets.defaultPreset
+    const requestedPermission = args.permission === undefined ? defaultPreset : args.permission.trim()
+    if (!names.includes(requestedPermission)) {
+      return fail('没有这个执行权限 preset：' + requestedPermission + '。可选：' + names.join(', '))
+    }
+    const callerPermission = ctx.permissionPresets.current(auth.agent.session)
+    let callerSpec
+    try { callerSpec = ctx.permissionPresets.resolve(callerPermission) } catch {
+      return { status: 'needs_user', reason: '无法确定当前会话的执行权限边界（当前值 ' + callerPermission + '），不能安全创建新会话。' }
+    }
+    let requestedSpec
+    try { requestedSpec = ctx.permissionPresets.resolve(requestedPermission) } catch (error) {
+      return { status: 'needs_user', reason: '无法解析执行权限 ' + requestedPermission + '：' + errorText(error) }
+    }
+    if (!permissionWithin(callerSpec, requestedSpec)) {
+      return {
+        status: 'needs_user',
+        reason: '请求的执行权限（' + requestedPermission + '）高于当前会话自己的执行权限（' + callerPermission + '）；不能借新建会话提权。可以先降低 permission，或由用户调整后重试。',
+        caller_permission: callerPermission, requested_permission: requestedPermission,
+      }
+    }
+
+    const requested = { runtime: 'dsh', workspace: workspace.path }
+    for (const field of ['title', 'mode', 'permission', 'model', 'provider', 'reasoning_effort']) {
+      if (args[field] !== undefined) requested[field] = args[field]
+    }
+    let created
+    try {
+      created = await ctx.sessionController.create({ workspaceId: workspace.id, ...(modeId ? { agentPreset: modeId } : {}) })
+    } catch (error) {
+      return fail('创建会话失败：' + errorText(error))
+    }
+    const sessionId = created?.sessionId
+    if (!sessionId) return { status: 'failed', reason: '宿主创建接口没有返回 sessionId。' }
+    const targetId = sessionKey(sessionId)
+    const rawId = String(sessionId)
+    let createdAgent = ctx.agents.get(rawId)
+    if (!createdAgent) {
+      try {
+        const found = await ctx.sessionController.resolveAgent(rawId)
+        if (found?.agent) createdAgent = found.agent
+      } catch {}
+    }
+    if (!createdAgent) {
+      return { status: 'failed', reason: '会话已创建，但还没有活 Agent，无法继续应用设置。', session_id: targetId, requested }
+    }
+    const actual = { runtime: 'dsh', workspace: workspace.path, workspace_id: String(workspace.id) }
+    try {
+      if (args.permission !== undefined) {
+        ctx.permissionPresets.setPreset({ sessionId: rawId, preset: requestedPermission })
+        const actualPermission = ctx.permissionPresets.current(createdAgent.session)
+        actual.permission = actualPermission
+        if (actualPermission !== requestedPermission) {
+          return { status: 'failed', reason: '执行权限要求 ' + requestedPermission + '，实际为 ' + actualPermission + '。', session_id: targetId, requested, actual }
+        }
+      } else {
+        actual.permission = ctx.permissionPresets.current(createdAgent.session)
+      }
+      if (args.mode !== undefined) {
+        actual.mode = ctx.agentPresets.presetForSession(createdAgent.session) || created.agentPreset || null
+        if (actual.mode !== modeId) {
+          return { status: 'failed', reason: '模式要求 ' + modeId + '，实际为 ' + String(actual.mode) + '。', session_id: targetId, requested, actual }
+        }
+      } else {
+        actual.mode = ctx.agentPresets.presetForSession(createdAgent.session) || created.agentPreset || null
+      }
+      if (args.provider !== undefined || args.model !== undefined || args.reasoning_effort !== undefined) {
+        const base = createdAgent.model?.current?.() || ctx.agentDefaultModel?.currentSelection?.() || {}
+        const provider = args.provider !== undefined ? args.provider.trim() : base.provider
+        const model = args.model !== undefined ? args.model.trim() : base.model
+        if (!provider || !model) return { status: 'failed', reason: '只给出了部分模型选项，且宿主没有可用的默认 provider/model 可补齐；没有应用模型更改。', session_id: targetId, requested, actual }
+        if (args.provider !== undefined && args.model === undefined && base.provider !== provider) {
+          return { status: 'unsupported', reason: '换 provider 时必须同时给 model；没有可以推断的默认模型。', session_id: targetId, requested, actual }
+        }
+        await ctx.sessionController.selectModel({
+          sessionId: rawId, provider, model,
+          ...(args.reasoning_effort !== undefined ? { reasoningEffort: args.reasoning_effort } : {}),
+        })
+      }
+      const selected = createdAgent.model?.current?.() || null
+      if (selected) actual.model = selected.model ? selected.model : undefined
+      if (selected) if (selected.provider) actual.provider = selected.provider
+      if (selected && selected.reasoningEffort !== undefined) actual.reasoning_effort = selected.reasoningEffort
+      if (selected && selected.model === undefined) delete actual.model
+      if (selected && selected.provider === undefined) delete actual.provider
+      if (args.title !== undefined) {
+        const renamed = await ctx.sessionController.rename({ sessionId: rawId, title: args.title.trim() })
+        actual.title = renamed?.title ?? await titleOf(rawId)
+      } else {
+        actual.title = await titleOf(rawId) || null
+      }
+    } catch (error) {
+      return { status: 'failed', reason: '会话已创建，但应用部分设置失败：' + errorText(error), session_id: targetId, requested, actual }
+    }
+
+    const meta = { session_id: targetId, requested, actual }
+    if (args.message !== undefined) {
+      const record = {
+        rawId, id: targetId, title: actual.title || '', runtime: 'dsh',
+        workspace: workspace.title || basename(workspace.path), workspaceId: String(workspace.id),
+        workspacePath: workspace.path, live: true, running: false, archived: false,
+      }
+      const outcome = await deliverRequest({ agent: auth.agent, target: record, message: args.message, expectReply: args.expect_reply !== false, signal: exec.signal })
+      if (outcome.status === 'completed') {
+        const refreshed = await titleOf(rawId)
+        if (refreshed) { actual.title = refreshed; meta.actual = actual }
+      }
+      await syncAll()
+      return { ...meta, ...outcome }
+    }
+    await syncAll()
+    return { status: 'completed', ...meta }
+  }
+
+  async function manageStop(args) {
+    if (typeof args.to !== 'string' || !args.to.trim()) return fail('缺少 to。')
+    const resolved = await resolveTarget({ to: args.to, workspace: args.workspace })
+    if (!resolved.ok) return resolved.out
+    const target = resolved.record
+    const targetAgent = ctx.agents.get(target.rawId)
+    if (!targetAgent) return { status: 'completed', to: target.id, stopped: false, reason: '目标当前没有活进程。' }
+    const requests = (await ledger.listRequests()).filter(request => request.to === target.id && ACTIVE_REQUEST.has(request.status))
+    const runningNow = targetAgent.status === 'running'
+    let stopped = false
+    if (runningNow || requests.length > 0) {
+      try { await targetAgent.cancel({ kind: 'user' }) } catch (error) { return fail('停止目标失败：' + errorText(error)) }
+      stopped = true
+    }
+    const now = Date.now()
+    let stoppedRequests = 0
+    for (const request of requests) {
+      const updated = await ledger.updateRequest(request.id, { status: 'stopped', finishedAt: now, reason: '目标当前轮被停止' }, { ifStatusIn: ['queued', 'anchored', 'accepted'] })
+      if (!updated.changed) continue
+      stoppedRequests += 1
+      const waiter = waiters.get(request.id)
+      if (waiter) {
+        waiters.delete(request.id)
+        waiter.resolve({ kind: 'done', status: 'stopped', reply: undefined, reason: '目标当前轮被停止' })
+      } else {
+        await sendReceipt(updated.request || request, 'stopped', undefined, '目标当前轮被停止')
+      }
+    }
+    return { status: 'completed', to: target.id, stopped, stopped_requests: stoppedRequests, ...(stopped ? {} : { reason: '目标当前没有运行中的轮次或待办请求。' }) }
+  }
+
+  async function manageResume(args) {
+    if (typeof args.to !== 'string' || !args.to.trim()) return fail('缺少 to。')
+    const resolved = await resolveTarget({ to: args.to, workspace: args.workspace })
+    if (!resolved.ok) return resolved.out
+    const target = resolved.record
+    if (target.archived) return { status: 'needs_user', to: target.id, reason: '目标已归档；请先 session_manage action=unarchive，再 resume。' }
+    if (ctx.agents.get(target.rawId) || target.live) return { status: 'failed', to: target.id, reason: '该会话已有活进程（可能有人正在用），不能重复恢复。' }
+    let result
+    try { result = await ctx.sessionController.resolveAgent(target.rawId) } catch (error) { return fail('恢复失败：' + errorText(error)) }
+    if (result?.agent) {
+      await syncAll()
+      return { status: 'completed', to: target.id, resumed: true, note: '已恢复但未发送任何消息；原会话 ID 与授权保留。' }
+    }
+    const code = result?.error?.code || ''
+    const reason = result?.error?.message || code || '宿主没有返回活 Agent'
+    if (code === 'session/agent-busy' || code === 'session/writer-held') return { status: 'needs_user', to: target.id, reason: '会话还被其他活进程持有，不能并发恢复：' + String(reason) }
+    if (code === 'session/not-found') return { status: 'unreachable', to: target.id, reason: '找不到会话：' + String(reason) }
+    return { status: 'failed', to: target.id, reason: '恢复失败：' + String(reason) }
+  }
+
+  async function manageArchive(args, unarchive) {
+    if (typeof args.to !== 'string' || !args.to.trim()) return fail('缺少 to。')
+    const resolved = await resolveTarget({ to: args.to, workspace: args.workspace })
+    if (!resolved.ok) return resolved.out
+    const target = resolved.record
+    if (unarchive) {
+      if (!target.archived) return { status: 'completed', to: target.id, archived: false, note: '目标本来没有归档。' }
+      try { await ctx.workspaceRegistry.unarchiveSession(target.rawId) } catch (error) { return fail('取消归档失败：' + errorText(error)) }
+      return { status: 'completed', to: target.id, archived: false }
+    }
+    if (target.archived) return { status: 'completed', to: target.id, archived: true, note: '目标已归档。' }
+    const pending = (await ledger.listRequests()).filter(request => request.to === target.id && ACTIVE_REQUEST.has(request.status))
+    const targetAgent = ctx.agents.get(target.rawId)
+    if (pending.length > 0 || targetAgent?.status === 'running') {
+      return { status: 'needs_user', to: target.id, reason: '目标有活动或待办请求；不静默停止或归档。请先决定是否 session_manage action=stop。', pending_requests: pending.length }
+    }
+    try { await ctx.workspaceRegistry.archiveSession(target.rawId) } catch (error) {
+      if (error?.name === 'WorkspaceActiveSessionError') {
+        return { status: 'needs_user', to: target.id, reason: '宿主报告目标仍有活动，未归档：' + errorText(error) }
+      }
+      return fail('归档失败：' + errorText(error))
+    }
+    return { status: 'completed', to: target.id, archived: true, note: '归档可逆，不销毁记录，原授权保留。' }
+  }
+
+  async function manageGrant(args, auth) {
+    if (typeof args.to !== 'string' || !args.to.trim()) return fail('缺少 to。')
+    if (args.level !== 'contact' && args.level !== 'manage') return fail('level 必须是 contact 或 manage。')
+    const resolved = await resolveTarget({ to: args.to, workspace: args.workspace })
+    if (!resolved.ok) return resolved.out
+    const target = resolved.record
+    if (target.id === auth.actorKey) return fail('不能给自己授予或改变自己的授权。')
+    try {
+      const result = await ledger.grantBySession({ from: auth.actorKey, to: target.id, level: args.level, sourceSession: auth.actorKey })
+      const grants = await ledger.listGrants({ target: target.id })
+      const grant = grants.find(entry => entry.id === result.grant.id) || null
+      await syncAll()
+      return { status: 'completed', changed: result.changed, target: target.id, level: args.level, grant }
+    } catch (error) {
+      if (error?.code === 'NOT_MANAGER') return fail('只有仍然有效的「管理」会话才能授权。')
+      if (error?.code === 'SELF_GRANT') return fail('不能给自己授予或改变自己的授权。')
+      return fail('授权失败：' + errorText(error))
+    }
+  }
+
+  async function manageRevoke(args, auth) {
+    if (typeof args.to !== 'string' || !args.to.trim()) return fail('缺少 to。')
+    const resolved = await resolveTarget({ to: args.to, workspace: args.workspace })
+    if (!resolved.ok) return resolved.out
+    const target = resolved.record
+    try {
+      const result = await ledger.revokeBySession({ from: auth.actorKey, to: target.id })
+      await syncAll()
+      return { status: 'completed', target: target.id, revoked: result.revoked, note: '只撤回你自己发给该目标的授权；依赖它的转授也随来源失效。用户授权不受影响。' }
+    } catch (error) {
+      if (error?.code === 'NO_GRANT') return fail('你没有由自己发给该目标的生效授权可撤回；用户的授权和其他来源的授权不能由你撤。')
+      return fail('撤回失败：' + errorText(error))
+    }
+  }
+
+  async function manageListAccess(args) {
+    let targetKey
+    if (args.to !== undefined) {
+      const resolved = await resolveTarget({ to: args.to, workspace: args.workspace })
+      if (!resolved.ok) return resolved.out
+      targetKey = resolved.record.id
+    }
+    const grants = await ledger.listGrants({ target: targetKey })
+    const levels = await ledger.levels()
+    if (targetKey !== undefined) return { status: 'completed', target: targetKey, effective_level: levels.get(targetKey) || 'none', grants }
+    return { status: 'completed', grants, effective_levels: Object.fromEntries(levels) }
+  }
+
+  async function manageHandler(args, exec) {
+    const auth = await authorized(exec, 'manage')
+    if (auth.error) return auth.error
+    if (!isPlainObject(args)) return fail('参数必须是对象。')
+    if (typeof args.action !== 'string') return fail('缺少 action。')
+    const action = args.action
+    const allowedByAction = {
+      list: ['action', 'query', 'workspace', 'runtime', 'include_archived'],
+      status: ['action', 'to', 'workspace'],
+      create: ['action', 'runtime', 'workspace', 'title', 'mode', 'permission', 'model', 'provider', 'reasoning_effort', 'message', 'expect_reply'],
+      stop: ['action', 'to', 'workspace'],
+      resume: ['action', 'to', 'workspace'],
+      archive: ['action', 'to', 'workspace'],
+      unarchive: ['action', 'to', 'workspace'],
+      delete: ['action', 'to', 'workspace'],
+      grant: ['action', 'to', 'level', 'workspace'],
+      revoke: ['action', 'to', 'workspace'],
+      list_access: ['action', 'to', 'workspace'],
+    }
+    if (!allowedByAction[action]) return fail('未知 action：' + action + '。可选：' + Object.keys(allowedByAction).join(', '))
+    const extra = extraFields(args, allowedByAction[action])
+    if (extra.length) return fail('action ' + action + ' 不接受的字段：' + extra.join(', '))
+    if (args.workspace !== undefined && typeof args.workspace !== 'string') return fail('workspace 必须是工作区名或路径字符串。')
+    if (args.action === 'delete') {
+      return { status: 'unsupported', reason: '当前 DSH 宿主没有已确认的官方删除会话接口；本插件不删除会话文件、索引或日志。归档是另一个可逆动作。' }
+    }
+    switch (action) {
+      case 'list': return await manageList(args, auth)
+      case 'status': return await manageStatus(args)
+      case 'create': return await manageCreate(args, auth, exec)
+      case 'stop': return await manageStop(args)
+      case 'resume': return await manageResume(args)
+      case 'archive': return await manageArchive(args, false)
+      case 'unarchive': return await manageArchive(args, true)
+      case 'grant': return await manageGrant(args, auth)
+      case 'revoke': return await manageRevoke(args, auth)
+      case 'list_access': return await manageListAccess(args)
+      default: return fail('未知 action。')
+    }
+  }
+
+  const outputShape = {
+    schema: { type: 'object', properties: { status: { type: 'string' } }, required: ['status'], additionalProperties: true },
+    render(_args, value) { return [{ type: 'text', text: safeJson(value) }] },
+  }
+
+  const sessionTask = {
+    name: 'session_task',
+    description: '向另一个 DSH 主会话发一条具体请求或告知（可跨工作区）。to 用稳定 ID 或唯一标题；结果模糊会返回 candidates 且不发送。expect_reply 默认 true：会等本轮结束的最终答复；超时返回 accepted 和 request_id，不用轮询或重发，宿主会送一次可见回执。expect_reply=false 投递成功即 delivered。',
+    parameters: {
+      type: 'object',
+      properties: {
+        to: { type: 'string', description: '目标主会话的稳定 ID（如 dsh:...）或唯一标题。' },
+        message: { type: 'string', description: '要请目标做的具体事情或要告知的消息。' },
+        expect_reply: { type: 'boolean', description: '是否等待目标的最终答复；默认 true。' },
+        workspace: { type: 'string', description: '可选：用工作区名或路径缩小按标题匹配的范围。' },
+      },
+      required: ['to', 'message'],
+      additionalProperties: false,
+    },
+    output: outputShape,
+    execute: async (args, exec) => {
+      try { return await taskHandler(args, exec) } catch (error) { logWarn('session-manager: session_task 失败', error); return fail(errorText(error)) }
+    },
+  }
+
+  const sessionManage = {
+    name: 'session_manage',
+    description: '管理已授权给你的 DSH 主会话；一次只做一个 action。list 可按 query/workspace/runtime 查主会话（include_archived 可含归档）；status(to)；create 一次给 workspace、title、mode、permission、model、provider、reasoning_effort，并可附 message 发首条请求；stop 只停当前这一轮；resume 恢复没有活进程的会话；archive/unarchive；delete 当前不支持；grant(to,level=contact|manage)、revoke(to) 只动自己发出的授权、list_access。不能改已有会话的设置。',
+    parameters: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['list', 'status', 'create', 'stop', 'resume', 'archive', 'unarchive', 'delete', 'grant', 'revoke', 'list_access'] },
+        to: { type: 'string', description: '目标主会话的稳定 ID 或唯一标题（大多数 action 必填）。' },
+        workspace: { type: 'string', description: '工作区名或路径：按标题匹配目标时作限定；list 时作筛选；create 时指定新会话所在工作区。' },
+        query: { type: 'string', description: 'list：按标题、ID 或工作区筛选的子串。' },
+        runtime: { type: 'string', description: 'list/create：dsh；其他 runtime 未接入时返回 unsupported。' },
+        include_archived: { type: 'boolean', description: 'list：是否也列出已归档会话。' },
+        title: { type: 'string', description: 'create：新会话标题。' },
+        mode: { type: 'string', description: 'create：DSH 的 agent preset / 模式 id。' },
+        permission: { type: 'string', description: 'create：执行权限 preset；不能高于调用者自己的执行权限。' },
+        model: { type: 'string', description: 'create：新会话模型。' },
+        provider: { type: 'string', description: 'create：模型 provider（换 provider 时需同时给 model）。' },
+        reasoning_effort: { type: 'string', description: 'create：推理等级。' },
+        message: { type: 'string', description: 'create：创建后立即发一条首条请求（可选）。' },
+        expect_reply: { type: 'boolean', description: 'create 的 message 是否等最终答复；默认 true。' },
+        level: { type: 'string', enum: ['contact', 'manage'], description: 'grant：转授的档位，不能超过自己。' },
+      },
+      required: ['action'],
+      additionalProperties: false,
+    },
+    output: outputShape,
+    execute: async (args, exec) => {
+      try { return await manageHandler(args, exec) } catch (error) { logWarn('session-manager: session_manage 失败', error); return fail(errorText(error)) }
+    },
+  }
+
+  toolMap.set(sessionTask.name, sessionTask)
+  toolMap.set(sessionManage.name, sessionManage)
+
+  const registry = {
+    get(toolNameArg, scope) {
+      if (scope === undefined) return toolMap.get(toolNameArg)
+      const names = visible.get(scope)
+      return names?.has(toolNameArg) ? toolMap.get(toolNameArg) : undefined
+    },
+    getAll(scope) {
+      if (scope === undefined) return [...toolMap.values()]
+      const names = visible.get(scope)
+      if (!names) return []
+      return [...names].map(toolNameArg => toolMap.get(toolNameArg)).filter(Boolean)
+    },
+  }
+
+  ctx.effect(() => ctx.tools.include(registry), 'session-manager: scoped session tools')
+
+  ctx.on('agent/created', ({ agent }) => { if (!disposed) void syncAll() })
+  ctx.on('session/event', (session, event) => {
+    if (disposed) return
+    eventQueue = eventQueue.then(() => onSessionEvent(session, event)).catch(error => logWarn('session-manager: session event', error))
+  })
+
+  ctx.effect(() => {
+    void syncAll()
+    const timer = setInterval(() => { if (!disposed) void syncAll() }, 1000)
+    timer.unref?.()
+    return () => {
+      disposed = true
+      clearInterval(timer)
+      for (const waiter of [...waiters.values()]) waiter.resolve({ kind: 'aborted' })
+      waiters.clear()
+      currentTurns.clear()
+      lastText.clear()
+    }
+  }, 'session-manager: watcher')
+}

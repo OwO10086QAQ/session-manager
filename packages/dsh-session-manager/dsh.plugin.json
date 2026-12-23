@@ -1,0 +1,15 @@
+{
+  "id": "dsh-session-manager",
+  "version": "0.1.0",
+  "main": "./lib/index.js",
+  "description": "授权式跨会话派活与回执（DSH 侧 v1 原型）",
+  "engines": {
+    "dsh": ">=0.3.0-rc.5"
+  },
+  "contributes": {
+    "tools": [
+      "session_task",
+      "session_manage"
+    ]
+  }
+}

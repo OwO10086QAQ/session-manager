@@ -1,0 +1,25 @@
+import { build } from 'esbuild'
+import { mkdir } from 'node:fs/promises'
+import { dirname, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
+
+const root = resolve(dirname(fileURLToPath(import.meta.url)), '..')
+const targets = [
+  ['packages/dsh-session-manager/src/index.js', 'packages/dsh-session-manager/lib/index.js'],
+  ['packages/dsh-session-manager/src/access-cli.js', 'packages/dsh-session-manager/lib/access-cli.js'],
+]
+for (const [entry, output] of targets) {
+  const out = resolve(root, output)
+  await mkdir(dirname(out), { recursive: true })
+  await build({
+    absWorkingDir: root,
+    entryPoints: [resolve(root, entry)],
+    outfile: out,
+    bundle: true,
+    platform: 'node',
+    format: 'esm',
+    target: 'node22',
+    legalComments: 'inline',
+  })
+  console.log('built ' + out)
+}
