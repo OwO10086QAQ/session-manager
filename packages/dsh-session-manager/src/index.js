@@ -77,6 +77,13 @@ function clipReply(reply) {
   }
 }
 
+// Tool results are validated by the host as lossless JSON. Optional object
+// properties with undefined values are omitted by JSON.stringify but still
+// fail that validation before rendering, so normalize at the tool boundary.
+function lossless(value) {
+  return JSON.parse(JSON.stringify(value))
+}
+
 function publicCandidate(record) {
   return {
     id: record.id,
@@ -109,7 +116,7 @@ function publicRequest(request) {
     from_title: request.fromTitle,
     to: request.to,
     created_at: request.createdAt,
-    reason: request.reason || undefined,
+    reason: request.reason || null,
   }
 }
 
@@ -136,8 +143,11 @@ export function apply(ctx) {
 
   async function titleOf(rawId) {
     try {
-      const title = await ctx.sessionQuery.readTitle(rawId)
-      return typeof title === 'string' ? title.trim() : ''
+      const snapshot = await ctx.sessionQuery.readTitle(rawId)
+      // The host returns a SessionTitleSnapshot ({ title, ... }), while older
+      // mocks/tests may provide the string directly. Accept both.
+      if (typeof snapshot === 'string') return snapshot.trim()
+      return typeof snapshot?.title === 'string' ? snapshot.title.trim() : ''
     } catch {
       return ''
     }
@@ -880,7 +890,7 @@ export function apply(ctx) {
     },
     output: outputShape,
     execute: async (args, exec) => {
-      try { return await taskHandler(args, exec) } catch (error) { logWarn('session-manager: session_task 失败', error); return fail(errorText(error)) }
+      try { return lossless(await taskHandler(args, exec)) } catch (error) { logWarn('session-manager: session_task 失败', error); return lossless(fail(errorText(error))) }
     },
   }
 
@@ -911,7 +921,7 @@ export function apply(ctx) {
     },
     output: outputShape,
     execute: async (args, exec) => {
-      try { return await manageHandler(args, exec) } catch (error) { logWarn('session-manager: session_manage 失败', error); return fail(errorText(error)) }
+      try { return lossless(await manageHandler(args, exec)) } catch (error) { logWarn('session-manager: session_manage 失败', error); return lossless(fail(errorText(error))) }
     },
   }
 

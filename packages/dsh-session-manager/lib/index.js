@@ -350,6 +350,9 @@ function clipReply(reply) {
     truncated: true
   };
 }
+function lossless(value) {
+  return JSON.parse(JSON.stringify(value));
+}
 function publicCandidate(record) {
   return {
     id: record.id,
@@ -380,7 +383,7 @@ function publicRequest(request) {
     from_title: request.fromTitle,
     to: request.to,
     created_at: request.createdAt,
-    reason: request.reason || void 0
+    reason: request.reason || null
   };
 }
 function apply(ctx) {
@@ -405,8 +408,9 @@ function apply(ctx) {
   }
   async function titleOf(rawId) {
     try {
-      const title = await ctx.sessionQuery.readTitle(rawId);
-      return typeof title === "string" ? title.trim() : "";
+      const snapshot = await ctx.sessionQuery.readTitle(rawId);
+      if (typeof snapshot === "string") return snapshot.trim();
+      return typeof snapshot?.title === "string" ? snapshot.title.trim() : "";
     } catch {
       return "";
     }
@@ -1178,10 +1182,10 @@ function apply(ctx) {
     output: outputShape,
     execute: async (args, exec) => {
       try {
-        return await taskHandler(args, exec);
+        return lossless(await taskHandler(args, exec));
       } catch (error) {
         logWarn("session-manager: session_task \u5931\u8D25", error);
-        return fail(errorText(error));
+        return lossless(fail(errorText(error)));
       }
     }
   };
@@ -1213,10 +1217,10 @@ function apply(ctx) {
     output: outputShape,
     execute: async (args, exec) => {
       try {
-        return await manageHandler(args, exec);
+        return lossless(await manageHandler(args, exec));
       } catch (error) {
         logWarn("session-manager: session_manage \u5931\u8D25", error);
-        return fail(errorText(error));
+        return lossless(fail(errorText(error)));
       }
     }
   };

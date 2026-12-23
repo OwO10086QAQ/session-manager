@@ -82,7 +82,10 @@ async function harness({ waitMs = 1200, callerPermission = 'workspace-write', de
   h.agentsService.get = id => h.agents.get(String(id))
 
   h.sessionQuery.listSessions = async () => [...h.sessions.values()].map(s => ({ header: s.header, live: h.agents.has(String(s.header.id)) }))
-  h.sessionQuery.readTitle = async id => h.titles.get(String(id)) ?? null
+ h.sessionQuery.readTitle = async id => {
+   const title = h.titles.get(String(id))
+   return title === undefined ? undefined : { title, messageSeqs: [], source: { kind: 'fallback' }, eventSeq: 1, updatedAt: 0 }
+ }
 
   h.agentPresets.list = async () => [{ id: 'standard', name: '标准模式' }, { id: 'creative', name: '创造模式' }]
   h.agentPresets.presetForSession = session => h.sessionMode.get(String(session.id)) ?? null
