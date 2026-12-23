@@ -8,11 +8,10 @@
   ],
   "scripts": {
     "build": "node scripts/build.mjs",
-    "test": "node --test packages/core/test/*.test.js",
+    "test": "node --test packages/core/test/*.test.js packages/dsh-session-manager/test/*.test.js packages/dsh-team-autonomy/test/*.test.js",
     "test:integration": "node scripts/integration-test.mjs"
   },
   "devDependencies": {
     "esbuild": "^0.25.0"
   }
 }
-

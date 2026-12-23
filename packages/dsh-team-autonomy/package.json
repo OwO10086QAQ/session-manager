@@ -1,0 +1,28 @@
+{
+  "name": "dsh-team-autonomy",
+  "version": "0.1.0",
+  "description": "让根主 Agent 自己决定是否使用官方 Team；独立于会话管理插件。",
+  "private": true,
+  "type": "module",
+  "main": "./lib/index.js",
+  "exports": {
+    ".": "./lib/index.js",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "lib/index.js",
+    "cordis.patch.yml",
+    "dsh.plugin.json"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "engines": {
+    "dsh": ">=0.3.0-rc.5"
+  },
+  "scripts": {
+    "build": "node ../../scripts/build.mjs"
+  }
+}

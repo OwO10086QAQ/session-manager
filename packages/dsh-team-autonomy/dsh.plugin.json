@@ -1,0 +1,13 @@
+{
+  "id": "dsh-team-autonomy",
+  "version": "0.1.0",
+  "main": "./lib/index.js",
+  "engines": {
+    "dsh": ">=0.3.0-rc.5"
+  },
+  "contributes": {
+    "tools": [
+      "team_mode"
+    ]
+  }
+}
