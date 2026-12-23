@@ -1,0 +1,6 @@
+{
+  "description": "session-manager mods entry",
+  "modules": [
+    "./register.js"
+  ]
+}

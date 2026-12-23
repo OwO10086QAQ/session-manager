@@ -2,6 +2,7 @@
   "name": "dsh-session-manager-workspace",
   "version": "0.1.0",
   "private": true,
+  "license": "MIT",
   "type": "module",
   "workspaces": [
     "packages/*"
@@ -9,6 +10,8 @@
   "scripts": {
     "build": "node scripts/build.mjs",
     "test": "node --test packages/core/test/*.test.js packages/dsh-session-manager/test/*.test.js packages/dsh-team-autonomy/test/*.test.js",
+    "test:claude": "claude plugin test packages/claude-session-manager",
+    "test:all": "npm test && npm run test:claude",
     "test:integration": "node scripts/integration-test.mjs"
   },
   "devDependencies": {

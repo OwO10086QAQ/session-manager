@@ -2,4 +2,6 @@ node_modules/
 *.log
 .DS_Store
 coverage/
+packages/claude-session-manager/.claude-plugin/types/
+packages/claude-session-manager/tests/.e2e-*
 

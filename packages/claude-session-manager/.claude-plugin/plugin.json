@@ -1,0 +1,8 @@
+{
+  "name": "session-manager",
+  "version": "0.1.0",
+  "description": "Cross-session task and session management through the shared session-manager ledger",
+  "author": {
+    "name": "Local workspace"
+  }
+}

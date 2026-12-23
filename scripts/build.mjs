@@ -8,6 +8,7 @@ const targets = [
   ['packages/dsh-session-manager/src/index.js', 'packages/dsh-session-manager/lib/index.js'],
   ['packages/dsh-session-manager/src/access-cli.js', 'packages/dsh-session-manager/lib/access-cli.js'],
   ['packages/dsh-team-autonomy/src/index.js', 'packages/dsh-team-autonomy/lib/index.js'],
+  ['packages/claude-session-manager/src/register.js', 'packages/claude-session-manager/hooks/register.js'],
 ]
 for (const [entry, output] of targets) {
   const out = resolve(root, output)

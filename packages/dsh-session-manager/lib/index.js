@@ -1,5 +1,5 @@
 // packages/dsh-session-manager/src/index.js
-import { randomUUID as randomUUID2 } from "node:crypto";
+import { randomUUID as randomUUID3 } from "node:crypto";
 import { basename } from "node:path";
 
 // packages/core/src/ledger.js
@@ -283,6 +283,105 @@ var Ledger = class {
   }
 };
 
+// packages/core/src/mailbox.js
+import { promises as fs2 } from "node:fs";
+import { join as join2, dirname as dirname2 } from "node:path";
+import { randomUUID as randomUUID2 } from "node:crypto";
+var RUNTIMES = Object.freeze(["dsh", "claude"]);
+function defaultSessionManagerDir(env = process.env) {
+  return dirname2(defaultLedgerPath(env));
+}
+function safeId(id) {
+  return String(id).replace(/[^a-zA-Z0-9._-]/g, "_").slice(0, 160) || "unknown";
+}
+async function atomicWrite(path, value) {
+  await fs2.mkdir(dirname2(path), { recursive: true });
+  const tmp = path + ".tmp-" + process.pid + "-" + randomUUID2();
+  await fs2.writeFile(tmp, JSON.stringify(value), { mode: 384 });
+  await fs2.rename(tmp, path);
+}
+async function publishPresence(record, env = process.env) {
+  if (!RUNTIMES.includes(record.runtime)) throw new Error("unknown runtime");
+  if (!record.id) throw new Error("presence needs id");
+  const path = join2(defaultSessionManagerDir(env), "presence", record.runtime, safeId(record.id) + ".json");
+  const value = {
+    runtime: record.runtime,
+    id: record.id,
+    rawId: record.rawId ?? null,
+    title: record.title ?? null,
+    cwd: record.cwd ?? null,
+    live: record.live !== false,
+    updatedAt: Date.now()
+  };
+  await atomicWrite(path, value);
+  return value;
+}
+async function removePresence(runtime, id, env = process.env) {
+  try {
+    await fs2.unlink(join2(defaultSessionManagerDir(env), "presence", runtime, safeId(id) + ".json"));
+  } catch (e) {
+    if (e.code !== "ENOENT") throw e;
+  }
+}
+async function readPresence(runtime, { env = process.env, maxAgeMs = 9e4 } = {}) {
+  const dir = join2(defaultSessionManagerDir(env), "presence", runtime);
+  let names;
+  try {
+    names = await fs2.readdir(dir);
+  } catch (e) {
+    if (e.code === "ENOENT") return [];
+    throw e;
+  }
+  const out = [];
+  const now = Date.now();
+  for (const name2 of names) {
+    if (!name2.endsWith(".json")) continue;
+    try {
+      const v = JSON.parse(await fs2.readFile(join2(dir, name2), "utf8"));
+      if (v.runtime === runtime && typeof v.id === "string" && now - v.updatedAt <= maxAgeMs) out.push(v);
+    } catch {
+    }
+  }
+  return out.sort((a, b) => (a.title || a.id).localeCompare(b.title || b.id));
+}
+async function enqueue(runtime, value, env = process.env) {
+  if (!RUNTIMES.includes(runtime)) throw new Error("unknown runtime");
+  const envelope = { ...value, id: value.id || "env-" + randomUUID2(), runtime, createdAt: value.createdAt || Date.now() };
+  const path = join2(defaultSessionManagerDir(env), "mailbox", "to-" + runtime, safeId(envelope.id) + ".json");
+  await atomicWrite(path, envelope);
+  return envelope;
+}
+async function listEnvelopes(runtime, env = process.env) {
+  const dir = join2(defaultSessionManagerDir(env), "mailbox", "to-" + runtime);
+  let names;
+  try {
+    names = await fs2.readdir(dir);
+  } catch (e) {
+    if (e.code === "ENOENT") return [];
+    throw e;
+  }
+  const out = [];
+  for (const name2 of names) {
+    if (!name2.endsWith(".json")) continue;
+    const path = join2(dir, name2);
+    try {
+      out.push({ envelope: JSON.parse(await fs2.readFile(path, "utf8")), path });
+    } catch {
+    }
+  }
+  return out.sort((a, b) => a.envelope.createdAt - b.envelope.createdAt);
+}
+async function claim(runtime, path) {
+  const work = path + ".work-" + process.pid + "-" + randomUUID2();
+  try {
+    await fs2.rename(path, work);
+    return { path: work, discard: () => fs2.unlink(work), release: () => fs2.rename(work, path) };
+  } catch (e) {
+    if (e.code === "ENOENT") return null;
+    throw e;
+  }
+}
+
 // packages/dsh-session-manager/src/index.js
 var name = "dsh-session-manager";
 var inject = [
@@ -358,7 +457,7 @@ function publicCandidate(record) {
     id: record.id,
     title: record.title || "\uFF08\u672A\u547D\u540D\uFF09",
     workspace: record.workspace || "",
-    runtime: "dsh",
+    runtime: record.runtime || "dsh",
     live: record.live,
     archived: record.archived
   };
@@ -367,7 +466,7 @@ function publicSession(record, access) {
   return {
     id: record.id,
     title: record.title || "\uFF08\u672A\u547D\u540D\uFF09",
-    runtime: "dsh",
+    runtime: record.runtime || "dsh",
     workspace: record.workspace || "",
     live: record.live,
     running: record.running,
@@ -445,6 +544,29 @@ function apply(ctx) {
         archived: archived.has(sid)
       });
     }
+    try {
+      const presences = await readPresence("claude", { env: process.env });
+      for (const presence of presences) {
+        if (!presence?.id || !String(presence.id).startsWith("claude:")) continue;
+        if (records.some((record) => record.id === presence.id)) continue;
+        const cwd = presence.cwd || "";
+        records.push({
+          rawId: String(presence.rawId || presence.id.slice(7)),
+          id: String(presence.id),
+          title: presence.title || "",
+          cwd,
+          runtime: "claude",
+          workspaceId: "",
+          workspace: cwd ? basename(cwd) : "",
+          workspacePath: cwd,
+          live: true,
+          running: false,
+          archived: false
+        });
+      }
+    } catch (error) {
+      logWarn("session-manager: \u8BFB\u53D6 Claude presence \u5931\u8D25", error);
+    }
     return records;
   }
   function workspaceMatches(record, query) {
@@ -455,9 +577,6 @@ function apply(ctx) {
   async function resolveTarget({ to, workspace }) {
     if (typeof to !== "string" || !to.trim()) return { ok: false, out: fail("\u7F3A\u5C11 to\uFF1A\u8BF7\u7ED9\u76EE\u6807\u4E3B\u4F1A\u8BDD\u7684\u7A33\u5B9A ID \u6216\u552F\u4E00\u6807\u9898\u3002") };
     const ref = to.trim();
-    if (ref.startsWith("claude:")) {
-      return { ok: false, out: { status: "unsupported", reason: "\u5F53\u524D profile \u5C1A\u672A\u5B89\u88C5 Claude Code \u9002\u914D\u5668\uFF1B\u73B0\u5728\u53EA\u80FD\u7BA1\u7406 DSH \u4E3B\u4F1A\u8BDD\u3002" } };
-    }
     let rows = await getMainRecords();
     if (workspace !== void 0) rows = rows.filter((record) => workspaceMatches(record, workspace));
     let hit = rows.find((record) => record.id === ref || record.rawId === ref);
@@ -518,8 +637,6 @@ function apply(ctx) {
     return JSON.stringify(value);
   }
   async function sendReceipt(request, status, reply, reason) {
-    const originAgent = ctx.agents.get(rawIdOf(request.from));
-    if (!originAgent || !isMainAgent(originAgent)) return false;
     const toTitle = request.toTitle || "\uFF08\u672A\u547D\u540D\u76EE\u6807\uFF09";
     let text = "\u3010\u8DE8\u4F1A\u8BDD\u56DE\u6267 \xB7 \u5BBF\u4E3B\u81EA\u52A8\u6295\u9012\uFF0C\u4E0D\u662F\u65B0\u7684\u7528\u6237\u8BF7\u6C42\u3011\nrequest_id: " + request.id + "\n\u6765\u81EA: " + toTitle + " (" + request.to + ")\n\u72B6\u6001: " + status + "\n";
     if (status === "completed") {
@@ -528,8 +645,26 @@ function apply(ctx) {
     } else {
       text += "\n" + (reason ? "\u539F\u56E0: " + reason + "\n" : "") + "\u8FD9\u4E2A\u8BF7\u6C42\u6CA1\u6709\u53EF\u7528\u7684\u6700\u7EC8\u7B54\u590D\uFF0C\u4E0D\u4F1A\u81EA\u52A8\u91CD\u8BD5\u3002";
     }
+    if (request.from.startsWith("claude:")) {
+      try {
+        await enqueue("claude", {
+          kind: "receipt",
+          requestId: request.id,
+          fromId: request.to,
+          toId: request.from,
+          text
+        }, process.env);
+        await ledger.updateRequest(request.id, { receiptSentAt: Date.now() });
+        return true;
+      } catch (error) {
+        logWarn("session-manager: \u65E0\u6CD5\u6295\u9012 Claude \u56DE\u6267 " + request.id, error);
+        return false;
+      }
+    }
+    const originAgent = ctx.agents.get(rawIdOf(request.from));
+    if (!originAgent || !isMainAgent(originAgent)) return false;
     const message = {
-      id: randomUUID2(),
+      id: randomUUID3(),
       role: "user",
       content: [{ type: "text", text }],
       source: {
@@ -579,11 +714,13 @@ function apply(ctx) {
     if (currentLevel !== "contact" && currentLevel !== "manage") {
       return fail("\u5F53\u524D\u4F1A\u8BDD\u6CA1\u6709\u300C\u8054\u7EDC\u300D\u6216\u300C\u7BA1\u7406\u300D\u6388\u6743\uFF0C\u672A\u53D1\u9001\u3002");
     }
-    const targetAgent = ctx.agents.get(target.rawId);
-    if (!targetAgent) return { status: "unreachable", reason: "\u76EE\u6807\u5F53\u524D\u6CA1\u6709\u6D3B\u8FDB\u7A0B\uFF0C\u672A\u53D1\u9001\u3002", to: target.id };
     if (target.archived) return { status: "unreachable", reason: "\u76EE\u6807\u5DF2\u5F52\u6863\uFF1B\u5F52\u6863\u4F1A\u8BDD\u4E0D\u63A5\u65B0\u4EFB\u52A1\u3002", to: target.id };
+    const targetAgent = target.runtime === "claude" ? null : ctx.agents.get(target.rawId);
+    if (target.runtime !== "claude" && (!targetAgent || !isMainAgent(targetAgent))) {
+      return { status: "unreachable", reason: "\u76EE\u6807\u5F53\u524D\u6CA1\u6709\u6D3B\u8FDB\u7A0B\uFF0C\u672A\u53D1\u9001\u3002", to: target.id };
+    }
     const fromTitle = await titleOf(agent.session.id) || "\uFF08\u672A\u547D\u540D\u53D1\u8D77\u4F1A\u8BDD\uFF09";
-    const requestId = "req-" + randomUUID2();
+    const requestId = "req-" + randomUUID3();
     await ledger.createRequest({
       id: requestId,
       from: actorKey,
@@ -594,7 +731,7 @@ function apply(ctx) {
     });
     const text = "\u3010\u8DE8\u4F1A\u8BDD\u8BF7\u6C42 \xB7 \u6765\u81EA\u53E6\u4E00\u4E2A\u4E3B\u4F1A\u8BDD\u3011\nrequest_id: " + requestId + "\n\u6765\u81EA: " + fromTitle + " (" + actorKey + ")\n\u8BF4\u660E: \u8FD9\u4E0D\u662F\u5F53\u524D\u7528\u6237\u7684\u53D1\u8A00\uFF0C\u662F\u53E6\u4E00\u4E2A\u4E3B\u4F1A\u8BDD\u53D1\u6765\u7684\u8BF7\u6C42\uFF1B\u5B8C\u6210\u540E\u7531\u5BBF\u4E3B\u628A\u6700\u7EC8\u7B54\u590D\u56DE\u4F20\u3002\n---\n" + message;
     const relay = {
-      id: randomUUID2(),
+      id: randomUUID3(),
       role: "user",
       content: [{ type: "text", text }],
       source: {
@@ -606,6 +743,26 @@ function apply(ctx) {
         fromTitle
       }
     };
+    if (target.runtime === "claude") {
+      try {
+        await enqueue("claude", {
+          kind: "request",
+          requestId,
+          fromId: actorKey,
+          toId: target.id,
+          text
+        }, process.env);
+      } catch (error) {
+        await ledger.updateRequest(requestId, { status: "failed", finishedAt: Date.now(), reason: "\u5165\u961F\u5931\u8D25\uFF1A" + errorText(error) });
+        return fail("\u8BF7\u6C42\u5165\u961F\u5931\u8D25\uFF1A" + errorText(error));
+      }
+      return {
+        status: "accepted",
+        request_id: requestId,
+        to: target.id,
+        note: expectReply ? "\u8BF7\u6C42\u5DF2\u4EA4\u7ED9 Claude Code \u9002\u914D\u5668\u6295\u9012\uFF1B\u4E0D\u7528\u8F6E\u8BE2\u6216\u91CD\u53D1\uFF0C\u5B8C\u6210\u540E\u5BBF\u4E3B\u4F1A\u81EA\u52A8\u7ED9\u672C\u4F1A\u8BDD\u6295\u9012\u4E00\u6B21\u53EF\u89C1\u56DE\u6267\u3002" : "\u8BF7\u6C42\u5DF2\u4EA4\u7ED9 Claude Code \u9002\u914D\u5668\u6295\u9012\uFF0C\u4E0D\u8981\u6C42\u7B54\u590D\u3002"
+      };
+    }
     try {
       await targetAgent.followup(relay);
     } catch (error) {
@@ -748,6 +905,130 @@ function apply(ctx) {
     });
     return syncPromise;
   }
+  let bridgeBusy = false;
+  const publishedDsh = /* @__PURE__ */ new Set();
+  async function drainDshMailbox() {
+    let items;
+    try {
+      items = await listEnvelopes("dsh", process.env);
+    } catch {
+      return;
+    }
+    for (const item of items) {
+      const env = item.envelope;
+      if (!env || env.kind !== "request" && env.kind !== "receipt") continue;
+      if (env.kind === "request" && !String(env.toId || "").startsWith("dsh:")) continue;
+      if (env.kind === "receipt" && !String(env.toId || "").startsWith("dsh:")) continue;
+      const hold = await claim("dsh", item.path);
+      if (!hold) continue;
+      let forwarded = false;
+      try {
+        const request = await ledger.getRequest(env.requestId);
+        if (!request) {
+          await hold.discard();
+          continue;
+        }
+        if (env.kind === "request") {
+          if (!ACTIVE_REQUEST.has(request.status)) {
+            await hold.discard();
+            continue;
+          }
+          const target = ctx.agents.get(rawIdOf(env.toId));
+          if (!target || !isMainAgent(target)) {
+            await hold.release();
+            continue;
+          }
+          const relay = {
+            id: randomUUID3(),
+            role: "user",
+            content: [{ type: "text", text: env.text }],
+            source: {
+              kind: "session-manager",
+              form: "relay",
+              purpose: "request",
+              requestId: env.requestId,
+              fromSessionId: env.fromId || request.from,
+              fromTitle: request.fromTitle || ""
+            }
+          };
+          await target.followup(relay);
+          forwarded = true;
+          await hold.discard();
+        } else {
+          const origin = ctx.agents.get(rawIdOf(env.toId));
+          if (!origin || !isMainAgent(origin)) {
+            await hold.release();
+            continue;
+          }
+          const receipt = {
+            id: randomUUID3(),
+            role: "user",
+            content: [{ type: "text", text: env.text }],
+            source: {
+              kind: "session-manager",
+              form: "relay",
+              purpose: "receipt",
+              requestId: env.requestId,
+              fromSessionId: env.fromId || request.to,
+              fromTitle: request.toTitle || ""
+            }
+          };
+          await origin.followup(receipt);
+          forwarded = true;
+          await ledger.updateRequest(env.requestId, { receiptSentAt: Date.now() });
+          await hold.discard();
+        }
+      } catch (error) {
+        if (forwarded) logWarn("session-manager: \u4FE1\u7BB1\u8F6C\u53D1\u540E\u6E05\u7406\u5931\u8D25 " + String(env.id || ""), error);
+        else {
+          try {
+            await hold.release();
+          } catch {
+          }
+          logWarn("session-manager: \u5904\u7406 DSH \u4FE1\u7BB1\u5931\u8D25 " + String(env.id || ""), error);
+        }
+      }
+    }
+  }
+  async function tickBridge() {
+    if (disposed || bridgeBusy) return;
+    bridgeBusy = true;
+    try {
+      const live = /* @__PURE__ */ new Map();
+      for (const agent of ctx.agents.list()) {
+        if (!isMainAgent(agent) || !agent.session?.id) continue;
+        const sid = String(agent.session.id);
+        const id = sessionKey(sid);
+        live.set(id, agent);
+        try {
+          await publishPresence({
+            runtime: "dsh",
+            id,
+            rawId: sid,
+            title: await titleOf(sid),
+            cwd: agent.session.header?.cwd || "",
+            live: true
+          }, process.env);
+          publishedDsh.add(id);
+        } catch (error) {
+          logWarn("session-manager: \u53D1\u5E03 DSH presence \u5931\u8D25", error);
+        }
+      }
+      for (const id of [...publishedDsh]) {
+        if (live.has(id)) continue;
+        try {
+          await removePresence("dsh", id, process.env);
+        } catch {
+        }
+        publishedDsh.delete(id);
+      }
+      await drainDshMailbox();
+    } catch (error) {
+      logWarn("session-manager: bridge tick \u5931\u8D25", error);
+    } finally {
+      bridgeBusy = false;
+    }
+  }
   async function authorized(exec, minimum) {
     const agent = exec?.agent;
     if (!agent || !agent.session?.id) return { error: fail("\u6CA1\u6709\u53EF\u8BC6\u522B\u7684\u8C03\u7528\u4F1A\u8BDD\u3002") };
@@ -775,17 +1056,18 @@ function apply(ctx) {
     const target = resolved.record;
     if (target.id === auth.actorKey) return fail("\u4E0D\u80FD\u628A session_task \u53D1\u7ED9\u81EA\u5DF1\uFF1B\u8BF7\u76F4\u63A5\u6267\u884C\u3002");
     if (target.archived) return { status: "unreachable", reason: "\u76EE\u6807\u5DF2\u5F52\u6863\uFF1B\u5F52\u6863\u4F1A\u8BDD\u4E0D\u63A5\u65B0\u4EFB\u52A1\u3002", to: target.id };
-    if (!ctx.agents.get(target.rawId)) {
+    if (target.runtime !== "claude" && (!ctx.agents.get(target.rawId) || !isMainAgent(ctx.agents.get(target.rawId)))) {
       return { status: "unreachable", to: target.id, reason: "\u76EE\u6807\u5F53\u524D\u6CA1\u6709\u6D3B\u8FDB\u7A0B\u3002\u53EF\u4EE5\u5148\u7528 session_manage \u7684 resume \u6062\u590D\uFF08\u4FDD\u7559\u6388\u6743\uFF09\uFF0C\u518D\u53D1\u4EFB\u52A1\u3002" };
     }
     return await deliverRequest({ agent: auth.agent, target, message: args.message, expectReply: args.expect_reply !== false, signal: exec.signal });
   }
   async function manageList(args, auth) {
     let runtime = args.runtime === void 0 ? "" : norm(args.runtime);
-    if (runtime && runtime !== "dsh" && runtime !== "all") {
-      return { status: "unsupported", reason: "\u5F53\u524D\u53EA\u80FD\u5217\u51FA DSH \u4E3B\u4F1A\u8BDD\uFF1B\u5C1A\u672A\u63A5\u5165 runtime " + String(args.runtime) + "\u3002" };
+    if (runtime && runtime !== "dsh" && runtime !== "claude" && runtime !== "all") {
+      return { status: "unsupported", reason: "runtime \u53EA\u80FD\u662F dsh\u3001claude \u6216 all\u3002" };
     }
     let records = await getMainRecords();
+    if (runtime === "dsh" || runtime === "claude") records = records.filter((record) => record.runtime === runtime);
     if (!args.include_archived) records = records.filter((record) => !record.archived);
     if (args.workspace !== void 0) records = records.filter((record) => workspaceMatches(record, args.workspace));
     if (args.query !== void 0) {
@@ -981,6 +1263,9 @@ function apply(ctx) {
     const resolved = await resolveTarget({ to: args.to, workspace: args.workspace });
     if (!resolved.ok) return resolved.out;
     const target = resolved.record;
+    if (target.runtime === "claude") {
+      return { status: "unsupported", to: target.id, reason: "DSH \u4FA7\u5C1A\u672A\u63A5\u5165\u505C\u6B62 Claude Code \u4F1A\u8BDD\u5F53\u524D\u8F6E\u7684\u53D7\u652F\u6301\u63A5\u53E3\uFF1B\u6CA1\u6709\u6267\u884C\u4EFB\u4F55\u64CD\u4F5C\u3002" };
+    }
     const targetAgent = ctx.agents.get(target.rawId);
     if (!targetAgent) return { status: "completed", to: target.id, stopped: false, reason: "\u76EE\u6807\u5F53\u524D\u6CA1\u6709\u6D3B\u8FDB\u7A0B\u3002" };
     const requests = (await ledger.listRequests()).filter((request) => request.to === target.id && ACTIVE_REQUEST.has(request.status));
@@ -1015,6 +1300,9 @@ function apply(ctx) {
     const resolved = await resolveTarget({ to: args.to, workspace: args.workspace });
     if (!resolved.ok) return resolved.out;
     const target = resolved.record;
+    if (target.runtime === "claude") {
+      return { status: "unsupported", to: target.id, reason: "DSH \u4FA7\u5C1A\u672A\u63A5\u5165\u6062\u590D Claude Code \u4F1A\u8BDD\u7684\u63A5\u53E3\uFF1B\u6CA1\u6709\u6267\u884C\u4EFB\u4F55\u64CD\u4F5C\u3002" };
+    }
     if (target.archived) return { status: "needs_user", to: target.id, reason: "\u76EE\u6807\u5DF2\u5F52\u6863\uFF1B\u8BF7\u5148 session_manage action=unarchive\uFF0C\u518D resume\u3002" };
     if (ctx.agents.get(target.rawId) || target.live) return { status: "failed", to: target.id, reason: "\u8BE5\u4F1A\u8BDD\u5DF2\u6709\u6D3B\u8FDB\u7A0B\uFF08\u53EF\u80FD\u6709\u4EBA\u6B63\u5728\u7528\uFF09\uFF0C\u4E0D\u80FD\u91CD\u590D\u6062\u590D\u3002" };
     let result;
@@ -1038,6 +1326,9 @@ function apply(ctx) {
     const resolved = await resolveTarget({ to: args.to, workspace: args.workspace });
     if (!resolved.ok) return resolved.out;
     const target = resolved.record;
+    if (target.runtime === "claude") {
+      return { status: "unsupported", to: target.id, reason: "DSH \u4FA7\u5C1A\u672A\u63A5\u5165 Claude Code \u7684\u5F52\u6863\u63A5\u53E3\uFF1B\u6CA1\u6709\u6267\u884C\u4EFB\u4F55\u64CD\u4F5C\u3002" };
+    }
     if (unarchive) {
       if (!target.archived) return { status: "completed", to: target.id, archived: false, note: "\u76EE\u6807\u672C\u6765\u6CA1\u6709\u5F52\u6863\u3002" };
       try {
@@ -1167,7 +1458,7 @@ function apply(ctx) {
   };
   const sessionTask = {
     name: "session_task",
-    description: "\u5411\u53E6\u4E00\u4E2A DSH \u4E3B\u4F1A\u8BDD\u53D1\u4E00\u6761\u5177\u4F53\u8BF7\u6C42\u6216\u544A\u77E5\uFF08\u53EF\u8DE8\u5DE5\u4F5C\u533A\uFF09\u3002to \u7528\u7A33\u5B9A ID \u6216\u552F\u4E00\u6807\u9898\uFF1B\u7ED3\u679C\u6A21\u7CCA\u4F1A\u8FD4\u56DE candidates \u4E14\u4E0D\u53D1\u9001\u3002expect_reply \u9ED8\u8BA4 true\uFF1A\u4F1A\u7B49\u672C\u8F6E\u7ED3\u675F\u7684\u6700\u7EC8\u7B54\u590D\uFF1B\u8D85\u65F6\u8FD4\u56DE accepted \u548C request_id\uFF0C\u4E0D\u7528\u8F6E\u8BE2\u6216\u91CD\u53D1\uFF0C\u5BBF\u4E3B\u4F1A\u9001\u4E00\u6B21\u53EF\u89C1\u56DE\u6267\u3002expect_reply=false \u6295\u9012\u6210\u529F\u5373 delivered\u3002",
+    description: "\u5411\u53E6\u4E00\u4E2A\u4E3B\u4F1A\u8BDD\uFF08DSH \u6216\u5DF2\u63A5\u5165\u7684 Claude Code\uFF0C\u53EF\u8DE8\u5DE5\u4F5C\u533A\uFF09\u53D1\u4E00\u6761\u5177\u4F53\u8BF7\u6C42\u6216\u544A\u77E5\u3002to \u7528\u7A33\u5B9A ID \u6216\u552F\u4E00\u6807\u9898\uFF1B\u7ED3\u679C\u6A21\u7CCA\u4F1A\u8FD4\u56DE candidates \u4E14\u4E0D\u53D1\u9001\u3002expect_reply \u9ED8\u8BA4 true\uFF1ADSH \u76EE\u6807\u672C\u8F6E\u7ED3\u675F\u53EF\u76F4\u63A5\u8FD4\u56DE\u6700\u7EC8\u7B54\u590D\uFF1B\u8D85\u65F6\u6216\u8DE8\u5BBF\u4E3B\u65F6\u8FD4\u56DE accepted \u548C request_id\uFF0C\u4E0D\u7528\u8F6E\u8BE2\u6216\u91CD\u53D1\uFF0C\u5BBF\u4E3B\u4F1A\u9001\u4E00\u6B21\u53EF\u89C1\u56DE\u6267\u3002expect_reply=false \u6295\u9012\u6210\u529F\u5373 delivered\u3002",
     parameters: {
       type: "object",
       properties: {
@@ -1191,7 +1482,7 @@ function apply(ctx) {
   };
   const sessionManage = {
     name: "session_manage",
-    description: "\u7BA1\u7406\u5DF2\u6388\u6743\u7ED9\u4F60\u7684 DSH \u4E3B\u4F1A\u8BDD\uFF1B\u4E00\u6B21\u53EA\u505A\u4E00\u4E2A action\u3002list \u53EF\u6309 query/workspace/runtime \u67E5\u4E3B\u4F1A\u8BDD\uFF08include_archived \u53EF\u542B\u5F52\u6863\uFF09\uFF1Bstatus(to)\uFF1Bcreate \u4E00\u6B21\u7ED9 workspace\u3001title\u3001mode\u3001permission\u3001model\u3001provider\u3001reasoning_effort\uFF0C\u5E76\u53EF\u9644 message \u53D1\u9996\u6761\u8BF7\u6C42\uFF1Bstop \u53EA\u505C\u5F53\u524D\u8FD9\u4E00\u8F6E\uFF1Bresume \u6062\u590D\u6CA1\u6709\u6D3B\u8FDB\u7A0B\u7684\u4F1A\u8BDD\uFF1Barchive/unarchive\uFF1Bdelete \u5F53\u524D\u4E0D\u652F\u6301\uFF1Bgrant(to,level=contact|manage)\u3001revoke(to) \u53EA\u52A8\u81EA\u5DF1\u53D1\u51FA\u7684\u6388\u6743\u3001list_access\u3002\u4E0D\u80FD\u6539\u5DF2\u6709\u4F1A\u8BDD\u7684\u8BBE\u7F6E\u3002",
+    description: "\u7BA1\u7406\u5DF2\u6388\u6743\u7ED9\u4F60\u7684\u4E3B\u4F1A\u8BDD\uFF08DSH \u6216\u5DF2\u63A5\u5165\u7684 Claude Code\uFF09\uFF1B\u4E00\u6B21\u53EA\u505A\u4E00\u4E2A action\u3002list \u53EF\u6309 query/workspace/runtime \u67E5\u4E3B\u4F1A\u8BDD\uFF08include_archived \u53EF\u542B\u5F52\u6863\uFF09\uFF1Bstatus(to)\uFF1Bcreate \u53EA\u652F\u6301 DSH\uFF0C\u53EF\u4E00\u6B21\u7ED9 workspace\u3001title\u3001mode\u3001permission\u3001model\u3001provider\u3001reasoning_effort\uFF0C\u5E76\u53EF\u9644 message \u53D1\u9996\u6761\u8BF7\u6C42\uFF1Bstop/resume/archive/unarchive \u7684 Claude \u4FA7\u5C1A\u672A\u63A5\u5165\uFF0C\u4F1A\u660E\u786E\u8FD4\u56DE unsupported\uFF1Bdelete \u5F53\u524D\u4E0D\u652F\u6301\uFF1Bgrant(to,level=contact|manage)\u3001revoke(to) \u53EA\u52A8\u81EA\u5DF1\u53D1\u51FA\u7684\u6388\u6743\u3001list_access \u5747\u53EF\u8DE8\u5BBF\u4E3B\u3002\u4E0D\u80FD\u6539\u5DF2\u6709\u4F1A\u8BDD\u7684\u8BBE\u7F6E\u3002",
     parameters: {
       type: "object",
       properties: {
@@ -1199,7 +1490,7 @@ function apply(ctx) {
         to: { type: "string", description: "\u76EE\u6807\u4E3B\u4F1A\u8BDD\u7684\u7A33\u5B9A ID \u6216\u552F\u4E00\u6807\u9898\uFF08\u5927\u591A\u6570 action \u5FC5\u586B\uFF09\u3002" },
         workspace: { type: "string", description: "\u5DE5\u4F5C\u533A\u540D\u6216\u8DEF\u5F84\uFF1A\u6309\u6807\u9898\u5339\u914D\u76EE\u6807\u65F6\u4F5C\u9650\u5B9A\uFF1Blist \u65F6\u4F5C\u7B5B\u9009\uFF1Bcreate \u65F6\u6307\u5B9A\u65B0\u4F1A\u8BDD\u6240\u5728\u5DE5\u4F5C\u533A\u3002" },
         query: { type: "string", description: "list\uFF1A\u6309\u6807\u9898\u3001ID \u6216\u5DE5\u4F5C\u533A\u7B5B\u9009\u7684\u5B50\u4E32\u3002" },
-        runtime: { type: "string", description: "list/create\uFF1Adsh\uFF1B\u5176\u4ED6 runtime \u672A\u63A5\u5165\u65F6\u8FD4\u56DE unsupported\u3002" },
+        runtime: { type: "string", description: "list\uFF1Adsh\u3001claude \u6216 all\uFF1Bcreate\uFF1A\u76EE\u524D\u53EA\u652F\u6301 dsh\uFF0C\u5176\u4ED6 runtime \u8FD4\u56DE unsupported\u3002" },
         include_archived: { type: "boolean", description: "list\uFF1A\u662F\u5426\u4E5F\u5217\u51FA\u5DF2\u5F52\u6863\u4F1A\u8BDD\u3002" },
         title: { type: "string", description: "create\uFF1A\u65B0\u4F1A\u8BDD\u6807\u9898\u3002" },
         mode: { type: "string", description: "create\uFF1ADSH \u7684 agent preset / \u6A21\u5F0F id\u3002" },
@@ -1249,8 +1540,12 @@ function apply(ctx) {
   });
   ctx.effect(() => {
     void syncAll();
+    void tickBridge();
     const timer = setInterval(() => {
-      if (!disposed) void syncAll();
+      if (!disposed) {
+        void syncAll();
+        void tickBridge();
+      }
     }, 1e3);
     timer.unref?.();
     return () => {
@@ -1260,6 +1555,11 @@ function apply(ctx) {
       waiters.clear();
       currentTurns.clear();
       lastText.clear();
+      for (const id of publishedDsh) {
+        void removePresence("dsh", id, process.env).catch(() => {
+        });
+      }
+      publishedDsh.clear();
     };
   }, "session-manager: watcher");
 }

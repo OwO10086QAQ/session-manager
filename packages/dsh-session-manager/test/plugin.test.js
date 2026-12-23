@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { apply } from '../src/index.js'
 import { Ledger } from '../../core/src/ledger.js'
+import { publishPresence, enqueue, listEnvelopes, readPresence } from '../../core/src/mailbox.js'
 
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
 const until = async (check, label = '条件', timeout = 3000) => {
@@ -341,4 +342,61 @@ test('create 一次设置工作区、模式、权限、模型、标题并附首�
   const listed = await h.invoke(h.a, 'session_manage', { action: 'list', query: '新建的测试会话' })
   assert.equal(listed.sessions.length, 1)
   assert.equal(listed.sessions[0].id, out.session_id)
+})
+
+test('跨宿主：发布 DSH presence，DSH→Claude 请求进 Claude 信箱，Claude→DSH 请求被送达并回执', async t => {
+  const h = await harness()
+  t.after(() => h.cleanup())
+  await h.ledger.grantByUser('dsh:a', 'manage')
+  await publishPresence({ runtime: 'claude', id: 'claude:cc1', rawId: 'cc1', title: 'Claude 目标', cwd: '/work/cc', live: true }, process.env)
+  await until(() => !!h.tool(h.a, 'session_task'), '工具出现')
+
+  // DSH 主会话会发布自己的 freshness 记录，另一个宿主才找得到它。
+  await until(async () => (await readPresence('dsh', { env: process.env })).some(x => x.id === 'dsh:a'), 'DSH presence 发布', 4000)
+
+  // DSH→Claude：只入 Claude 信箱，不假称已经送达或已经完成。
+  const toClaude = await h.invoke(h.a, 'session_task', { to: 'Claude 目标', message: '请帮我核对一件事' })
+  assert.equal(toClaude.status, 'accepted')
+  assert.equal(toClaude.to, 'claude:cc1')
+  let envelopes = await listEnvelopes('claude', process.env)
+  const envRequest = envelopes.map(x => x.envelope).find(x => x.requestId === toClaude.request_id)
+  assert.ok(envRequest)
+  assert.equal(envRequest.kind, 'request')
+  assert.equal(envRequest.fromId, 'dsh:a')
+  assert.equal(envRequest.toId, 'claude:cc1')
+  assert.match(envRequest.text, /请帮我核对一件事/)
+
+  // Claude→DSH：投放请求信封，由 DSH 后台轮询送给乙。不能要求发起方轮询。
+  const crossId = 'req-from-claude'
+  await h.ledger.createRequest({ id: crossId, from: 'claude:cc1', fromTitle: 'Claude 目标', to: 'dsh:b', toTitle: '乙目标', expectReply: true })
+  await enqueue('dsh', { kind: 'request', requestId: crossId, fromId: 'claude:cc1', toId: 'dsh:b', text: '【跨会话请求 · 来自另一个主会话】\nrequest_id: ' + crossId + '\n---\n请回报状态' }, process.env)
+  await until(() => h.b.followups.length === 1, 'DSH 收到 Claude 信件', 4000)
+  const relay = h.b.followups[0]
+  assert.equal(relay.source.kind, 'session-manager')
+  assert.equal(relay.source.requestId, crossId)
+  assert.equal(relay.source.fromSessionId, 'claude:cc1')
+  await h.completeTurn(h.b, 17, '状态很好。', relay)
+  await until(() => true, 'noop')
+  const done = await h.ledger.getRequest(crossId)
+  assert.equal(done.status, 'completed')
+  envelopes = await listEnvelopes('claude', process.env)
+  const envReceipt = envelopes.map(x => x.envelope).find(x => x.requestId === crossId && x.kind === 'receipt')
+  assert.ok(envReceipt)
+  assert.equal(envReceipt.toId, 'claude:cc1')
+  assert.match(envReceipt.text, /状态很好。/)
+
+  // Claude 的回执入 DSH 信箱后，宿主把它交回发起会话一次。
+  await enqueue('dsh', { kind: 'receipt', requestId: toClaude.request_id, fromId: 'claude:cc1', toId: 'dsh:a', text: '【跨会话回执 · 宿主自动投递，不是新的用户请求】\n最终答复：核对完成' }, process.env)
+  await until(() => h.a.followups.length === 1, 'DSH 收到 Claude 回执', 4000)
+  assert.equal(h.a.followups[0].source.purpose, 'receipt')
+  assert.match(h.a.followups[0].content[0].text, /核对完成/)
+  assert.equal(h.a.followups[0].source.requestId, toClaude.request_id)
+
+  // list 能同时看见两个运行时，按 runtime 筛选。
+  const all = await h.invoke(h.a, 'session_manage', { action: 'list', runtime: 'all' })
+  assert.equal(all.status, 'completed')
+  assert.ok(all.sessions.some(x => x.id === 'dsh:a'))
+  assert.ok(all.sessions.some(x => x.id === 'claude:cc1' && x.runtime === 'claude'))
+  const onlyClaude = await h.invoke(h.a, 'session_manage', { action: 'list', runtime: 'claude' })
+  assert.deepEqual(onlyClaude.sessions.map(x => x.id), ['claude:cc1'])
 })
