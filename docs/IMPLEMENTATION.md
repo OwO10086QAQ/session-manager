@@ -16,7 +16,7 @@
 | 构建 | `npm run build`；`node --check` 源与产物 | 通过 |
 | Claude plugin 结构 | `claude plugin validate packages/claude-session-manager` | 通过（复验；仅有可选 icon 警告） |
 
-真机测试用的 Claude 进程和会话都是临时会话（记录：`5f434320-…`、`638ff219-…`、`98d5743b-…` 等）；授权均已 revokeByUser。历史记录有意保留；没有残留测试进程。失败记录 `req-098e77fe-…` 留着，原因是早期用了 `$.session.send` 向自身投递（官方报 no live session），已改成 `$.prompt.submit` 后修复，不删除证据。
+真机测试用的 Claude 进程和会话都是临时会话（记录：`5f434320-…`、`638ff219-…`、`98d5743b-…` 等）；测试授权均已收回（包括最后给当前 DSH 主会话的 manage），当前账本 `effective_levels: {}`、无有效授权。历史记录有意保留；没有残留测试进程。失败记录 `req-098e77fe-…` 留着，原因是早期用了 `$.session.send` 向自身投递（官方报 no live session），已改成 `$.prompt.submit` 后修复，不删除证据。
 
 注意：在 `-p` 测试时不要传 `--tools ''`，它会把 mods 注册的插件工具也从工具池里移除；我们用 `--strict-mcp-config` 屏蔽其他 MCP 而保留插件工具。这只是测试环境注意事项，用户正常交互会话不需要这套参数。
 

@@ -46,7 +46,7 @@ node packages/dsh-session-manager/lib/access-cli.js revoke <会话ID>
 
 - `contact` 只见 `session_task`；`manage` 还见 `session_manage`。
 - 管理档可把 **不超过自己** 的档位转授给其他主会话；不能改自己，不能撤用户或别的来源给的授权。来源断链后它的转授失效。
-- 本次的真实测试给当前会话 `dsh:session-8936a6fb-0668-44e9-8ebd-5d37bd49b659` 留了用户授予的 `manage`。如不想保留，运行上面的 `revoke`。
+- 本轮真实测试结束后已收回测试授权；当前账本没有有效授权，符合「默认全无」。要用时先用上面的 CLI 给目标主会话授权。
 - **当前还没有图形授权入口**：会话 ID 需从 DSH 会话信息/日志（或已有的 `session_bridge_find`）取；DSH 模型菜单里的「会话管理」档位和设置页授权总览尚未实现。这是下一项明确的缺口。
 
 ## 本地构建与测试
