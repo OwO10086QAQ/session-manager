@@ -1,0 +1,318 @@
+import { promises as fs } from 'node:fs'
+import { constants as fsConstants } from 'node:fs'
+import { dirname, join } from 'node:path'
+import { homedir } from 'node:os'
+import { randomUUID } from 'node:crypto'
+import { setTimeout as sleep } from 'node:timers/promises'
+
+export const LEVELS = Object.freeze(['contact', 'manage'])
+const LEVEL_RANK = { contact: 1, manage: 2 }
+export const STATE_VERSION = 1
+
+/** The one user-level file shared by every host plugin on this machine. */
+export function defaultLedgerPath(env = process.env) {
+  if (env.DSH_SESSION_MANAGER_LEDGER) return env.DSH_SESSION_MANAGER_LEDGER
+  const home = env.DSH_HOME || join(homedir(), '.dsh')
+  return join(home, 'session-manager', 'ledger.json')
+}
+
+function emptyState() {
+  return { version: STATE_VERSION, grants: [], requests: [] }
+}
+
+function normalizeState(raw) {
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new Error('session-manager ledger is not a JSON object')
+  }
+  if (raw.version !== STATE_VERSION) {
+    throw Object.assign(new Error('unsupported session-manager ledger version: ' + String(raw.version)), { code: 'LEDGER_VERSION' })
+  }
+  if (!Array.isArray(raw.grants) || !Array.isArray(raw.requests)) {
+    throw new Error('session-manager ledger is missing grants or requests arrays')
+  }
+  return raw
+}
+
+function grantorKey(grant) {
+  return grant.granter?.kind === 'user' ? 'user' : 'session:' + String(grant.granter?.sessionId)
+}
+
+/**
+ * Effective levels never come from a mutable flag. Start from user grants, then
+ * repeatedly let only sessions that still have manage authority pass authority.
+ * Recomputing from scratch is what makes a revoked chain invalidate its grants.
+ */
+export function effectiveLevels(state) {
+  const levels = new Map()
+  const raise = (target, level) => {
+    const previous = levels.get(target)
+    if ((LEVEL_RANK[level] ?? 0) > (LEVEL_RANK[previous] ?? 0)) {
+      levels.set(target, level)
+      return true
+    }
+    return false
+  }
+  for (const grant of state.grants) {
+    if (grant.revokedAt) continue
+    if (grant.granter?.kind !== 'user') continue
+    if (!LEVELS.includes(grant.level)) continue
+    raise(grant.target, grant.level)
+  }
+  let changed = true
+  let guard = state.grants.length + 1
+  while (changed && guard-- > 0) {
+    changed = false
+    for (const grant of state.grants) {
+      if (grant.revokedAt || grant.granter?.kind !== 'session') continue
+      if (!LEVELS.includes(grant.level)) continue
+      const source = grant.granter.sessionId
+      if (source === grant.target) continue
+      if (levels.get(source) !== 'manage') continue
+      if (raise(grant.target, grant.level)) changed = true
+    }
+  }
+  return levels
+}
+
+function presentGrant(grant, levels) {
+  const active = !grant.revokedAt
+  const valid = active && (grant.granter?.kind === 'user'
+    ? LEVELS.includes(grant.level)
+    : levels.get(grant.granter?.sessionId) === 'manage')
+  return {
+    id: grant.id,
+    target: grant.target,
+    level: grant.level,
+    source: grant.granter?.kind === 'user'
+      ? { kind: 'user' }
+      : { kind: 'session', sessionId: grant.granter.sessionId },
+    source_session: grant.sourceSession,
+    createdAt: grant.createdAt,
+    valid,
+    revokedAt: grant.revokedAt ?? null,
+    revokeReason: grant.revokeReason ?? undefined,
+  }
+}
+
+function ledgerError(code, message) {
+  return Object.assign(new Error(message), { code })
+}
+
+export class Ledger {
+  constructor(options = {}) {
+    this.path = options.path ?? defaultLedgerPath(options.env ?? process.env)
+    this.lockPath = this.path + '.lock'
+    this.now = options.now ?? (() => Date.now())
+    this.lockWaitMs = options.lockWaitMs ?? 4000
+    this.lockStaleMs = options.lockStaleMs ?? 10000
+  }
+
+  async read() {
+    try {
+      const text = await fs.readFile(this.path, 'utf8')
+      return normalizeState(JSON.parse(text))
+    } catch (error) {
+      if (error?.code === 'ENOENT') return emptyState()
+      throw error
+    }
+  }
+
+  async #lock() {
+    await fs.mkdir(dirname(this.path), { recursive: true, mode: 0o700 })
+    const deadline = Date.now() + this.lockWaitMs
+    for (;;) {
+      try {
+        const handle = await fs.open(this.lockPath, 'wx', 0o600)
+        await handle.writeFile(String(process.pid))
+        return handle
+      } catch (error) {
+        if (error?.code !== 'EEXIST') throw error
+        try {
+          const stat = await fs.stat(this.lockPath)
+          if (Date.now() - stat.mtimeMs > this.lockStaleMs) {
+            await fs.unlink(this.lockPath)
+            continue
+          }
+        } catch (statError) {
+          if (statError?.code !== 'ENOENT') throw statError
+        }
+        if (Date.now() >= deadline) throw ledgerError('LEDGER_BUSY', 'session-manager ledger is busy')
+        await sleep(20)
+      }
+    }
+  }
+
+  async #save(state) {
+    await fs.mkdir(dirname(this.path), { recursive: true, mode: 0o700 })
+    const temp = this.path + '.' + process.pid + '.' + randomUUID() + '.tmp'
+    await fs.writeFile(temp, JSON.stringify(state, null, 2) + '\n', { mode: 0o600 })
+    await fs.rename(temp, this.path)
+  }
+
+  async #mutate(mutator) {
+    const handle = await this.#lock()
+    try {
+      let state
+      try {
+        state = normalizeState(JSON.parse(await fs.readFile(this.path, 'utf8')))
+      } catch (error) {
+        if (error?.code === 'ENOENT') state = emptyState()
+        else throw error
+      }
+      const outcome = await mutator(state)
+      if (outcome?.write !== false) await this.#save(state)
+      return outcome?.value
+    } finally {
+      await handle.close().catch(() => {})
+      await fs.unlink(this.lockPath).catch(() => {})
+    }
+  }
+
+  async levels() {
+    return effectiveLevels(await this.read())
+  }
+
+  async levelOf(target) {
+    return (await this.levels()).get(target) ?? 'none'
+  }
+
+  async listGrants({ target, includeRevoked = false } = {}) {
+    const state = await this.read()
+    const levels = effectiveLevels(state)
+    return state.grants
+      .filter(grant => target === undefined || grant.target === target)
+      .filter(grant => includeRevoked || !grant.revokedAt)
+      .map(grant => presentGrant(grant, levels))
+  }
+
+  /** User authority is the root of every chain. One current user record per target. */
+  async grantByUser(target, level) {
+    if (!LEVELS.includes(level)) throw ledgerError('BAD_LEVEL', 'level must be contact or manage')
+    return this.#mutate(state => {
+      const now = this.now()
+      const active = state.grants.find(g => g.target === target && g.granter?.kind === 'user' && !g.revokedAt)
+      if (active?.level === level) return { write: false, value: { changed: false, grant: active } }
+      if (active) {
+        active.revokedAt = now
+        active.revokeReason = 'superseded'
+      }
+      const grant = { id: 'g-' + randomUUID(), target, level, granter: { kind: 'user' }, createdAt: now, revokedAt: null }
+      state.grants.push(grant)
+      return { value: { changed: true, grant } }
+    })
+  }
+
+  /** A session may grant only from its own effective manage authority and never to itself. */
+  async grantBySession({ from, to, level, sourceSession }) {
+    if (!LEVELS.includes(level)) throw ledgerError('BAD_LEVEL', 'level must be contact or manage')
+    if (from === to) throw ledgerError('SELF_GRANT', 'a session cannot change its own authority')
+    return this.#mutate(state => {
+      const levels = effectiveLevels(state)
+      if (levels.get(from) !== 'manage') throw ledgerError('NOT_MANAGER', 'only an effective manage session can grant')
+      const active = state.grants.find(g => g.target === to && g.granter?.kind === 'session' && g.granter?.sessionId === from && !g.revokedAt)
+      if (active?.level === level) return { write: false, value: { changed: false, grant: active } }
+      const now = this.now()
+      if (active) {
+        active.revokedAt = now
+        active.revokeReason = 'superseded'
+      }
+      const grant = {
+        id: 'g-' + randomUUID(), target: to, level,
+        granter: { kind: 'session', sessionId: from },
+        sourceSession: sourceSession ?? undefined,
+        createdAt: now, revokedAt: null,
+      }
+      state.grants.push(grant)
+      return { value: { changed: true, grant } }
+    })
+  }
+
+  async revokeBySession({ from, to }) {
+    return this.#mutate(state => {
+      const now = this.now()
+      let revoked = 0
+      for (const grant of state.grants) {
+        if (grant.revokedAt) continue
+        if (grant.target !== to) continue
+        if (grant.granter?.kind !== 'session' || grant.granter?.sessionId !== from) continue
+        grant.revokedAt = now
+        grant.revokeReason = 'revoked-by-granter'
+        revoked += 1
+      }
+      if (revoked === 0) throw ledgerError('NO_GRANT', 'you have no active grant for that target to revoke')
+      return { value: { revoked } }
+    })
+  }
+
+  /** Direct user action from a local interface or CLI; never exposed to model tools. */
+  async revokeByUser({ target, grantId }) {
+    return this.#mutate(state => {
+      const now = this.now()
+      let revoked = 0
+      for (const grant of state.grants) {
+        if (grant.revokedAt || grant.granter?.kind !== 'user') continue
+        if (grantId !== undefined && grant.id !== grantId) continue
+        if (grantId === undefined && grant.target !== target) continue
+        grant.revokedAt = now
+        grant.revokeReason = 'revoked-by-user'
+        revoked += 1
+      }
+      if (revoked === 0) throw ledgerError('NO_GRANT', 'no active user grant matched')
+      return { value: { revoked } }
+    })
+  }
+
+  // Request metadata intentionally has no chat body. The public snapshot keeps
+  // only the routing fields a host needs to finish the right request once.
+  async createRequest(record) {
+    return this.#mutate(state => {
+      const existing = state.requests.find(request => request.id === record.id)
+      if (existing) return { write: false, value: { created: false, request: existing } }
+      const request = {
+        id: record.id,
+        from: record.from,
+        fromTitle: record.fromTitle ?? '',
+        to: record.to,
+        toTitle: record.toTitle ?? '',
+        expectReply: record.expectReply !== false,
+        createdAt: this.now(),
+        status: 'queued',
+        anchorTurn: null,
+        receiptSentAt: null,
+        finishedAt: null,
+        reason: null,
+      }
+      state.requests.push(request)
+      return { value: { created: true, request } }
+    })
+  }
+
+  async getRequest(id) {
+    const state = await this.read()
+    return state.requests.find(request => request.id === id) ?? null
+  }
+
+  async listRequests() {
+    return [...(await this.read()).requests]
+  }
+
+  async updateRequest(id, patch, { ifStatusIn } = {}) {
+    return this.#mutate(state => {
+      const request = state.requests.find(entry => entry.id === id)
+      if (!request) return { write: false, value: { changed: false, request: null } }
+      if (ifStatusIn && !ifStatusIn.includes(request.status)) return { write: false, value: { changed: false, request } }
+      const allowed = ['status', 'anchorTurn', 'receiptSentAt', 'finishedAt', 'reason', 'expectReply']
+      let changed = false
+      for (const key of allowed) {
+        if (Object.prototype.hasOwnProperty.call(patch, key) && request[key] !== patch[key]) {
+          request[key] = patch[key]
+          changed = true
+        }
+      }
+      return { write: changed, value: { changed, request } }
+    })
+  }
+}
+
+export { fsConstants }
+

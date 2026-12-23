@@ -1,0 +1,11 @@
+{
+  "name": "session-manager-core",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "main": "./src/ledger.js",
+  "exports": {
+    ".": "./src/ledger.js"
+  }
+}
+
