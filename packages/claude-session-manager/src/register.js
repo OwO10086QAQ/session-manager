@@ -374,7 +374,9 @@ export function register(on) {
             // a peer of itself. Use the official background prompt route for
             // mail addressed to this session. It resolves once the new turn
             // starts, so register the request before any later turn.complete.
-            const submitted = await host.promptSubmit({ text: env.text, asUser: true })
+            // wait:false = steering input: enter the running turn at its next
+            // step instead of waiting for a new turn. Receipts stay queued.
+            const submitted = await host.promptSubmit({ text: env.text, asUser: true, wait: false })
             if (submitted?.drop) {
               await ledger.updateRequest(env.requestId, { status: 'failed', finishedAt: Date.now(), reason: '宿主未交付：' + String(submitted.drop) }, { ifStatusIn: ['queued', 'anchored'] })
               await hold.discard()

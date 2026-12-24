@@ -38,11 +38,12 @@ function makeAgent(h, id, { title = id, cwd = '/work/' + id, origin = 'standard'
     id,
     session,
     status: 'idle',
-    followups: [],
+    followups: [], steered: [],
     cancelled: 0,
     selection: () => selection,
     setSelection: next => { selection = { ...selection, ...next } },
     async followup(message) { this.followups.push(message) },
+    steer(message) { this.steered.push(message); this.followups.push(message) },
     async cancel() { this.cancelled += 1; this.status = 'idle' },
   }
   agent.model = { current: () => ({ ...selection }) }
@@ -288,6 +289,7 @@ test('重名标题返回候选且不发送；唯一标题可送达并只回传�
   const pending = h.invoke(h.a, 'session_task', { to: '乙目标', message: '请回答', workspace: '工作区乙' })
   await until(() => h.b.followups.length === 1, '目标收到请求')
   await sleep(20)
+  assert.equal(h.b.steered.length, 1, '跨会话请求走 steer 插话')
   const relay = h.b.followups[0]
   assert.equal(relay.source.kind, 'user')
   assert.equal(relay.source.sessionManager, true)
@@ -297,6 +299,7 @@ test('重名标题返回候选且不发送；唯一标题可送达并只回传�
   assert.equal(out.status, 'completed')
   assert.equal(out.reply, '这是最终答复。')
   assert.equal(h.a.followups.length, 0)
+  assert.equal(h.a.steered.length, 0, '回执仍排队，不走 steer')
   const req = (await h.ledger.listRequests())[0]
   assert.equal(req.status, 'completed')
   assert.ok(req.receiptSentAt, '同步拿到的结果标记为已交付，不再补回执')

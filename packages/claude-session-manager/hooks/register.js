@@ -413,7 +413,7 @@ function register(on) {
             continue;
           }
           if (env.toId === self) {
-            const submitted = await host.promptSubmit({ text: env.text, asUser: true });
+            const submitted = await host.promptSubmit({ text: env.text, asUser: true, wait: false });
             if (submitted?.drop) {
               await ledger.updateRequest(env.requestId, { status: "failed", finishedAt: Date.now(), reason: "\u5BBF\u4E3B\u672A\u4EA4\u4ED8\uFF1A" + String(submitted.drop) }, { ifStatusIn: ["queued", "anchored"] });
               await hold.discard();

@@ -637,7 +637,9 @@ export function apply(ctx) {
       }
     }
     try {
-      await targetAgent.followup(relay)
+      // Requests are steering input: if the target is busy, deliver at its next
+      // step instead of waiting for the next turn. Receipts below stay queued.
+      await targetAgent.steer(relay)
     } catch (error) {
       await ledger.updateRequest(requestId, { status: 'failed', finishedAt: Date.now(), reason: '投递失败：' + errorText(error) })
       return fail('投递失败：' + errorText(error))
@@ -941,7 +943,7 @@ export function apply(ctx) {
               fromSessionId: env.fromId || request.from, fromTitle: request.fromTitle || '',
             },
           }
-          await target.followup(relay)
+          await target.steer(relay)
           forwarded = true
           await hold.discard()
         } else {

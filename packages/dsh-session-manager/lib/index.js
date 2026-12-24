@@ -1428,7 +1428,7 @@ function apply(ctx) {
       };
     }
     try {
-      await targetAgent.followup(relay);
+      await targetAgent.steer(relay);
     } catch (error) {
       await ledger.updateRequest(requestId, { status: "failed", finishedAt: Date.now(), reason: "\u6295\u9012\u5931\u8D25\uFF1A" + errorText(error) });
       return fail("\u6295\u9012\u5931\u8D25\uFF1A" + errorText(error));
@@ -1761,7 +1761,7 @@ function apply(ctx) {
               fromTitle: request.fromTitle || ""
             }
           };
-          await target.followup(relay);
+          await target.steer(relay);
           forwarded = true;
           await hold.discard();
         } else {

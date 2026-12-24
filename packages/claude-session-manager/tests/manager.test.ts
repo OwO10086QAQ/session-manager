@@ -248,6 +248,7 @@ test('发给自己这个 Claude 会话的请求走 prompt.submit，不走无法�
   expect(sent.length).toBe(0)
   expect(submitted.length).toBe(1)
   expect(submitted[0].origin).toMatchObject({ kind: 'plugin', asUser: true })
+  expect(submitted[0].wait).toBe(false)
   expect(submitted[0].text).toContain('自投递测试')
   expect(backend.getRequest('req-self').status).toBe('accepted')
   await $.turn.start({ turnId: 't-self', agentId: undefined })

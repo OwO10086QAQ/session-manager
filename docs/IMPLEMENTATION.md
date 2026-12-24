@@ -157,6 +157,13 @@
 - 真机：临时账本 `admin.create` 创建 `sm-bundle-audit`，stop → release → 把插件目录拷贝到 `/tmp`（不带 `node_modules`）后调用 bundled `admin.resume`：修复前报 `Native CLI binary for darwin-arm64 not found`；加 `pathToClaudeCodeExecutable` 后返回 `resumed:true`。验证完成已 `admin.delete` 该临时会话、杀掉临时 daemon 并删除临时目录；未动 9989 会话与其他用户现场。
 - 边界：用户级安装只对新启动/恢复的 Claude 进程生效，不能热挂到已开的终端；`/sess` 心跳判断是 90 秒窗口，极少数插件被卡住但尚未退出的会话可能仍报未加载（只是提示，不改变授权）；`pathToClaudeCodeExecutable` 通过 `which claude` 查找（POSIX），Windows 未验证；bundle 体积随 SDK 增大。
 
+### 请求插话 / 回执排队（2026-12-24，联合巡检发现）
+
+- 用户反馈测试消息“好像在排队，要不把排队改成插话”。按 DSH `dsh-agent` README：`followup()` 排 next-turn；`steer()` 提交 next-step input 并唤醒。Claude Code `prompt.submit` 类型：`wait` 缺省或 true 是等空闲，`wait:false` 会 “enters the running turn … at next step”。
+- 改法：DSH `deliverRequest` 与 `drainDshMailbox` 的请求投递由 `targetAgent.followup(relay)` 改 `targetAgent.steer(relay)`（2 处）；Claude 插件 `processMailbox` 的 request/self `host.promptSubmit({ text, asUser:true })` 加 `wait:false`。**回执路径（DSH deliverReceiptEntries / drain receipt 与 Claude 的 receipt promptSubmit）保持 followup/默认 wait，没有改。**
+- 边界：Claude→Claude 走官方 `host.send`（`SessionSendArgs` 只有 to/text），没有 wait/steer 参数，仍排队；DSH→Claude 的 self 路径和 DSH→DSH 请求都已是插话。steer 不会强杀正在进行的工具调用，只在下一个 step 合入。
+- 测试（Node 50 / Claude 10）：harness agent 加 `steer()` 记 `steered` 并同步进 `followups`；‘唯一标题’用例断言请求 `h.b.steered.length===1`、回执 `h.a.steered.length===0`；Claude 自投递用例断言 `submitted[0].wait === false`。原有测试全部通过。
+
 ## 与 v0.3 设计相比的边界 / 未兑现
 
 1. **删除已开放**（见 D/D1 轮）：Claude 用 SDK `deleteSession`，DSH 用捕获的 AgentHandle.dispose + detachSession + 删 JSONL/projcache + 立即删 presence。真实仍在 ctx.agents 中、但插件加载前就活而没有捕获 handle 的旧 DSH Agent 仍返回 `needs_user`；只有 raw.live/presence 残影而没有真实 Agent 的记录现在 live:false，可直接 delete。归档仍用官方可逆接口。
