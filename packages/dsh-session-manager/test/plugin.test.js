@@ -279,7 +279,8 @@ test('重名标题返回候选且不发送；唯一标题可送达并只回传�
   await until(() => h.b.followups.length === 1, '目标收到请求')
   await sleep(20)
   const relay = h.b.followups[0]
-  assert.equal(relay.source.kind, 'session-manager')
+  assert.equal(relay.source.kind, 'user')
+  assert.equal(relay.source.sessionManager, true)
   assert.match(relay.content[0].text, /跨会话请求/)
   await h.completeTurn(h.b, 7, '这是最终答复。', relay)
   const out = await pending
@@ -489,7 +490,8 @@ test('跨宿主：发布 DSH presence，DSH→Claude 请求进 Claude 信箱，C
   await enqueue('dsh', { kind: 'request', requestId: crossId, fromId: 'claude:cc1', toId: 'dsh:b', text: '【跨会话请求 · 来自另一个主会话】\nrequest_id: ' + crossId + '\n---\n请回报状态' }, process.env)
   await until(() => h.b.followups.length === 1, 'DSH 收到 Claude 信件', 4000)
   const relay = h.b.followups[0]
-  assert.equal(relay.source.kind, 'session-manager')
+  assert.equal(relay.source.kind, 'user')
+  assert.equal(relay.source.sessionManager, true)
   assert.equal(relay.source.requestId, crossId)
   assert.equal(relay.source.fromSessionId, 'claude:cc1')
   await h.completeTurn(h.b, 17, '状态很好。', relay)

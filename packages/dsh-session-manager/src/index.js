@@ -546,7 +546,7 @@ export function apply(ctx) {
           const message = {
             id: randomUUID(), role: 'user', content: [{ type: 'text', text }],
             source: {
-              kind: 'session-manager', form: 'relay', purpose: 'receipt', requestId: first.id, requestIds: ids,
+              kind: 'user', sessionManager: true, form: 'relay', purpose: 'receipt', requestId: first.id, requestIds: ids,
               fromSessionId: first.to, fromTitle: first.toTitle || '（未命名目标）',
             },
           }
@@ -616,7 +616,7 @@ export function apply(ctx) {
     const relay = {
       id: randomUUID(), role: 'user', content: [{ type: 'text', text }],
       source: {
-        kind: 'session-manager', form: 'relay', purpose: 'request', requestId,
+        kind: 'user', sessionManager: true, form: 'relay', purpose: 'request', requestId,
         fromSessionId: actorKey, fromTitle,
       },
     }
@@ -694,7 +694,7 @@ export function apply(ctx) {
     }
     if (event.type === 'user/message') {
       const source = event.data?.source
-      if (source?.kind === 'session-manager' && source.purpose === 'request') {
+      if ((source?.sessionManager === true || source?.kind === 'session-manager') && source.purpose === 'request') {
         const request = await ledger.getRequest(source.requestId)
         if (!request || request.to !== key) return
         if (!ACTIVE_REQUEST.has(request.status)) return
@@ -937,7 +937,7 @@ export function apply(ctx) {
           const relay = {
             id: randomUUID(), role: 'user', content: [{ type: 'text', text: env.text }],
             source: {
-              kind: 'session-manager', form: 'relay', purpose: 'request', requestId: env.requestId,
+              kind: 'user', sessionManager: true, form: 'relay', purpose: 'request', requestId: env.requestId,
               fromSessionId: env.fromId || request.from, fromTitle: request.fromTitle || '',
             },
           }
@@ -950,7 +950,7 @@ export function apply(ctx) {
           const receipt = {
             id: randomUUID(), role: 'user', content: [{ type: 'text', text: env.text }],
             source: {
-              kind: 'session-manager', form: 'relay', purpose: 'receipt', requestId: env.requestId,
+              kind: 'user', sessionManager: true, form: 'relay', purpose: 'receipt', requestId: env.requestId,
               fromSessionId: env.fromId || request.to, fromTitle: request.toTitle || '',
             },
           }

@@ -1319,7 +1319,8 @@ function apply(ctx) {
             role: "user",
             content: [{ type: "text", text }],
             source: {
-              kind: "session-manager",
+              kind: "user",
+              sessionManager: true,
               form: "relay",
               purpose: "receipt",
               requestId: first.id,
@@ -1397,7 +1398,8 @@ function apply(ctx) {
       role: "user",
       content: [{ type: "text", text }],
       source: {
-        kind: "session-manager",
+        kind: "user",
+        sessionManager: true,
         form: "relay",
         purpose: "request",
         requestId,
@@ -1479,7 +1481,7 @@ function apply(ctx) {
     }
     if (event.type === "user/message") {
       const source = event.data?.source;
-      if (source?.kind === "session-manager" && source.purpose === "request") {
+      if ((source?.sessionManager === true || source?.kind === "session-manager") && source.purpose === "request") {
         const request = await ledger.getRequest(source.requestId);
         if (!request || request.to !== key) return;
         if (!ACTIVE_REQUEST.has(request.status)) return;
@@ -1750,7 +1752,8 @@ function apply(ctx) {
             role: "user",
             content: [{ type: "text", text: env.text }],
             source: {
-              kind: "session-manager",
+              kind: "user",
+              sessionManager: true,
               form: "relay",
               purpose: "request",
               requestId: env.requestId,
@@ -1772,7 +1775,8 @@ function apply(ctx) {
             role: "user",
             content: [{ type: "text", text: env.text }],
             source: {
-              kind: "session-manager",
+              kind: "user",
+              sessionManager: true,
               form: "relay",
               purpose: "receipt",
               requestId: env.requestId,

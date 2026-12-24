@@ -118,6 +118,7 @@
 
 - **回执空转**：症状是每完成一个请求就唤醒发起方一轮（有的只回一句“收到…无需操作”）。① 发送回执前 fresh 读 ledger 的 `receiptSentAt`，已有就跳过（DSH `deliverReceiptEntries` / Claude `forwardReceipts`）。② `session_task` 的同步 waiter 已经拿到结果时，把 `receiptSentAt` 一并写为当前时间（表示已随工具结果交付），之后不会再补发回执；`manageStop` 的等待者同样标。③ 同一轮完成的多条请求（同一 origin）从逐条变一条合并回执：DSH 与 Claude 都分组，一条消息里含 `requestIds` 和各自的答复（单条保持原格式），只为同 origin 唤醒一次。
 - **stale live**：DSH `getMainRecords` 的 `live` 只取 `Boolean(ctx.agents.get(sid))`（不再用 sessionQuery 的 `raw.live`）；Claude `readAll` 的 presence 行使用 `r.live !== false`；DSH `tickBridge` 每轮用 `ctx.agents.list()` 的 live id 集合，把所有不在该集合的 DSH presence（不限 90s TTL）清掉。这样插件加载前遗留的 raw.live/presence 残影不会再让 list/status 说 `live:true`，`delete` 对没有真实 agent 的残影可以走正常清理路径，不必重启。
+- **DSH 跨会话消息显示**：之前 DSH 的请求/回执 relay 用 `source.kind:'session-manager'`，客户端把非人工消息渲染成默认收起的「收到执行请求」trigger 卡（`TurnTriggerNodeView` 的 `useState(false)` 硬编码，工作步骤展示模式也改不了）。按用户选择改为普通用户气泡：DSH 内部的 4 个 relay source 设为 `kind:'user', sessionManager:true, form:'relay', purpose, requestId, ...`；`onSessionEvent` 的请求绑定改读 `source.sessionManager===true && purpose==='request'`（兼容旧 kind）。正文照旧注明“不是当前用户的发言”。测试断言请求/回执 source.kind 为 user + sessionManager。
 - **仍是边界**：如果旧 Agent 真的仍在 `ctx.agents` 注册表里（只是插件加载早于它、没捕获到 dispose handle），`live:true` 是真实状态、delete 仍返回 `needs_user`（不假删，需要重启或以其它方式释放）。本次修复的是 raw.live/presence 的 stale live，不把真正的活 Agent 说成死了。
 - **测试**：Node 40（DSH 14；新增 receiptSentAt 去重 + 同轮 2 条合并 + 1 条预标 skip；stale live/live:false/孤儿 presence 清理/delete 可完成；已有同步结果 assert receiptSentAt）→ Claude 9（同轮 3 请求，其中 1 条已有 receiptSentAt → 1 条 prompt.submit、仅另 2 条合并）。
 
