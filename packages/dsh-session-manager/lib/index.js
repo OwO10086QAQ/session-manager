@@ -529,17 +529,25 @@ function levelOrThrow(value) {
   if (!CHOICES.includes(value)) throw httpError(400, "invalid-level", "level \u53EA\u80FD\u662F none\u3001contact \u6216 manage\u3002");
   return value;
 }
-function createAccessService({ ledger, getMainRecords, syncAll }) {
-  async function titleMap() {
+function createAccessService({ ledger, getMainRecords, syncAll, lookupTitles, targetExists }) {
+  async function titlesFor(ids) {
+    const wanted = Array.from(new Set(ids.filter(Boolean)));
+    if (wanted.length === 0) return /* @__PURE__ */ new Map();
+    if (typeof lookupTitles === "function") {
+      const found = await lookupTitles(wanted);
+      if (found instanceof Map) return found;
+      return new Map(found && typeof found === "object" ? Object.entries(found) : []);
+    }
     const records = await getMainRecords();
     return new Map(records.map((record) => [record.id, record.title || ""]));
   }
   async function snapshot(target) {
-    const [levels, grants, titles] = await Promise.all([
+    const [levels, grants] = await Promise.all([
       ledger.levels(),
-      ledger.listGrants({ target }),
-      titleMap()
+      ledger.listGrants({ target })
     ]);
+    const sourceIds = grants.filter((grant) => grant.source.kind === "session" && grant.source.sessionId).map((grant) => grant.source.sessionId);
+    const titles = await titlesFor(sourceIds);
     const userGrant = grants.find((grant) => grant.source.kind === "user" && grant.valid);
     const levelFor = (id) => titles.get(id) || id;
     return {
@@ -615,8 +623,8 @@ function createAccessService({ ledger, getMainRecords, syncAll }) {
         await syncAll();
         return { ok: true, changed: result.revoked > 0, revoked: result.revoked, snapshot: await snapshot(target) };
       }
-      const records = await getMainRecords();
-      if (!records.some((record) => record.id === target)) {
+      const exists = typeof targetExists === "function" ? await targetExists(target) : (await getMainRecords()).some((record) => record.id === target);
+      if (!exists) {
         throw httpError(404, "target-not-found", "\u6CA1\u6709\u627E\u5230\u8FD9\u4E2A\u4E3B\u4F1A\u8BDD\uFF0C\u672A\u6388\u4E88\u4EFB\u4F55\u6743\u9650\u3002");
       }
       const grant = await ledger.grantByUser(target, level);
@@ -772,6 +780,16 @@ var MAX_REPLY = 12e3;
 var DEFAULT_WAIT_MS = 12e4;
 var CLAUDE_HELPER = fileURLToPath(new URL("../../claude-session-manager/helper/rpc.js", import.meta.url));
 var CLAUDE_PERMISSION_MODES = ["default", "acceptEdits", "bypassPermissions", "plan", "dontAsk", "auto"];
+var CREATE_ACCESS_LEVELS = ["none", "contact", "manage"];
+var ACCESS_RANK = { none: 0, contact: 1, manage: 2 };
+var CLAUDE_MODE_BOUNDARY = {
+  plan: { sandbox: "read-only", approval: "ask" },
+  default: { sandbox: "read-only", approval: "ask" },
+  dontAsk: { sandbox: "read-only", approval: "ask" },
+  acceptEdits: { sandbox: "workspace-write", approval: "ask" },
+  auto: { sandbox: "danger-full-access", approval: "ask" },
+  bypassPermissions: { sandbox: "danger-full-access", approval: "never" }
+};
 function fail(reason) {
   return { status: "failed", reason };
 }
@@ -1017,6 +1035,54 @@ function apply(ctx) {
     }
     records.push(...claudeById.values());
     return records;
+  }
+  async function accessTitleHints(ids) {
+    const wanted = new Set((Array.isArray(ids) ? ids : []).filter((id) => typeof id === "string"));
+    const titles = /* @__PURE__ */ new Map();
+    const dshIds = Array.from(wanted).filter((id) => id.startsWith("dsh:"));
+    await Promise.all(dshIds.map(async (id) => {
+      const title = await titleOf(id.slice(4));
+      if (title) titles.set(id, title);
+    }));
+    const claudeIds = new Set(Array.from(wanted).filter((id) => id.startsWith("claude:")));
+    if (claudeIds.size > 0) {
+      try {
+        const presences = await readPresence("claude", { env: process.env });
+        for (const presence of presences) {
+          if (presence?.id && claudeIds.has(String(presence.id)) && presence.title) titles.set(String(presence.id), String(presence.title));
+        }
+      } catch {
+      }
+      for (const row of claudeRowsCache) {
+        if (row?.id && claudeIds.has(String(row.id)) && row.title && !titles.has(String(row.id))) titles.set(String(row.id), String(row.title));
+      }
+    }
+    return titles;
+  }
+  async function accessTargetExists(id) {
+    if (typeof id !== "string") return false;
+    const separator = id.indexOf(":");
+    if (separator < 1) return false;
+    const runtime = id.slice(0, separator);
+    const rawId = id.slice(separator + 1);
+    if (runtime === "dsh") {
+      const rawRecords = await ctx.sessionQuery.listSessions();
+      return rawRecords.some((raw) => {
+        const header = raw?.header || {};
+        return String(header.id) === rawId && header.origin !== "subagent" && header.origin !== "side";
+      });
+    }
+    if (runtime === "claude") {
+      try {
+        const presences = await readPresence("claude", { env: process.env });
+        if (presences.some((presence) => String(presence?.id) === id)) return true;
+      } catch {
+      }
+      if (claudeRowsCache.some((row) => String(row?.id) === id)) return true;
+      const rows = await claudeAdminRows();
+      return rows.some((row) => String(row?.id) === id);
+    }
+    return false;
   }
   function workspaceMatches(record, query) {
     const q = norm(query);
@@ -1383,7 +1449,12 @@ function apply(ctx) {
       fromTitle = (await getMainRecords()).find((record) => record.id === env.fromId)?.title || fromTitle;
     } catch {
     }
-    return await manageHandler(env.args, { remote: { fromId: env.fromId, fromCwd: typeof env.fromCwd === "string" ? env.fromCwd : "", fromTitle: fromTitle || "Claude \u4E3B\u4F1A\u8BDD" } });
+    return await manageHandler(env.args, { remote: {
+      fromId: env.fromId,
+      fromCwd: typeof env.fromCwd === "string" ? env.fromCwd : "",
+      fromTitle: fromTitle || "Claude \u4E3B\u4F1A\u8BDD",
+      ...isPlainObject2(env.callerPermission) ? { callerPermission: env.callerPermission } : {}
+    } });
   }
   async function drainDshMailbox() {
     let items;
@@ -1629,11 +1700,10 @@ function apply(ctx) {
     };
   }
   function claudePermissionAllowedFromDsh(callerSpec, requested) {
-    if (requested === "plan") return true;
-    if (requested === "bypassPermissions") return callerSpec?.sandbox === "danger-full-access" && callerSpec?.approval === "never";
-    return false;
+    const required = CLAUDE_MODE_BOUNDARY[requested];
+    return Boolean(required && permissionWithin(callerSpec, required));
   }
-  async function manageCreateClaude(args, auth, exec) {
+  async function manageCreateClaude(args, auth, exec, access) {
     if (args.mode !== void 0) {
       return { status: "unsupported", reason: "Claude Code \u6CA1\u6709\u4E0E DSH agent preset \u540C\u4E49\u7684\u72EC\u7ACB\u6A21\u5F0F\uFF1B\u6CA1\u6709\u521B\u5EFA\u4F1A\u8BDD\u3002\u6267\u884C\u6743\u9650\u8BF7\u7528 permission \u4F20 Claude permissionMode\u3002" };
     }
@@ -1642,27 +1712,28 @@ function apply(ctx) {
     }
     const cwdRes = await resolveClaudeCreateCwd(args.workspace, auth.agent);
     if (!cwdRes.ok) return cwdRes.out;
+    let requestedMode = "default";
     if (args.permission !== void 0) {
-      const mode = args.permission.trim();
-      if (!CLAUDE_PERMISSION_MODES.includes(mode)) {
-        return { status: "unsupported", reason: "Claude \u6CA1\u6709\u8FD9\u4E2A permissionMode\uFF1A" + mode + "\u3002\u53EF\u9009\uFF1A" + CLAUDE_PERMISSION_MODES.join(", ") + "\u3002\u6CA1\u6709\u521B\u5EFA\u4F1A\u8BDD\u3002" };
+      requestedMode = args.permission.trim();
+      if (!CLAUDE_PERMISSION_MODES.includes(requestedMode)) {
+        return { status: "unsupported", reason: "Claude \u6CA1\u6709\u8FD9\u4E2A permissionMode\uFF1A" + requestedMode + "\u3002\u53EF\u9009\uFF1A" + CLAUDE_PERMISSION_MODES.join(", ") + "\u3002\u6CA1\u6709\u521B\u5EFA\u4F1A\u8BDD\u3002" };
       }
-      const callerName = ctx.permissionPresets.current(auth.agent.session);
-      let callerSpec;
-      try {
-        callerSpec = ctx.permissionPresets.resolve(callerName);
-      } catch {
-        return { status: "needs_user", reason: "\u65E0\u6CD5\u786E\u5B9A\u5F53\u524D DSH \u4F1A\u8BDD\u7684\u6267\u884C\u6743\u9650\u8FB9\u754C\uFF0C\u4E0D\u80FD\u8BC1\u660E\u65B0\u5EFA Claude \u4F1A\u8BDD\u7684 permissionMode \u4E0D\u8D8A\u6743\uFF1B\u672A\u521B\u5EFA\u3002" };
-      }
-      if (!claudePermissionAllowedFromDsh(callerSpec, mode)) {
-        return { status: "needs_user", reason: "Claude permissionMode\u300C" + mode + "\u300D\u4E0E\u672C\u673A DSH \u5F53\u524D\u6267\u884C\u6743\u9650\u300C" + callerName + "\u300D\u7684\u5BA1\u6279\u8BED\u4E49\u4E0D\u80FD\u53EF\u9760\u6BD4\u8F83\uFF1B\u4E0D\u80FD\u501F\u65B0\u5EFA\u4F1A\u8BDD\u6765\u7ED5\u8FC7\u5F53\u524D\u6743\u9650\u3002\u53EF\u4EE5\u7701\u7565 permission \u4F7F\u7528 Claude \u9ED8\u8BA4\uFF0C\u6216\u7531\u7528\u6237\u521B\u5EFA\u8BE5\u4F1A\u8BDD\u3002", requested_permission: mode, caller_permission: callerName };
-      }
+    }
+    const callerName = ctx.permissionPresets.current(auth.agent.session);
+    let callerSpec;
+    try {
+      callerSpec = ctx.permissionPresets.resolve(callerName);
+    } catch {
+      return { status: "needs_user", reason: "\u65E0\u6CD5\u786E\u5B9A\u5F53\u524D DSH \u4F1A\u8BDD\u7684\u6267\u884C\u6743\u9650\u8FB9\u754C\uFF0C\u4E0D\u80FD\u8BC1\u660E\u65B0\u5EFA Claude \u4F1A\u8BDD\u7684 permissionMode \u4E0D\u8D8A\u6743\uFF1B\u672A\u521B\u5EFA\u3002" };
+    }
+    if (!claudePermissionAllowedFromDsh(callerSpec, requestedMode)) {
+      return { status: "needs_user", reason: "\u8BF7\u6C42\u7684 Claude permissionMode\u300C" + requestedMode + "\u300D\u9AD8\u4E8E\u5F53\u524D DSH \u6267\u884C\u6743\u9650\u300C" + callerName + "\u300D\u53EF\u6388\u7684\u4FDD\u5B88\u4E0A\u9650\uFF1B\u4E0D\u80FD\u501F\u65B0\u5EFA\u4F1A\u8BDD\u63D0\u6743\u3002\u53EF\u964D\u4F4E permission \u6216\u7531\u7528\u6237\u521B\u5EFA\u3002", requested_permission: requestedMode, caller_permission: callerName };
     }
     const payload = { cwd: cwdRes.cwd };
     if (args.title !== void 0) payload.title = args.title.trim();
     if (args.model !== void 0) payload.model = args.model.trim();
     if (args.reasoning_effort !== void 0) payload.effort = args.reasoning_effort.trim();
-    if (args.permission !== void 0) payload.permissionMode = args.permission.trim();
+    payload.permissionMode = requestedMode;
     let created;
     try {
       created = await callClaudeHelper("admin.create", payload);
@@ -1672,11 +1743,20 @@ function apply(ctx) {
     if (created?.status !== "completed" || !created.session?.id) return created || fail("Claude admin \u6CA1\u6709\u8FD4\u56DE\u65B0\u4F1A\u8BDD\u3002");
     claudeRowsAt = 0;
     const requested = { runtime: "claude", workspace: cwdRes.cwd };
-    for (const field of ["title", "permission", "model", "reasoning_effort"]) {
+    for (const field of ["title", "permission", "model", "reasoning_effort", "access"]) {
       if (args[field] !== void 0) requested[field] = args[field];
     }
-    const actual = { ...created.actual, runtime: "claude", cwd: created.actual?.cwd || cwdRes.cwd };
+    const actual = { ...created.actual, runtime: "claude", cwd: created.actual?.cwd || cwdRes.cwd, permission: requestedMode };
     const meta = { session_id: created.session.id, requested, actual, init: created.init || null };
+    if (access !== "none") {
+      try {
+        await ledger.grantBySession({ from: auth.actorKey, to: created.session.id, level: access, sourceSession: auth.actorKey });
+        actual.access = access;
+        await syncAll();
+      } catch (error) {
+        return { status: "failed", ...meta, reason: "Claude \u4F1A\u8BDD\u5DF2\u521B\u5EFA\uFF0C\u4F46\u6388\u4E88\u8BBF\u95EE\u6863\u4F4D\u5931\u8D25\uFF1A" + errorText(error) };
+      }
+    } else actual.access = "none";
     if (args.message !== void 0) {
       const target = {
         ...created.session,
@@ -1711,7 +1791,10 @@ function apply(ctx) {
     }
     if (args.expect_reply !== void 0 && typeof args.expect_reply !== "boolean") return fail("expect_reply \u5FC5\u987B\u662F true \u6216 false\u3002");
     if (args.message !== void 0 && !args.message.trim()) return fail("message \u4E0D\u80FD\u4E3A\u7A7A\u5B57\u7B26\u4E32\u3002");
-    if (wantedRuntime === "claude") return await manageCreateClaude(args, auth, exec);
+    const access = args.access === void 0 ? "none" : args.access;
+    if (typeof access !== "string" || !CREATE_ACCESS_LEVELS.includes(access)) return fail("access \u53EA\u80FD\u662F none\u3001contact \u6216 manage\u3002");
+    if (ACCESS_RANK[access] > ACCESS_RANK[auth.level]) return fail("access \u4E0D\u80FD\u9AD8\u4E8E\u81EA\u5DF1\u7684\u5F53\u524D\u6863\u4F4D\u3002");
+    if (wantedRuntime === "claude") return await manageCreateClaude(args, auth, exec, access);
     const wsRes = await resolveWorkspaceForCreate(args.workspace, auth.remote ? { session: { id: "", header: { cwd: auth.remote.fromCwd || "" } } } : auth.agent);
     if (!wsRes.ok) return wsRes.out;
     const workspace = wsRes.workspace;
@@ -1737,9 +1820,20 @@ function apply(ctx) {
     }
     let callerPermission;
     let callerSpec;
+    let remoteMode = "";
     if (auth.remote) {
-      callerPermission = "\u53EA\u8BFB + \u9700\u5BA1\u6279\uFF08\u8DE8\u5BBF\u4E3B\u6700\u4F4E\u8FB9\u754C\uFF09";
-      callerSpec = { sandbox: "read-only", approval: "ask" };
+      const snapshot = auth.remote.callerPermission;
+      remoteMode = isPlainObject2(snapshot) && typeof snapshot.mode === "string" ? snapshot.mode : "";
+      callerPermission = remoteMode ? "Claude Code / " + remoteMode : "Claude Code\uFF08\u6743\u9650\u5FEB\u7167\u4E0D\u53EF\u7528\uFF09";
+      callerSpec = isPlainObject2(snapshot) && snapshot.rulesClean === true && remoteMode ? CLAUDE_MODE_BOUNDARY[remoteMode] || null : null;
+      if (!callerSpec) {
+        return {
+          status: "needs_user",
+          requested_permission: requestedPermission,
+          ...remoteMode ? { caller_permission_mode: remoteMode } : {},
+          reason: "\u65E0\u6CD5\u4ECE Claude \u7BA1\u7406\u4F1A\u8BDD\u53D6\u5F97\u53EF\u6BD4\u8F83\u7684\u771F\u5B9E\u6743\u9650\u6A21\u5F0F\uFF0C\u6216\u5B83\u8BBE\u7F6E\u4E86\u989D\u5916\u7684\u6743\u9650\u89C4\u5219/\u76EE\u5F55\uFF1B\u4E0D\u80FD\u8BC1\u660E\u65B0\u5EFA DSH \u4F1A\u8BDD\u4E0D\u8D8A\u6743\u3002\u6CA1\u6709\u521B\u5EFA\u4F1A\u8BDD\u3002"
+        };
+      }
     } else {
       callerPermission = ctx.permissionPresets.current(auth.agent.session);
       try {
@@ -1755,16 +1849,16 @@ function apply(ctx) {
       return { status: "needs_user", reason: "\u65E0\u6CD5\u89E3\u6790\u6267\u884C\u6743\u9650 " + requestedPermission + "\uFF1A" + errorText(error) };
     }
     if (!permissionWithin(callerSpec, requestedSpec)) {
-      const remoteReason = "Claude \u7BA1\u7406\u8005\u8DE8\u5BBF\u4E3B\u521B\u5EFA DSH \u4F1A\u8BDD\u65F6\uFF0C\u53EA\u5141\u8BB8\u4E0E DSH\u300C\u53EA\u8BFB + \u9700\u5BA1\u6279\u300D\u7B49\u4EF7\u6216\u66F4\u53D7\u9650\u7684\u6267\u884C\u6743\u9650\uFF08\u4F8B\u5982 permission=read-only\uFF09\uFF1B\u65E0\u6CD5\u4ECE Claude \u7684\u6743\u9650\u6A21\u5F0F\u8BC1\u660E\u66F4\u9AD8\u6743\u9650\u4E0D\u8D8A\u7EA7\u3002" + (args.permission === void 0 ? " \u8FD9\u6B21\u6CA1\u6709\u6307\u5B9A permission\uFF0CDSH \u9ED8\u8BA4\u503C " + requestedPermission + " \u8D85\u51FA\u8BE5\u8FB9\u754C\uFF1B\u8BF7\u663E\u5F0F\u964D\u4F4E permission\uFF0C\u6216\u7531\u7528\u6237\u5728\u672C\u673A\u521B\u5EFA\u4F1A\u8BDD\u3002" : " \u8BF7\u6C42\u7684 preset " + requestedPermission + " \u8D85\u51FA\u8BE5\u8FB9\u754C\u3002");
+      const remoteReason = "Claude \u7BA1\u7406\u4F1A\u8BDD\u5F53\u524D\u6743\u9650\u6A21\u5F0F\u300C" + remoteMode + "\u300D\u7684\u53EF\u6388\u4E0A\u9650\u4E0D\u8DB3\u4EE5\u521B\u5EFA\u4F7F\u7528 DSH \u6267\u884C\u6743\u9650\u300C" + requestedPermission + "\u300D\u7684\u4F1A\u8BDD\uFF1B\u4E0D\u80FD\u501F\u65B0\u5EFA\u4F1A\u8BDD\u63D0\u6743\u3002" + (args.permission === void 0 ? " \u8FD9\u6B21\u6CA1\u6709\u6307\u5B9A permission\uFF0CDSH \u9ED8\u8BA4\u503C\u8D85\u8FC7\u8BE5\u4E0A\u9650\uFF1B\u8BF7\u663E\u5F0F\u964D\u4F4E permission\uFF0C\u6216\u7531\u7528\u6237\u5728\u672C\u673A\u521B\u5EFA\u4F1A\u8BDD\u3002" : " \u8BF7\u964D\u4F4E permission\uFF0C\u6216\u7531\u7528\u6237\u5728\u672C\u673A\u521B\u5EFA\u4F1A\u8BDD\u3002");
       return {
         status: "needs_user",
         reason: auth.remote ? remoteReason : "\u8BF7\u6C42\u7684\u6267\u884C\u6743\u9650\uFF08" + requestedPermission + "\uFF09\u9AD8\u4E8E\u5F53\u524D\u4F1A\u8BDD\u81EA\u5DF1\u7684\u6267\u884C\u6743\u9650\uFF08" + callerPermission + "\uFF09\uFF1B\u4E0D\u80FD\u501F\u65B0\u5EFA\u4F1A\u8BDD\u63D0\u6743\u3002\u53EF\u4EE5\u5148\u964D\u4F4E permission\uFF0C\u6216\u7531\u7528\u6237\u8C03\u6574\u540E\u91CD\u8BD5\u3002",
-        ...auth.remote ? { remote_permission_boundary: "read-only + ask" } : { caller_permission: callerPermission },
+        ...auth.remote ? { caller_permission_mode: remoteMode } : { caller_permission: callerPermission },
         requested_permission: requestedPermission
       };
     }
     const requested = { runtime: "dsh", workspace: workspace.path };
-    for (const field of ["title", "mode", "permission", "model", "provider", "reasoning_effort"]) {
+    for (const field of ["title", "mode", "permission", "model", "provider", "reasoning_effort", "access"]) {
       if (args[field] !== void 0) requested[field] = args[field];
     }
     let created;
@@ -1840,6 +1934,15 @@ function apply(ctx) {
     } catch (error) {
       return { status: "failed", reason: "\u4F1A\u8BDD\u5DF2\u521B\u5EFA\uFF0C\u4F46\u5E94\u7528\u90E8\u5206\u8BBE\u7F6E\u5931\u8D25\uFF1A" + errorText(error), session_id: targetId, requested, actual };
     }
+    if (access !== "none") {
+      try {
+        await ledger.grantBySession({ from: auth.actorKey, to: targetId, level: access, sourceSession: auth.actorKey });
+        actual.access = access;
+      } catch (error) {
+        return { status: "failed", reason: "DSH \u4F1A\u8BDD\u5DF2\u521B\u5EFA\uFF0C\u4F46\u6388\u4E88\u8BBF\u95EE\u6863\u4F4D\u5931\u8D25\uFF1A" + errorText(error), session_id: targetId, requested, actual };
+      }
+      await syncAll();
+    } else actual.access = "none";
     const meta = { session_id: targetId, requested, actual };
     if (args.message !== void 0) {
       const record = {
@@ -2057,7 +2160,7 @@ function apply(ctx) {
     const allowedByAction = {
       list: ["action", "query", "workspace", "runtime", "include_archived"],
       status: ["action", "to", "workspace"],
-      create: ["action", "runtime", "workspace", "title", "mode", "permission", "model", "provider", "reasoning_effort", "message", "expect_reply"],
+      create: ["action", "runtime", "workspace", "title", "mode", "permission", "model", "provider", "reasoning_effort", "message", "expect_reply", "access"],
       stop: ["action", "to", "workspace"],
       resume: ["action", "to", "workspace"],
       archive: ["action", "to", "workspace"],
@@ -2131,7 +2234,7 @@ function apply(ctx) {
   };
   const sessionManage = {
     name: "session_manage",
-    description: "\u7BA1\u7406\u5DF2\u6388\u6743\u7ED9\u4F60\u7684\u4E3B\u4F1A\u8BDD\uFF08DSH \u6216\u5DF2\u63A5\u5165\u7684 Claude Code\uFF09\uFF1B\u4E00\u6B21\u53EA\u505A\u4E00\u4E2A action\u3002list \u53EF\u6309 query/workspace/runtime \u67E5\u4E3B\u4F1A\u8BDD\uFF08include_archived \u53EF\u542B\u5F52\u6863\uFF09\uFF1Bstatus(to)\uFF1Bcreate \u7684 runtime \u53EF\u4E3A dsh \u6216 claude\uFF08\u9ED8\u8BA4 dsh\uFF09\uFF0C\u4E00\u6B21\u7ED9 workspace\u3001title\u3001mode\u3001permission\u3001model\u3001provider\u3001reasoning_effort\uFF0C\u5E76\u53EF\u9644 message \u53D1\u9996\u6761\u8BF7\u6C42\uFF1Bmode/provider \u5728 Claude \u65E0\u540C\u4E49\u80FD\u529B\u65F6\u8FD4\u56DE unsupported\u3002stop/resume/archive/unarchive \u5DF2\u63A5\u5165\u4E24\u5BBF\u4E3B\uFF1Bstop \u53EA\u505C\u5F53\u524D\u8F6E\uFF0CClaude \u53EA\u80FD\u505C\u672C\u63D2\u4EF6\u6301\u6709\u7684\u4F1A\u8BDD\uFF0C\u5916\u90E8\u7EC8\u7AEF\u6301\u6709\u5C31\u4E0D\u62A2\uFF1Bresume \u53EA\u5728\u5355\u4E3B\u65F6\u6062\u590D\uFF1Bdelete \u672C\u7248\u4E0D\u652F\u6301\uFF1Bgrant(to,level=contact|manage)\u3001revoke(to) \u53EA\u52A8\u81EA\u5DF1\u53D1\u51FA\u7684\u6388\u6743\uFF0Clist_access \u53EF\u8DE8\u5BBF\u4E3B\u3002\u4E0D\u80FD\u6539\u5DF2\u6709\u4F1A\u8BDD\u7684\u8BBE\u7F6E\u3002",
+    description: "\u7BA1\u7406\u5DF2\u6388\u6743\u7ED9\u4F60\u7684\u4E3B\u4F1A\u8BDD\uFF08DSH \u6216\u5DF2\u63A5\u5165\u7684 Claude Code\uFF09\uFF1B\u4E00\u6B21\u53EA\u505A\u4E00\u4E2A action\u3002list \u53EF\u6309 query/workspace/runtime \u67E5\u4E3B\u4F1A\u8BDD\uFF08include_archived \u53EF\u542B\u5F52\u6863\uFF09\uFF1Bstatus(to)\uFF1Bcreate \u7684 runtime \u53EF\u4E3A dsh \u6216 claude\uFF08\u9ED8\u8BA4 dsh\uFF09\uFF0C\u4E00\u6B21\u7ED9 workspace\u3001title\u3001mode\u3001permission\u3001model\u3001provider\u3001reasoning_effort\uFF0C\u5E76\u53EF\u5728\u540C\u4E00\u8C03\u7528\u91CC\u9644 message \u53D1\u9996\u6761\u8BF7\u6C42\u3002create \u8FD8\u53EF\u9009 access=none|contact|manage\uFF08\u9ED8\u8BA4 none\uFF09\uFF1A\u4F1A\u8BDD\u5EFA\u597D\u540E\u7531\u4F60\u8F6C\u6388\uFF0C\u4E0D\u80FD\u9AD8\u4E8E\u81EA\u5DF1\uFF1B\u65B0\u5EFA\u672C\u8EAB\u4E0D\u4F1A\u81EA\u52A8\u83B7\u5F97\u5DE5\u5177\u3002permission \u4F1A\u6BD4\u8F83\u53D1\u8D77\u8005\u771F\u5B9E\u6267\u884C\u6743\u9650\u4E0E\u76EE\u6807\u6A21\u5F0F\u4E0A\u9650\uFF0C\u4E0D\u80FD\u8D8A\u7EA7\uFF1AClaude \u7BA1\u7406\u8005\u7531\u5B98\u65B9 state.get \u8BFB\u53D6\u5176 permission mode\uFF08\u82E5\u8FD8\u6709 allow/deny/ask \u89C4\u5219\u6216\u989D\u5916\u76EE\u5F55\u5219\u65E0\u6CD5\u8DE8\u5BBF\u4E3B\u6BD4\u8F83\uFF0C\u4F1A needs_user\uFF09\uFF1BDSH \u7BA1\u7406\u8005\u4E0E Claude permissionMode \u6309\u4FDD\u5B88\u7684\u6743\u9650\u4E0A\u9650\u6620\u5C04\u6BD4\u8F83\uFF08\u4E0D\u80FD\u628A Claude bypass \u5F53\u6210 DSH \u53EF\u6388\u66F4\u9AD8\u6743\u9650\u7684\u4F8B\u5916\uFF09\u3002mode/provider \u5728 Claude \u65E0\u540C\u4E49\u80FD\u529B\u65F6\u8FD4\u56DE unsupported\u3002stop/resume/archive/unarchive \u5DF2\u63A5\u5165\u4E24\u5BBF\u4E3B\uFF1Bstop \u53EA\u505C\u5F53\u524D\u8F6E\uFF0CClaude \u53EA\u80FD\u505C\u672C\u63D2\u4EF6\u6301\u6709\u7684\u4F1A\u8BDD\uFF0C\u5916\u90E8\u7EC8\u7AEF\u6301\u6709\u5C31\u4E0D\u62A2\uFF1Bresume \u53EA\u5728\u5355\u4E3B\u65F6\u6062\u590D\uFF1Bdelete \u672C\u7248\u4E0D\u652F\u6301\uFF1Bgrant(to,level=contact|manage)\u3001revoke(to) \u53EA\u52A8\u81EA\u5DF1\u53D1\u51FA\u7684\u6388\u6743\uFF0Clist_access \u53EF\u8DE8\u5BBF\u4E3B\u3002\u4E0D\u80FD\u6539\u5DF2\u6709\u4F1A\u8BDD\u7684\u8BBE\u7F6E\u3002",
     parameters: {
       type: "object",
       properties: {
@@ -2143,12 +2246,13 @@ function apply(ctx) {
         include_archived: { type: "boolean", description: "list\uFF1A\u662F\u5426\u4E5F\u5217\u51FA\u5DF2\u5F52\u6863\u4F1A\u8BDD\u3002" },
         title: { type: "string", description: "create\uFF1A\u65B0\u4F1A\u8BDD\u6807\u9898\u3002" },
         mode: { type: "string", description: "create\uFF1ADSH \u7684 agent preset / \u6A21\u5F0F id\uFF1BClaude \u65E0\u72EC\u7ACB\u540C\u4E49 mode\u3002" },
-        permission: { type: "string", description: "create\uFF1A\u6267\u884C\u6743\u9650\uFF08DSH preset \u540D\u6216 Claude permissionMode\uFF09\uFF1B\u4E0D\u80FD\u9AD8\u4E8E\u8C03\u7528\u8005\uFF1BClaude \u7BA1\u7406\u8005\u53EA\u53EF\u6307\u5B9A plan\uFF0CDSH \u5168\u6743\u8C03\u7528\u8005\u53EF\u6307\u5B9A bypassPermissions\uFF0C\u5176\u4ED6\u60C5\u5F62\u4F1A needs_user\u3002" },
+        permission: { type: "string", description: "create\uFF1A\u6267\u884C\u6743\u9650\uFF08DSH preset \u540D\u6216 Claude permissionMode\uFF09\uFF1B\u6309\u8C03\u7528\u8005\u771F\u5B9E\u6743\u9650\u4E0E\u6A21\u5F0F\u4E0A\u9650\u6BD4\u8F83\uFF0C\u4E0D\u80FD\u8D8A\u7EA7\u3002Claude \u7BA1\u7406\u8005\u7684\u6A21\u5F0F\u4ECE\u5BBF\u4E3B state.get \u8BFB\u53D6\uFF1BDSH \u7BA1\u7406\u8005\u6309 permissionPresets \u4E0E Claude \u6A21\u5F0F\u4E0A\u9650\u6BD4\u8F83\u3002\u65E0\u6CD5\u6BD4\u8F83\u6216\u8D8A\u7EA7\u4F1A needs_user\uFF0C\u7701\u7565\u7528\u76EE\u6807\u9ED8\u8BA4\u5E76\u6309\u540C\u4E00\u4E0A\u9650\u6BD4\u8F83\u3002" },
         model: { type: "string", description: "create\uFF1A\u65B0\u4F1A\u8BDD\u6A21\u578B\u3002" },
         provider: { type: "string", description: "create\uFF1A\u6A21\u578B provider\uFF08\u6362 provider \u65F6\u9700\u540C\u65F6\u7ED9 model\uFF09\u3002" },
         reasoning_effort: { type: "string", description: "create\uFF1A\u63A8\u7406\u7B49\u7EA7\u3002" },
         message: { type: "string", description: "create\uFF1A\u521B\u5EFA\u540E\u7ACB\u5373\u53D1\u4E00\u6761\u9996\u6761\u8BF7\u6C42\uFF08\u53EF\u9009\uFF09\u3002" },
         expect_reply: { type: "boolean", description: "create \u7684 message \u662F\u5426\u7B49\u6700\u7EC8\u7B54\u590D\uFF1B\u9ED8\u8BA4 true\u3002" },
+        access: { type: "string", enum: ["none", "contact", "manage"], description: "create\uFF1A\u5EFA\u597D\u540E\u6388\u4E88\u65B0\u4F1A\u8BDD\u7684\u8DE8\u4F1A\u8BDD\u6863\u4F4D\uFF0C\u9ED8\u8BA4 none\uFF1B\u7BA1\u7406\u8C03\u7528\u8005\u6700\u591A\u53EF\u6388 manage\uFF0C\u4E0D\u80FD\u9AD8\u4E8E\u81EA\u5DF1\u3002" },
         level: { type: "string", enum: ["contact", "manage"], description: "grant\uFF1A\u8F6C\u6388\u7684\u6863\u4F4D\uFF0C\u4E0D\u80FD\u8D85\u8FC7\u81EA\u5DF1\u3002" }
       },
       required: ["action"],
@@ -2180,7 +2284,7 @@ function apply(ctx) {
     }
   };
   ctx.effect(() => ctx.tools.include(registry), "session-manager: scoped session tools");
-  attachAccessRoutes(ctx, { ledger, getMainRecords, syncAll });
+  attachAccessRoutes(ctx, { ledger, getMainRecords, syncAll, lookupTitles: accessTitleHints, targetExists: accessTargetExists });
   ctx.on("agent/created", ({ agent }) => {
     if (!disposed) void syncAll();
   });

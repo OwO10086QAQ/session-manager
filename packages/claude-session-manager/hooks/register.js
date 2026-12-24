@@ -11,6 +11,23 @@ var TICK_MS = 1200;
 var MAX_REPLY = 12e3;
 var RUNTIMES = ["dsh", "claude"];
 var LEVELS = ["contact", "manage"];
+var SANDBOX_RANK = { "read-only": 0, "workspace-write": 1, "danger-full-access": 2 };
+var APPROVAL_RANK = { ask: 0, never: 1 };
+var CLAUDE_PERMISSION_MODES = ["default", "acceptEdits", "bypassPermissions", "plan", "dontAsk", "auto"];
+var CLAUDE_MODE_BOUNDARY = {
+  plan: { sandbox: "read-only", approval: "ask" },
+  default: { sandbox: "read-only", approval: "ask" },
+  dontAsk: { sandbox: "read-only", approval: "ask" },
+  acceptEdits: { sandbox: "workspace-write", approval: "ask" },
+  auto: { sandbox: "danger-full-access", approval: "ask" },
+  bypassPermissions: { sandbox: "danger-full-access", approval: "never" }
+};
+function boundaryWithin(caller, requested) {
+  if (!caller || !requested) return false;
+  const a = SANDBOX_RANK[caller.sandbox], b = SANDBOX_RANK[requested.sandbox];
+  const x = APPROVAL_RANK[caller.approval], y = APPROVAL_RANK[requested.approval];
+  return a !== void 0 && b !== void 0 && x !== void 0 && y !== void 0 && b <= a && y <= x;
+}
 var host = null;
 var localUuidCounter = 0;
 var adminRowsCache = [];
@@ -154,7 +171,7 @@ function parseRequest(text) {
   return id[1];
 }
 var taskDescription = "\u5411\u53E6\u4E00\u4E2A\u4E3B\u4F1A\u8BDD\uFF08DSH \u6216 Claude Code\uFF0C\u53EF\u8DE8\u5DE5\u4F5C\u533A\uFF09\u53D1\u4E00\u6761\u5177\u4F53\u8BF7\u6C42\u6216\u544A\u77E5\u3002to \u7528\u7A33\u5B9A ID \u6216\u552F\u4E00\u6807\u9898\uFF1B\u7ED3\u679C\u6A21\u7CCA\u4F1A\u8FD4\u56DE candidates \u4E14\u4E0D\u53D1\u9001\u3002expect_reply \u9ED8\u8BA4 true\uFF1A\u63A5\u53D7\u540E\u4E0D\u7528\u8F6E\u8BE2\u3001\u4E0D\u91CD\u53D1\uFF0C\u5BBF\u4E3B\u4F1A\u5728\u76EE\u6807\u5B8C\u6210\u8FD9\u4E00\u8F6E\u540E\u81EA\u52A8\u7ED9\u53D1\u8D77\u4F1A\u8BDD\u6295\u9012\u4E00\u6B21\u53EF\u89C1\u56DE\u6267\u3002expect_reply=false \u53EA\u6295\u9012\uFF0C\u4E0D\u7B49\u5F85\u7B54\u590D\u3002";
-var manageDescription = "\u7BA1\u7406\u5DF2\u6388\u6743\u7ED9\u4F60\u7684\u4E3B\u4F1A\u8BDD\uFF08DSH \u6216 Claude Code\uFF09\uFF1B\u4E00\u6B21\u53EA\u505A\u4E00\u4E2A action\u3002list/status/grant/revoke/list_access \u53EF\u8DE8\u5BBF\u4E3B\uFF1Bcreate/stop/resume/archive/unarchive \u4E5F\u53EF\u5BF9\u4EFB\u4E00\u5BBF\u4E3B\u6267\u884C\uFF0C\u8DEF\u7531\u7531\u5BBF\u4E3B\u63D2\u4EF6\u81EA\u52A8\u5904\u7406\u3002create \u7701\u7565 runtime \u5C31\u5728\u5F53\u524D\u5BBF\u4E3B\u521B\u5EFA\uFF0Cruntime \u53EF\u6307\u5B9A dsh \u6216 claude\uFF1B\u53EF\u8BBE workspace\u3001title\u3001model\u3001reasoning_effort\uFF0C\u5E76\u53EF\u9644\u9996\u6761 message\u3002Claude \u6CA1\u6709\u4E0E DSH \u540C\u4E49\u7684 mode/provider\uFF0C\u76EE\u6807\u4E3A Claude \u65F6\u4F20\u4E86\u4F1A\u8FD4\u56DE unsupported\uFF1BClaude \u7BA1\u7406\u8005\u8DE8\u5BBF\u4E3B\u521B\u5EFA DSH \u4F1A\u8BDD\u65F6\uFF0C\u65E0\u6CD5\u6BD4\u8F83\u4E24\u5BBF\u4E3B\u6743\u9650\uFF0C\u53EA\u5141\u8BB8\u663E\u5F0F permission=read-only\uFF08\u7701\u7565\u65F6\u82E5 DSH \u9ED8\u8BA4\u8D85\u51FA\u53EA\u8BFB\u8FB9\u754C\u4F1A needs_user\uFF09\uFF0CClaude \u76EE\u6807\u5219\u53EA\u53EF\u7531\u7BA1\u7406\u8005\u6307\u5B9A plan\uFF0C\u5176\u4ED6\u8BF7\u7528\u6237\u5F00\u3002stop \u53EA\u505C\u672C\u63D2\u4EF6\u6301\u6709\u6216\u53EF\u63A7\u7684\u5F53\u524D\u8F6E\uFF0C\u4E0D\u78B0\u5916\u90E8\u6D3B\u7EC8\u7AEF\uFF1Bresume \u53EA\u5728\u65E0\u6D3B\u8FDB\u7A0B\u65F6\u4E14\u5355\u4E3B\uFF1Barchive/unarchive \u662F\u76EE\u6807\u5BBF\u4E3B\u5B98\u65B9\u53EF\u9006\u5F52\u6863\uFF1Bdelete \u672C\u7248\u4E0D\u652F\u6301\u3002grant \u4E0D\u80FD\u8D85\u8FC7\u81EA\u5DF1\u4E14\u4E0D\u80FD\u7ED9\u81EA\u5DF1\uFF1Brevoke \u53EA\u52A8\u81EA\u5DF1\u53D1\u51FA\u7684\u6388\u6743\uFF1B\u4E0D\u80FD\u6539\u5DF2\u6709\u4F1A\u8BDD\u8BBE\u7F6E\u3002";
+var manageDescription = "\u7BA1\u7406\u5DF2\u6388\u6743\u7ED9\u4F60\u7684\u4E3B\u4F1A\u8BDD\uFF08DSH \u6216 Claude Code\uFF09\uFF1B\u4E00\u6B21\u53EA\u505A\u4E00\u4E2A action\u3002list/status/grant/revoke/list_access \u53EF\u8DE8\u5BBF\u4E3B\uFF1Bcreate/stop/resume/archive/unarchive \u4E5F\u53EF\u5BF9\u4EFB\u4E00\u5BBF\u4E3B\u6267\u884C\uFF0C\u8DEF\u7531\u7531\u5BBF\u4E3B\u63D2\u4EF6\u81EA\u52A8\u5904\u7406\u3002create \u7701\u7565 runtime \u5C31\u5728\u5F53\u524D\u5BBF\u4E3B\u521B\u5EFA\uFF0Cruntime \u53EF\u6307\u5B9A dsh \u6216 claude\uFF1B\u53EF\u8BBE workspace\u3001title\u3001model\u3001reasoning_effort\uFF0C\u5E76\u53EF\u9644\u9996\u6761 message\u3002\u8FD8\u53EF\u9009 access=none|contact|manage\uFF08\u9ED8\u8BA4 none\uFF09\uFF1A\u65B0\u4F1A\u8BDD\u5EFA\u597D\u540E\u7531\u4F60\u8F6C\u6388\uFF0C\u4E0D\u80FD\u9AD8\u4E8E\u81EA\u5DF1\u7684\u6863\u4F4D\uFF1B\u6CA1\u6388\u6743\u5B83\u4E0D\u4F1A\u81EA\u52A8\u62FF\u5230\u5DE5\u5177\u3002Claude \u6CA1\u6709\u4E0E DSH \u540C\u4E49\u7684 mode/provider\uFF0C\u76EE\u6807\u4E3A Claude \u65F6\u4F20\u4E86\u4F1A\u8FD4\u56DE unsupported\u3002create \u7684\u6267\u884C\u6743\u9650\u6309\u8C03\u7528\u8005\u771F\u5B9E\u6743\u9650\u6BD4\u8F83\uFF0C\u4E0D\u80FD\u8D8A\u7EA7\uFF1A\u672C\u673A Claude \u7BA1\u7406\u8005\u7528\u5B98\u65B9 state.get \u7684 mode \u4E0E rules\uFF1BClaude\u2192DSH \u65F6\u82E5\u6709\u989D\u5916\u6743\u9650\u89C4\u5219\u6216\u76EE\u5F55\u4F1A needs_user\u3002\u6743\u9650\u6A21\u5F0F\u6309\u4FDD\u5B88\u4E0A\u9650\u8868\u6BD4\u8F83\uFF1Adefault/plan/dontAsk \u2264 read-only+ask\uFF0CacceptEdits \u2264 workspace-write+ask\uFF0Cauto \u2264 danger-full-access+ask\uFF08\u4E0D\u80FD\u5F53\u4F5C bypass\uFF09\uFF0CbypassPermissions \u2264 danger-full-access+never\uFF1BDSH \u7684 permission preset \u4E5F\u7528\u540C\u4E00\u8868\u6620\u5C04\u4E3A Claude \u76EE\u6807\u7684\u4E0B\u9650\u3002\u65E0\u6CD5\u5224\u5B9A\u65F6\u4F1A needs_user\uFF0C\u4E0D\u4F1A\u9ED8\u9ED8\u964D\u7EA7\u6216\u8D8A\u6743\u3002stop \u53EA\u505C\u672C\u63D2\u4EF6\u6301\u6709\u6216\u53EF\u63A7\u7684\u5F53\u524D\u8F6E\uFF0C\u4E0D\u78B0\u5916\u90E8\u6D3B\u7EC8\u7AEF\uFF1Bresume \u53EA\u5728\u65E0\u6D3B\u8FDB\u7A0B\u65F6\u4E14\u5355\u4E3B\uFF1Barchive/unarchive \u662F\u76EE\u6807\u5BBF\u4E3B\u5B98\u65B9\u53EF\u9006\u5F52\u6863\uFF1Bdelete \u672C\u7248\u4E0D\u652F\u6301\u3002grant \u4E0D\u80FD\u8D85\u8FC7\u81EA\u5DF1\u4E14\u4E0D\u80FD\u7ED9\u81EA\u5DF1\uFF1Brevoke \u53EA\u52A8\u81EA\u5DF1\u53D1\u51FA\u7684\u6388\u6743\uFF1B\u4E0D\u80FD\u6539\u5DF2\u6709\u4F1A\u8BDD\u8BBE\u7F6E\u3002";
 var taskSchema = {
   type: "object",
   properties: {
@@ -177,12 +194,13 @@ var manageSchema = {
     include_archived: { type: "boolean", description: "list\uFF1A\u662F\u5426\u4E5F\u5217\u51FA\u5DF2\u5F52\u6863\u4F1A\u8BDD\u3002" },
     title: { type: "string", description: "create\uFF1A\u65B0\u4F1A\u8BDD\u6807\u9898\u3002" },
     mode: { type: "string", description: "create\uFF1A\u8BE5\u5BBF\u4E3B\u7684\u6A21\u5F0F/agent preset\u3002" },
-    permission: { type: "string", description: "create\uFF1AClaude \u76EE\u6807\u53EA\u53EF\u6307\u5B9A plan\uFF1B\u8DE8\u5BBF\u4E3B\u521B\u5EFA DSH \u76EE\u6807\u53EA\u53EF\u663E\u5F0F\u7ED9 read-only\uFF1B\u7701\u7565\u65F6\u7528\u76EE\u6807\u5BBF\u4E3B\u9ED8\u8BA4\uFF0C\u8D85\u51FA\u5B89\u5168\u8FB9\u754C\u4F1A needs_user\u3002" },
+    permission: { type: "string", description: "create\uFF1ADSH \u7684 permission preset \u540D\u6216 Claude \u7684 permissionMode\u3002\u4F1A\u4E0E\u5F53\u524D\u7BA1\u7406\u8005\u4ECE\u5B98\u65B9 state.get \u8BFB\u5230\u7684\u771F\u5B9E\u6743\u9650\u6309\u4FDD\u5B88\u4E0A\u9650\u8868\u6BD4\u8F83\uFF0C\u4E0D\u80FD\u8D8A\u7EA7\uFF1B\u7701\u7565\u65F6\u7528\u76EE\u6807\u9ED8\u8BA4\uFF0C\u540C\u6837\u8981\u6BD4\u8F83\u3002\u8BFB\u4E0D\u5230\u6216\u65E0\u6CD5\u5224\u5B9A\u4F1A needs_user\u3002" },
     model: { type: "string", description: "create\uFF1A\u65B0\u4F1A\u8BDD\u6A21\u578B\u3002" },
     provider: { type: "string", description: "create\uFF1A\u6A21\u578B provider\uFF08\u6362 provider \u65F6\u901A\u5E38\u9700\u540C\u65F6\u7ED9 model\uFF09\u3002" },
     reasoning_effort: { type: "string", description: "create\uFF1A\u63A8\u7406\u7B49\u7EA7\u3002" },
     message: { type: "string", description: "create\uFF1A\u521B\u5EFA\u540E\u7ACB\u5373\u53D1\u4E00\u6761\u9996\u6761\u8BF7\u6C42\uFF08\u53EF\u9009\uFF09\u3002" },
     expect_reply: { type: "boolean", description: "create \u7684 message \u662F\u5426\u8981\u6700\u7EC8\u7B54\u590D\uFF1B\u9ED8\u8BA4 true\u3002" },
+    access: { type: "string", enum: ["none", "contact", "manage"], description: "create\uFF1A\u5EFA\u597D\u540E\u6388\u4E88\u65B0\u4F1A\u8BDD\u7684\u8DE8\u4F1A\u8BDD\u6863\u4F4D\uFF0C\u9ED8\u8BA4 none\uFF1B\u4E0D\u80FD\u9AD8\u4E8E\u81EA\u5DF1\u3002" },
     level: { type: "string", enum: ["contact", "manage"], description: "grant\uFF1A\u8F6C\u6388\u7684\u6863\u4F4D\uFF0C\u4E0D\u80FD\u8D85\u8FC7\u81EA\u5DF1\u3002" }
   },
   required: ["action"],
@@ -215,6 +233,21 @@ function register(on) {
       states.set(sid, st);
     }
     return st;
+  }
+  async function currentClaudePermission() {
+    let modeBox, rulesBox;
+    try {
+      modeBox = await host.engineMode();
+      rulesBox = await host.engineRules();
+    } catch (err) {
+      return { ok: false, out: { status: "needs_user", reason: "\u65E0\u6CD5\u901A\u8FC7 Claude \u5B98\u65B9 state.get \u8BFB\u53D6\u5F53\u524D\u6267\u884C\u6743\u9650\uFF0C\u4E0D\u80FD\u8BC1\u660E\u65B0\u5EFA\u4F1A\u8BDD\u4E0D\u8D8A\u6743\uFF1B\u6CA1\u6709\u521B\u5EFA\u4F1A\u8BDD\u3002" + errorText(err) } };
+    }
+    const mode = modeBox?.value;
+    const boundary = typeof mode === "string" ? CLAUDE_MODE_BOUNDARY[mode] : null;
+    if (!boundary) return { ok: false, out: { status: "needs_user", reason: "\u65E0\u6CD5\u8BC6\u522B\u5F53\u524D Claude permissionMode\uFF0C\u4E0D\u80FD\u8BC1\u660E\u65B0\u5EFA\u4F1A\u8BDD\u4E0D\u8D8A\u6743\uFF1B\u6CA1\u6709\u521B\u5EFA\u4F1A\u8BDD\u3002", ...typeof mode === "string" ? { caller_permission_mode: mode } : {} } };
+    const rules = rulesBox?.value;
+    const rulesClean = Boolean(rules && Array.isArray(rules.rules) && rules.rules.length === 0 && Array.isArray(rules.directories) && rules.directories.length === 0);
+    return { ok: true, mode, boundary, rulesClean };
   }
   async function authz(needed) {
     const sid = await host.sessionId();
@@ -536,17 +569,24 @@ function register(on) {
     for (const key of ["title", "model", "reasoning_effort"]) {
       if (e[key] !== void 0 && (typeof e[key] !== "string" || !e[key].trim())) return fail(key + " \u5FC5\u987B\u662F\u975E\u7A7A\u5B57\u7B26\u4E32\u3002");
     }
-    let permissionMode;
+    const access = e.access === void 0 ? "none" : e.access;
+    if (typeof access !== "string" || access !== "none" && !LEVELS.includes(access)) return fail("access \u53EA\u80FD\u662F none\u3001contact \u6216 manage\u3002");
+    if ((LEVEL_RANK[access] ?? 99) > (LEVEL_RANK[auth.level] ?? 0)) return fail("access \u4E0D\u80FD\u9AD8\u4E8E\u81EA\u5DF1\u7684\u5F53\u524D\u6863\u4F4D\u3002");
+    let permissionMode = "default";
     if (e.permission !== void 0) {
       if (typeof e.permission !== "string" || !e.permission.trim()) return fail("permission \u5FC5\u987B\u662F\u975E\u7A7A\u5B57\u7B26\u4E32\u3002");
       permissionMode = e.permission.trim();
-      if (permissionMode !== "plan") {
-        return {
-          status: "needs_user",
-          requested_permission: permissionMode,
-          reason: "Claude mods \u6CA1\u6709\u53D6\u5F97\u5F53\u524D\u4F1A\u8BDD\u6267\u884C\u6743\u9650\u7684\u53D7\u652F\u6301\u5165\u53E3\uFF0C\u4E0D\u80FD\u8BC1\u660E permissionMode\u300C" + permissionMode + "\u300D\u4E0D\u8D8A\u8FC7\u4F60\uFF08\u7BA1\u7406\u8005\uFF09\u7684\u6743\u9650\u3002\u53EA\u6709\u66F4\u53D7\u9650\u7684 plan \u53EF\u7531\u7BA1\u7406\u8005\u76F4\u63A5\u6307\u5B9A\uFF1B\u7701\u7565 permission \u4F1A\u7528 Claude \u9ED8\u8BA4\uFF1B\u5176\u4ED6\u6A21\u5F0F\u8BF7\u7531\u7528\u6237\u5F00\u65B0\u4F1A\u8BDD\u3002\u6CA1\u6709\u521B\u5EFA\u4F1A\u8BDD\u3002"
-        };
-      }
+      if (!CLAUDE_PERMISSION_MODES.includes(permissionMode)) return { status: "unsupported", reason: "permission \u4E0D\u662F\u5DF2\u77E5\u7684 Claude permissionMode\uFF1B\u6CA1\u6709\u521B\u5EFA\u4F1A\u8BDD\u3002" };
+    }
+    const caller = await currentClaudePermission();
+    if (!caller.ok) return caller.out;
+    if (!boundaryWithin(caller.boundary, CLAUDE_MODE_BOUNDARY[permissionMode])) {
+      return {
+        status: "needs_user",
+        requested_permission: permissionMode,
+        caller_permission_mode: caller.mode,
+        reason: "\u8BF7\u6C42\u7684 Claude permissionMode\u300C" + permissionMode + "\u300D\u9AD8\u4E8E\u4F60\u5F53\u524D\u6A21\u5F0F\u300C" + caller.mode + "\u300D\u7684\u53EF\u6388\u6743\u9650\u4E0A\u9650\uFF1B\u4E0D\u80FD\u501F\u65B0\u5EFA\u4F1A\u8BDD\u63D0\u6743\u3002\u8BF7\u964D\u4F4E permission\uFF0C\u6216\u7531\u7528\u6237\u5728\u672C\u673A\u521B\u5EFA\u4F1A\u8BDD\u3002\u6CA1\u6709\u521B\u5EFA\u4F1A\u8BDD\u3002"
+      };
     }
     const cwdRes = await createCwdFor(e.workspace);
     if (!cwdRes.ok) return cwdRes.out;
@@ -564,13 +604,17 @@ function register(on) {
     if (!created || created.status !== "completed" || !created.session?.id) return created || fail("Claude admin \u6CA1\u6709\u8FD4\u56DE\u65B0\u4F1A\u8BDD\u3002");
     adminRowsAt = 0;
     const requested = { runtime: "claude", workspace: cwdRes.cwd };
-    for (const key of ["title", "permission", "model", "reasoning_effort"]) if (e[key] !== void 0) requested[key] = e[key];
-    const meta = {
-      session_id: created.session.id,
-      requested,
-      actual: { ...created.actual, runtime: "claude", cwd: created.actual?.cwd || cwdRes.cwd },
-      init: created.init || null
-    };
+    for (const key of ["title", "permission", "model", "reasoning_effort", "access"]) if (e[key] !== void 0) requested[key] = e[key];
+    const actual = { ...created.actual, runtime: "claude", cwd: created.actual?.cwd || cwdRes.cwd, permission: permissionMode, access };
+    const meta = { session_id: created.session.id, requested, actual, init: created.init || null };
+    if (access !== "none") {
+      try {
+        await ledger.grantBySession({ from: auth.key, to: created.session.id, level: access, sourceSession: auth.key });
+        await invalidateOffers();
+      } catch (err) {
+        return { status: "failed", reason: "Claude \u4F1A\u8BDD\u5DF2\u521B\u5EFA\uFF0C\u4F46\u6388\u4E88\u8BBF\u95EE\u6863\u4F4D\u5931\u8D25\uFF1A" + errorText(err), ...meta };
+      }
+    }
     if (e.message === void 0) return { status: "completed", ...meta };
     const expectReply = e.expect_reply !== false;
     const requestId = "req-" + randomUUID();
@@ -617,8 +661,19 @@ function register(on) {
     } catch {
     }
     const fromTitle = titles.get(auth.sid) || basename(fromCwd) || "Claude \u4E3B\u4F1A\u8BDD";
+    let callerPermission;
+    if (e.action === "create") {
+      const caller = await currentClaudePermission();
+      if (!caller.ok) return caller.out;
+      if (!caller.rulesClean) return {
+        status: "needs_user",
+        caller_permission_mode: caller.mode,
+        reason: "\u5F53\u524D Claude \u7BA1\u7406\u4F1A\u8BDD\u8FD8\u6709\u989D\u5916\u6743\u9650\u89C4\u5219\u6216\u76EE\u5F55\uFF1B\u4E24\u5BBF\u4E3B\u7684\u6743\u9650\u4E0D\u80FD\u53EF\u9760\u6BD4\u8F83\uFF0C\u4E0D\u80FD\u8BC1\u660E\u65B0\u5EFA\u76EE\u6807\u4E0D\u8D8A\u6743\u3002\u6CA1\u6709\u521B\u5EFA\u4F1A\u8BDD\u3002"
+      };
+      callerPermission = { mode: caller.mode, rulesClean: true };
+    }
     try {
-      const out = await rpc("relay.manage", { fromId: auth.key, fromTitle, fromCwd, args: withoutHostFields(e) });
+      const out = await rpc("relay.manage", { fromId: auth.key, fromTitle, fromCwd, ...callerPermission ? { callerPermission } : {}, args: withoutHostFields(e) });
       adminRowsAt = 0;
       return out;
     } catch (err) {
@@ -715,7 +770,9 @@ function register(on) {
       promptSubmit: (args) => $.prompt.submit(args),
       invalidate: (name) => $.ui.invalidate(name),
       processRun: (argv, init) => $.process.run(argv, init),
-      pluginRoot: $.plugin.root
+      pluginRoot: $.plugin.root,
+      engineMode: () => $.state.get({ plugin: "engine", key: "mode" }),
+      engineRules: () => $.state.get({ plugin: "engine", key: "rules" })
     };
     try {
       if (!registered) {

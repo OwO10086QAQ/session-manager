@@ -22,22 +22,31 @@ DSH 与 Claude 两个插件共用 `~/.dsh/session-manager/ledger.json`（可用 
 |---|---|---|
 | `session_task` 找会话并发请求/消息；唯一标题才发送，重名返回 candidates | 支持，目标可见任务、发起方可收到自动回执 | 支持 |
 | `session_manage` 的 list / status / grant / revoke / list_access | 支持；可见 DSH 与 Claude 主会话（含已保存的 Claude 历史会话） | 支持；Claude 历史由官方 SDK 列出，DSH 只列当前有在线心跳的主会话 |
-| `create` 一次设工作区、标题、模型、推理等级、执行权限等真实可选项，可附首条请求 | 对 DSH、Claude 均可（Claude 无同义 mode/provider 时明确 `unsupported`；权限边界见下） | 对 DSH 的创建已实现并真机验过 read-only；Claude 本机创建已实现并有自动测试 |
+| `create` 一次设工作区、标题、模型、推理等级、执行权限等真实可选项，可选 `access`（`none` / `contact` / `manage`，默认 `none`，不得高于自己），可附首条请求 | 对 DSH、Claude 均可（Claude 无同义 mode/provider 时明确 `unsupported`；按真实权限上限比较） | 对 DSH、Claude 均可；跨宿主比较走宿主可信权限快照，真机验过 `acceptEdits` → `workspace-write` + `contact` 及越级拒绝 |
 | `stop` / `resume` / `archive` / `unarchive` | 对 DSH、Claude 目标均接入；DSH→Claude 的完整生命周期已真机验过 | 对 DSH、Claude 目标均接入；对 DSH 真机验过 stop/archive/unarchive，resume 仅自动化测试，未做正向真机 |
-| `delete` | `unsupported`：不删会话日志、索引兜底 | `unsupported` |
+| `delete` | `unsupported`：不删会话文件、索引或日志来冒充删除 | `unsupported` |
 | 用户图形入口：模型菜单「会话管理：无 / 联络 / 管理」，设置页按工作区找会话、看来源、改档、收回 | 已实现并真机验证 | 在 DSH 设置页也能看到并改 Claude 主会话的授权；Claude 宿主内尚无独立图形页 |
 
 授权档位只有 `contact`（联络，只见 `session_task`）与 `manage`（管理，两工具都可见）。管理档可在不超过自己档位的范围内转授，不能改自己、不能撤用户或别的来源给的授权；来源断链后其转授失效。授权变更后，下一次真正执行还会实时重验账本，不靠模型「看见没看见」。
 
-管理动作的权限边界（第一版的有意保守限制）：
+**创建时的执行权限比较（保守上限，不是模式名等价）**：
 
-- DSH 管理者为 Claude 新会话指定权限时，`plan` 总是允许；`bypassPermissions` 只在 DSH 调用者自身是 `danger-full-access` + `approval: never` 时允许；其他模式要求用户处理，不代批。未指定时用 Claude 默认。
-- Claude mods 拿不到当前 Claude 会话的权限模式，所以 Claude 管理者经路由在 DSH 创建时只能指定 `permission: "read-only"`；不指定或要求更高会 `needs_user`。这不是 Claude 用户全权与 DSH 权限的自动换算，不绕过审批。
+| Claude permission mode | 在 DSH 的 sandbox + approval 坐标里能证明的上限 |
+|---|---|
+| `default` / `plan` / `dontAsk` | `read-only` + `ask` |
+| `acceptEdits` | `workspace-write` + `ask` |
+| `auto` | `danger-full-access` + `ask`（保留 classifier 防护，不能当作 bypass） |
+| `bypassPermissions` | `danger-full-access` + `never` |
+
+- DSH 管理者创建 Claude 会话时，用自己当前 preset 的 sandbox/approval 对比请求模式（省略时按 `default`）在表里的上限；请求超出 → `needs_user`。Claude 本机管理者同样通过官方 `state.get` 读当前 `mode` 并与上限比较。读不到或未知 mode 就 `needs_user`，不默默降级。
+- Claude 管理者跨宿主创建 DSH 会话时，Claude mods 通过官方 `$.state.get({plugin:'engine', key:'mode'|'rules'})` 读真实 mode 与 rules；只有没有额外权限规则或额外目录时才把快照随内部管理信封送给 DSH（不放进模型可改的参数），DSH 每次重验授权并再次比较。读不到、未知 mode、有额外 rules/directories → `needs_user`。
+- 真机：`acceptEdits` 的 Claude 管理者建出 `workspace-write` + `access=contact` 的 DSH 目标；请求 `danger-full-access` 被拒绝且没有创建。DSH 以完全权限也可创建 `acceptEdits` 的 Claude 会话。这是基线能力的保守边界，不覆盖用户逐次审批、宿主 allow/deny 规则或工作区信任；不能据它声称两个宿主的权限模型完全等价。
+- `create` 的 `access` 是创建成功后的**会话管理档位转授**，不是执行权限：默认 `none`，不能超过自己，写共同账本，`actual.access` 回传；授权写入失败会返回 `failed` 并保留新会话 `session_id`。它不会开启或修改 Team。
 - Team 协作与会话管理是两层，互不授予。`dsh-team-autonomy` 是独立插件；管理工具没有 team 参数。
 
 ## 授权：用户入口
 
-默认所有主会话都是「无」，没有工具、没有常驻提示词。DSH 顶部输入框的模型菜单里有「会话管理」一行：选「联络」或「管理」就是用户直接授权，也可以改档、收回或撤来源。设置 → 会话管理提供分组总览，可搜索/筛选工作区，展开任一主会话逐条看来源、授予时间、转授链与收回。读取或保存可能要几秒；别重复点。
+默认所有主会话都是「无」，没有工具、没有常驻提示词。DSH 顶部输入框的模型菜单里有「会话管理」一行：选「联络」或「管理」就是用户直接授权，也可以改档、收回或撤来源。设置 → 会话管理提供分组总览，可搜索/筛选工作区，展开任一主会话逐条看来源、授予时间、转授链与收回。模型菜单摘要和授权面板共享模块级快照缓存；授权快照只读账本、只为已有转授来源查标题，不再枚举全部会话或调用 Claude admin 列表。打开、改档、收回先显示共享缓存并可刷新；被授权的工具在下一次模型步按新档位取得。设置页总览仍按需加载完整列表，首次可能稍慢。
 
 不想用界面时仍可用本机 CLI（目标是 `dsh:<sessionId>` 或 `claude:<uuid>`）：
 
@@ -49,7 +58,7 @@ node packages/dsh-session-manager/lib/access-cli.js grant claude:<uuid> contact
 node packages/dsh-session-manager/lib/access-cli.js revoke dsh:<sessionId>
 ```
 
-当前真机测试后已收回测试授权（包括临时 Claude 测试会话和当前 DSH 主会话），账本有效授权为空。
+两轮真机测试后已收回测试授权（包括全部临时 Claude / DSH 测试会话和当前 DSH 主会话），最终账本没有有效授权。
 
 ## 本地构建与测试
 
@@ -57,7 +66,7 @@ node packages/dsh-session-manager/lib/access-cli.js revoke dsh:<sessionId>
 cd "/Volumes/1T/AI 空间/session-manager"
 npm install
 npm run build          # 生成 DSH 的 lib、Claude 的 hooks 和 DSH 浏览器 bundle
-npm run test:all       # Node 23 条 + Claude mods 6 条
+npm run test:all       # Node 24 条 + Claude mods 7 条
 npm run test:claude    # 需要 PATH 中有支持 mods 的 claude 2.1.287+
 claude plugin validate packages/claude-session-manager
 ```

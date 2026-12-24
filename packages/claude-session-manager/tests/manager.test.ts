@@ -15,6 +15,8 @@ function makeBackend() {
   const adminSessions = []
   const adminCalls = []
   const relayCalls = []
+  const grants = []
+  let grantSeq = 0
   let seq = 0
   let adminSeq = 0
   const api = {
@@ -22,6 +24,8 @@ function makeBackend() {
     adminSessions,
     adminCalls,
     relayCalls,
+    grants,
+    levels,
     grantUser(key, level) { levels.set(key, level) },
     getRequest(id) { return requests.get(id) || null },
     publishPresence(record) {
@@ -35,7 +39,26 @@ function makeBackend() {
       switch (method) {
         case 'ledger.levelOf': return levels.get(a.key) || 'none'
         case 'ledger.levels': return [...levels.entries()]
-        case 'ledger.listGrants': return []
+        case 'ledger.listGrants': {
+          let out = grants.slice()
+          if (a.options?.target) out = out.filter(g => g.target === a.options.target)
+          if (!a.options?.includeRevoked) out = out.filter(g => !g.revokedAt)
+          return out
+        }
+        case 'ledger.grantBySession': {
+          const input = a.input || {}
+          if (!input.from || input.from === input.to) throw new Error('SELF_GRANT')
+          if (levels.get(input.from) !== 'manage') throw new Error('NOT_MANAGER')
+          const old = grants.find(g => g.target === input.to && g.source?.sessionId === input.from && !g.revokedAt)
+          if (old && old.level === input.level) return { changed: false, grant: old }
+          if (old) old.revokedAt = Date.now()
+          const grant = { id: 'g-' + (++grantSeq), target: input.to, level: input.level,
+            source: { kind: 'session', sessionId: input.from }, sourceSession: input.sourceSession || input.from,
+            createdAt: Date.now(), revokedAt: null, valid: true }
+          grants.push(grant)
+          levels.set(input.to, input.level)
+          return { changed: true, grant }
+        }
         case 'ledger.listRequests': return [...requests.values()]
         case 'ledger.getRequest': return requests.get(a.id) || null
         case 'ledger.createRequest': {
@@ -117,8 +140,15 @@ function helperRun(backend) {
   }
 }
 
-async function startHost($, on, { backend, current = { id: 'c1' }, cwd = '/work/c1', setup } = {}) {
+async function startHost($, on, { backend, current = { id: 'c1' }, cwd = '/work/c1', setup, engine = { mode: 'default', rules: [], directories: [] } } = {}) {
   on('process.run', helperRun(backend))
+  on('ui.invalidate', () => ({ value: undefined }))
+  on('state.get', ($, e) => {
+    if (e.plugin !== 'engine') throw new Error('unexpected state plugin: ' + e.plugin)
+    if (e.key === 'mode') return { value: { value: engine.mode, version: 1 } }
+    if (e.key === 'rules') return { value: { value: { rules: engine.rules || [], directories: engine.directories || [] }, version: 1 } }
+    throw new Error('unexpected state key: ' + e.key)
+  })
   on('session.id', () => ({ value: current.id }))
   on('session.cwd', () => ({ value: cwd }))
   on('session.start', () => ({ cwd }))
@@ -237,9 +267,12 @@ test('Claude 管理者：list 合并离线官方索引；create 不当越权、�
 
   const created = JSON.parse((await $.tool.call({ tool: MANAGE_FULL, action: 'create', workspace: '/work/c1',
     title: '新 Claude 目标', model: 'claude-test-model', reasoning_effort: 'high', permission: 'plan',
-    message: '请完成测试并回答' })).result)
+    access: 'contact', message: '请完成测试并回答' })).result)
   expect(created.status).toBe('accepted')
   expect(created.session_id).toMatch(/^claude:new/)
+  expect(created.actual.access).toBe('contact')
+  expect(backend.levels.get(created.session_id)).toBe('contact')
+  expect(backend.grants.find(g => g.target === created.session_id)).toMatchObject({ level: 'contact', source: { kind: 'session', sessionId: 'claude:c1' }, sourceSession: 'claude:c1' })
   const createCall = backend.adminCalls.find(c => c.method === 'admin.create')
   expect(createCall.args).toMatchObject({ cwd: '/work/c1', title: '新 Claude 目标', model: 'claude-test-model', effort: 'high', permissionMode: 'plan' })
   expect(backend.getRequest(created.request_id).status).toBe('queued')
@@ -262,7 +295,8 @@ test('Claude 管理者：list 合并离线官方索引；create 不当越权、�
 
 test('Claude 管理者：Claude 目标走本机 admin，DSH 目标经 relay 路由，不冒名调用 Claude admin', async ($, on) => {
   const backend = makeBackend()
-  const clock = await startHost($, on, { backend })
+  const engine = { mode: 'default', rules: [], directories: [] }
+  const clock = await startHost($, on, { backend, engine })
   backend.grantUser('claude:c1', 'manage')
   backend.adminSessions.push({ rawId: 'target', id: 'claude:target', title: 'Claude 生命周期目标', cwd: '/work/target',
     runtime: 'claude', live: true, running: true, archived: false, managed_by_plugin: true,
@@ -282,13 +316,72 @@ test('Claude 管理者：Claude 目标走本机 admin，DSH 目标经 relay 路�
   expect(backend.adminCalls.filter(c => c.method !== 'admin.list').length).toBe(callsBefore)
   expect(backend.relayCalls).toHaveLength(1)
   expect(backend.relayCalls[0]).toMatchObject({ fromId: 'claude:c1', fromCwd: '/work/c1', args: { action: 'stop', to: 'dsh:d1' } })
+  expect(backend.relayCalls[0]).not.toHaveProperty('callerPermission')
   expect(backend.relayCalls[0].args).not.toHaveProperty('tool_use_id')
   expect(backend.relayCalls[0].args).not.toHaveProperty('consent')
+  engine.rules.push({ behavior: 'allow', rule: 'Bash(*)', source: 'test' })
+  const blockedByRules = JSON.parse((await $.tool.call({ tool: MANAGE_FULL, action: 'create', runtime: 'dsh', workspace: '/work/d1', permission: 'read-only', title: '额外规则阻断' })).result)
+  expect(blockedByRules.status).toBe('needs_user')
+  expect(backend.relayCalls).toHaveLength(1)
+  engine.rules.length = 0
   const crossCreate = JSON.parse((await $.tool.call({ tool: MANAGE_FULL, action: 'create', runtime: 'dsh', workspace: '/work/d1', permission: 'read-only', title: '跨宿主测试', message: '只读创建', tool_use_id: 'tu-create' })).result)
   expect(crossCreate).toMatchObject({ status: 'completed', routed: true })
   expect(backend.relayCalls).toHaveLength(2)
+  expect(backend.relayCalls[1].callerPermission).toEqual({ mode: 'default', rulesClean: true })
+  expect(backend.relayCalls[1].callerPermission).not.toHaveProperty('rules')
   expect(backend.relayCalls[1].args).toMatchObject({ action: 'create', runtime: 'dsh', workspace: '/work/d1', permission: 'read-only', title: '跨宿主测试', message: '只读创建' })
   expect(backend.relayCalls[1].args).not.toHaveProperty('tool_use_id')
+  expect(backend.relayCalls[1].args).not.toHaveProperty('callerPermission')
   expect(backend.adminCalls.filter(c => c.method !== 'admin.list').length).toBe(callsBefore)
+  await clock.advance(1200)
+})
+
+test('Claude 管理者 create：用官方 state.get 模式比较上限，默认 access=none，显式授权不超过自己', async ($, on) => {
+  const backend = makeBackend()
+  const engine = { mode: 'default', rules: [], directories: [] }
+  const clock = await startHost($, on, { backend, engine })
+  backend.grantUser('claude:c1', 'manage')
+  const creates = () => backend.adminCalls.filter(c => c.method === 'admin.create').length
+
+  // 同模式下创建不需要额外确认；省略 permission 就是 Claude 默认。
+  for (const mode of ['default', 'plan', 'dontAsk', 'acceptEdits', 'auto', 'bypassPermissions']) {
+    engine.mode = mode
+    const args = { tool: MANAGE_FULL, action: 'create', workspace: '/work/c1', title: '同级 ' + mode }
+    if (mode !== 'default') args.permission = mode
+    const ok = JSON.parse((await $.tool.call(args)).result)
+    expect(ok.status).toBe('completed')
+    expect(ok.actual.permission).toBe(mode)
+    expect(ok.actual.access).toBe('none')
+    expect(backend.levels.get(ok.session_id) || 'none').toBe('none')
+  }
+  expect(creates()).toBe(6)
+
+  // 不能借新建会话得到比当前模式更高的自动权限。
+  for (const [caller, requested] of [['default', 'acceptEdits'], ['plan', 'acceptEdits'], ['dontAsk', 'acceptEdits'], ['acceptEdits', 'bypassPermissions'], ['auto', 'bypassPermissions']]) {
+    engine.mode = caller
+    const denied = JSON.parse((await $.tool.call({ tool: MANAGE_FULL, action: 'create', workspace: '/work/c1', permission: requested })).result)
+    expect(denied.status).toBe('needs_user')
+    expect(denied.caller_permission_mode).toBe(caller)
+  }
+  expect(creates()).toBe(6)
+
+  // 识别不了的宿主 mode 一律 fail closed。
+  engine.mode = 'invented-mode'
+  const unknown = JSON.parse((await $.tool.call({ tool: MANAGE_FULL, action: 'create', workspace: '/work/c1', permission: 'plan' })).result)
+  expect(unknown.status).toBe('needs_user')
+  expect(creates()).toBe(6)
+
+  engine.mode = 'acceptEdits'
+  const managed = JSON.parse((await $.tool.call({ tool: MANAGE_FULL, action: 'create', workspace: '/work/c1', title: '带管理授权', permission: 'acceptEdits', access: 'manage' })).result)
+  expect(managed.status).toBe('completed')
+  expect(managed.actual.access).toBe('manage')
+  expect(backend.levels.get(managed.session_id)).toBe('manage')
+  expect(backend.grants.find(g => g.target === managed.session_id)).toMatchObject({ level: 'manage', source: { kind: 'session', sessionId: 'claude:c1' }, sourceSession: 'claude:c1' })
+  expect(creates()).toBe(7)
+
+  const invalid = JSON.parse((await $.tool.call({ tool: MANAGE_FULL, action: 'create', workspace: '/work/c1', title: '非法档位', permission: 'acceptEdits', access: 'owner' })).result)
+  expect(invalid.status).toBe('failed')
+  expect(invalid.reason).toContain('access 只能是')
+  expect(creates()).toBe(7)
   await clock.advance(1200)
 })

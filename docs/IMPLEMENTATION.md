@@ -12,15 +12,15 @@
 
 ## 自动化回归
 
-最后运行：`npm run build`（5 个 bundle）→ `npm test`（**23 条通过**）→ `npm run test:claude`（**6 条通过**）→ `claude plugin validate packages/claude-session-manager`（通过，仅缺可选 icon 警告）→ `git diff --check`。
+最后运行：`npm run build`（5 个 bundle）→ `npm test`（**24 条通过**）→ `npm run test:claude`（**7 条通过**）→ `claude plugin validate packages/claude-session-manager`（通过，仅缺可选 icon 警告）→ `git diff --check`。
 
 | 文件 | 覆盖 |
 |---|---|
 | `packages/core/test/ledger.test.js` | 10 条：默认无权限、升级/重复授权、转授上限、自授拒绝、断链、用户逐条/全部/按来源收回、账本无聊天正文 |
 | `packages/dsh-session-manager/test/client.test.js` | 2 条：浏览器模块加载、双语文案/插槽注册和字典 key 完整性 |
-| `packages/dsh-session-manager/test/plugin.test.js` | 8 条：默认零工具→热显形→撤回；重名不发送；超时 accepted + 一次回执；expect_reply=false；DSH 创建选项/权限/停止/归档；跨宿主邮箱；Claude 管理者经邮箱路由 DSH 管理（实时重验、只读创建边界、回执）；同源用户 access API |
+| `packages/dsh-session-manager/test/plugin.test.js` | 9 条：默认零工具→热显形→撤回；重名不发送；超时 accepted + 一次回执；expect_reply=false；DSH 创建选项/权限/停止/归档；跨宿主邮箱；Claude 管理者经邮箱路由 DSH 管理（实时重验、可信权限上限、rules 非空拒绝、access 不越级、首条请求回执、收回后拒绝）；同源用户 access API；授权快照只查授权来源标题、改档校验不枚举全部会话 |
 | `packages/dsh-team-autonomy/test/team-autonomy.test.js` | 3 条：根可自决、子不可见不可调、省略 enabled 只读状态 |
-| `packages/claude-session-manager/tests/manager.test.ts` | 6 条：offer 按授权；恢复后首次提供带 `breakPromptCache`；同宿主 send 与自发 `prompt.submit`；Claude 管理者 list/create 与未授权权限拒绝；Claude/DSH 生命周期路由且不透传宿主附加字段 |
+| `packages/claude-session-manager/tests/manager.test.ts` | 7 条：offer 按授权；恢复后首次提供带 `breakPromptCache`；同宿主 send 与自发 `prompt.submit`；Claude 管理者 list/create 与越权拒绝；Claude/DSH 生命周期路由且不透传宿主附加字段；`state.get` 模式上限、默认 access=none、显式 access 不越级 |
 
 ## 真机验证（2026-12-24，DSH 0.3.0-rc.5 desktop；Claude Code 2.1.357）
 
@@ -28,8 +28,8 @@
 
 - 热重载后，模型菜单出现「会话管理: 无 / 联络 / 管理」。面板标题正确，选中后显示当前生效档位、用户直接设置、授权来源（用户 / 联络或管理 / 有效 / 时间），并可收回。选了「联络」后模型工具清单出现 `session_task`；升到「管理」后下一次模型步出现 `session_task` + `session_manage`。
 - 设置页侧栏出现「会话管理」。总览列出 40 个主会话，已授权 1，未隐藏已归档前显示 27/40；按工作区分组，可搜索、按运行时/档位/工作区筛选。展开卡片可看到来源链、授予时间和逐条「收回」。
-- 说明：界面读/写会等宿主快照汇总（本机实测数秒），状态在保存后刷新；不是永久卡住。完成收尾后应确认有效授权为空。
-- 说明：界面读/写会等宿主快照汇总（本机实测数秒），状态在保存后刷新；不是永久卡住。收尾实测在模型菜单面板点「收回」后，界面显示「当前生效：无」「用户直接设置：无」「授权来源 (0)」；随后账本 `list` 为 `effective_levels: {}`、`grants: []`、`pending_requests: 0`，收尾后下一次模型步的工具清单不再包含 `session_task` / `session_manage`。
+- 旧版界面读/写会等全量快照汇总（数秒）的问题本轮已修，见下文「三项修复与实测」。菜单摘要和授权面板现在共享快照缓存，面板的授权快照只查本会话授权及来源标题，不枚举全部主会话，也不调用 Claude `admin.list`；改档校验只确认单个目标。
+- 收尾实测在模型菜单面板点「收回」后，界面显示「当前生效：无」「用户直接设置：无」「授权来源 (0)」；随后账本 `list` 为 `effective_levels: {}`、`grants: []`、`pending_requests: 0`，下一模型步工具清单不再包含 `session_task` / `session_manage`。第二轮真机测试后再授权，最终以 CLI 收回，状态同样为空。
 
 ### DSH 管理者 → Claude 目标（全部真机通过）
 
@@ -45,13 +45,20 @@
 - `stop`: 目标跑 180 秒等待任务时，Claude 调 `session_manage stop`，实际返回 `stopped:true`，目标 running 变 false（第一次因为测试任务已自然结束返回 false，不是失败证据；重试成功）。
 - `archive` / `unarchive`: Claude 调 archive → `archived:true`，unarchive → `archived:false`，目标最终 live/idle/unarchived，access none。
 - `resume`: 路由已实现并有自动化测试；**正向真机未做**——本次测试 DSH 会话一直在当前宿主内保持活进程，造不出无主目标，不能宣称已真机验证。
-- 权限边界：Claude mods 读不到当前 Claude 权限模式；本版只允许 Claude 管理者给新建 DSH 会话指定 read-only。不传或更高权限 → `needs_user`；不擅自提升权限。
+- 权限边界：旧版「Claude 管理者只能给新建 DSH 会话指定 read-only」的硬限制已移除；现在用官方 `state.get` 的可信权限快照做保守上限比较，见下节。
 
 ### 已修真机缺陷
 
 - 恢复 Claude 会话后首个工具清单沿用旧未授权记录 → `session.start` 注册后主动 invalidate，`tool.offer` 在首次/变化时返回 `breakPromptCache:true`。真机恢复后立即拿到 `session_manage`，实际调用成功。
 - Claude 宿主给工具 handler 附加 `tool` / `tool_use_id` 等字段，转给 DSH 管理入口时被白名单拒 → 转路由前剥掉宿主字段。
 - 恢复后首个 tick 没触发 offer 刷新，第一次管理调用会被宿主拒绝一次 → tick 首次也 invalidate。最后真机复测：恢复后立刻发送的第一次 `session_manage list runtime=dsh` 成功返回 1 条、无 `tool_use_error`。
+
+### 三项修复与实测（m04715）
+
+1. **授权面板读取慢**：`GET /session-manager/access` 不再走 `getMainRecords` 全量枚举，只查该会话账本授权及转授来源标题；改档的目标存在性检查也不列全部会话。`/overview` 保留为设置页的按需全量视图。客户端把会话快照按 target 放进模块级缓存并用 epoch 防旧响应覆盖；模型菜单摘要和授权面板共用一个快照，关闭重开先显示旧快照再后台轻刷新，写操作后推新快照。热重载真机：打开模型菜单约 1.6 秒（含 CUA 反复读取整棵无障碍树的开销，单次约 0.25 秒，不是纯 HTTP 用时）出现「会话管理: 无」，点开面板已是已加载内容，没有「正在读取…」；切到「联络」约 0.99 秒、切到「管理」约 0.72 秒（同样含测读开销）看到当前生效 / 用户直接设置 / 来源 / 已更新，模型工具表按下一模型步刷新。图形面板的「收回」已在首轮真机成功；本轮最终授权则用 CLI 收回。
+2. **跨宿主 create 权限比较**：去掉 Claude 管理者只能 read-only 的硬编码。DSH→Claude 用调用者 DSH preset 的 sandbox/approval 与 `CLAUDE_MODE_BOUNDARY` 比较（省略 permission 时按 `default` 同样比较，并显式传出）；Claude→DSH 由 Claude mods 用官方 `$.state.get({plugin:'engine',key:'mode'})` 与 `key:'rules'` 读真实快照，只把 `{mode,rulesClean}` 放在管理信封顶层，不信任模型可改的 args；DSH 每次重验授权，按同一表比较，额外 rules/directories 或未知 mode → `needs_user`。真机用当前 DeepSeek 接入的 Claude 2.1.357 探测六种 mode，`state.get` 都返回匹配的 mode、空 rules；`auto` 当时能运行，但宿主明确提示该端点不再符合后续 classifier 资格（2027-02-16 后可能变为逐次询问或拒绝），所以仍按带 `ask` 的上限处理。真机正例：DSH 全权管理调用以 `acceptEdits` + `access:manage` 创建 `claude:700da463-1c91-4fa6-86ca-7225e4b416c0`；该 Claude 管理者（acceptEdits）随后创建 `dsh:session-3f3509f5-86fe-40e3-94bb-ad3943915776`，要求 `permission:workspace-write, access:contact`，实际 permission workspace-write、mode standard、model deepseek-flash、provider deepseek-official、effort low、access contact；第三次要求 DSH `danger-full-access` 返回 `needs_user`（「可授上限不足…不能借新建会话提权」），列表找不到、没有创建。首次把 workspace 写成未注册的 `/tmp` 目录得到 `unreachable`，是测试环境误用；改用已注册的 `/Volumes/1T/AI 空间` 后成功。
+3. **create 可选 access**：两侧 `create` 都先校验 `access` 属于 `none` / `contact` / `manage` 且不高于调用者，默认 `none`；其余设置成功后才用 `ledger.grantBySession` 从调用会话转授；返回 requested / actual.access，授予失败返回 `failed` 并保留 `session_id`，不伪报成功。真机两个新会话分别获得 manage（from 当前 DSH）和 contact（from Claude 管理者）；默认 none、拒绝高于自己等边界由自动化覆盖。access 是会话管理档位，不是 host 的执行权限，也不影响 Team。
+4. **本轮现场收尾**：两个新测试会话已官方 archive（可逆，未删除历史）；当前 DSH 的 manage 与指向 contact 的已断链授权均撤销，`access-cli list` 为 `effective_levels: {}` / `grants: []` / `pending_requests: 0`，下一模型步没有 session_task/session_manage。自建的 Claude admin helper、探针 `/tmp/sm-state-probe.kT3Oki`、空的 e2e 目录 `/tmp/sm-perm-e2e.tEuYuu`、测试 presence/socket 已清理；未动用户原有 Claude 会话。
 
 ## 与 v0.3 设计相比的边界 / 未兑现
 

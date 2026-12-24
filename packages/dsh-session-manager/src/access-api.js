@@ -108,16 +108,31 @@ function levelOrThrow(value) {
   return value
 }
 
-export function createAccessService({ ledger, getMainRecords, syncAll }) {
-  async function titleMap() {
+export function createAccessService({ ledger, getMainRecords, syncAll, lookupTitles, targetExists }) {
+  // The access snapshot is on the hot path for the composer menu. It must not
+  // enumerate every session or launch the Claude session-index helper. Callers
+  // inject a targeted lookup; the old full-list fallback keeps direct users of
+  // this factory working.
+  async function titlesFor(ids) {
+    const wanted = Array.from(new Set(ids.filter(Boolean)))
+    if (wanted.length === 0) return new Map()
+    if (typeof lookupTitles === 'function') {
+      const found = await lookupTitles(wanted)
+      if (found instanceof Map) return found
+      return new Map(found && typeof found === 'object' ? Object.entries(found) : [])
+    }
     const records = await getMainRecords()
     return new Map(records.map(record => [record.id, record.title || '']))
   }
 
   async function snapshot(target) {
-    const [levels, grants, titles] = await Promise.all([
-      ledger.levels(), ledger.listGrants({ target }), titleMap(),
+    const [levels, grants] = await Promise.all([
+      ledger.levels(), ledger.listGrants({ target }),
     ])
+    const sourceIds = grants
+      .filter(grant => grant.source.kind === 'session' && grant.source.sessionId)
+      .map(grant => grant.source.sessionId)
+    const titles = await titlesFor(sourceIds)
     const userGrant = grants.find(grant => grant.source.kind === 'user' && grant.valid)
     const levelFor = id => titles.get(id) || id
     return {
@@ -190,8 +205,10 @@ export function createAccessService({ ledger, getMainRecords, syncAll }) {
         await syncAll()
         return { ok: true, changed: result.revoked > 0, revoked: result.revoked, snapshot: await snapshot(target) }
       }
-      const records = await getMainRecords()
-      if (!records.some(record => record.id === target)) {
+      const exists = typeof targetExists === 'function'
+        ? await targetExists(target)
+        : (await getMainRecords()).some(record => record.id === target)
+      if (!exists) {
         throw httpError(404, 'target-not-found', '没有找到这个主会话，未授予任何权限。')
       }
       const grant = await ledger.grantByUser(target, level)

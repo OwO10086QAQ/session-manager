@@ -21,6 +21,7 @@ const specs = {
   'read-only': { sandbox: 'read-only', approval: 'ask', name: '只读' },
   'workspace-write': { sandbox: 'workspace-write', approval: 'ask', name: '工作区可写' },
   'danger-full-access': { sandbox: 'danger-full-access', approval: 'never', name: '完全访问' },
+  'full-ask': { sandbox: 'danger-full-access', approval: 'ask', name: '全权需审批' },
 }
 
 function makeAgent(h, id, { title = id, cwd = '/work/' + id, origin = 'standard', permission = 'workspace-write', mode = 'standard', provider = 'deepseek', model = 'base-model', reasoningEffort = 'high' } = {}) {
@@ -374,10 +375,27 @@ test('create 一次设置工作区、模式、权限、模型、标题并附首�
   assert.equal(out.actual.provider, 'deepseek')
   assert.equal(out.actual.model, 'big-model')
   assert.equal(out.actual.reasoning_effort, 'low')
+  assert.equal(out.actual.access, 'none')
+  assert.equal(await h.ledger.levelOf(out.session_id), 'none', 'create without access stays unauthorised')
   assert.equal(h.agents.get(raw).followups.length, 1)
   const listed = await h.invoke(h.a, 'session_manage', { action: 'list', query: '新建的测试会话' })
   assert.equal(listed.sessions.length, 1)
   assert.equal(listed.sessions[0].id, out.session_id)
+
+  const badAccess = await h.invoke(h.a, 'session_manage', { action: 'create', workspace: '工作区乙', access: 'owner' })
+  assert.equal(badAccess.status, 'failed')
+  assert.match(badAccess.reason, /access 只能是/)
+  assert.equal(h.createCalls, 1)
+
+  const delegated = await h.invoke(h.a, 'session_manage', { action: 'create', workspace: '工作区甲', title: '创建时带授权', access: 'contact' })
+  assert.equal(delegated.status, 'completed')
+  assert.equal(delegated.actual.access, 'contact')
+  assert.equal(await h.ledger.levelOf(delegated.session_id), 'contact')
+  const delegateAgent = h.agents.get(delegated.session_id.slice(4))
+  assert.ok(h.tool(delegateAgent, 'session_task'))
+  assert.equal(h.tool(delegateAgent, 'session_manage'), undefined)
+  const grants = await h.ledger.listGrants({ target: delegated.session_id })
+  assert.ok(grants.some(g => g.source.kind === 'session' && g.source.sessionId === 'dsh:a' && g.level === 'contact'))
 })
 
 test('跨宿主：发布 DSH presence，DSH→Claude 请求进 Claude 信箱，Claude→DSH 请求被送达并回执', async t => {
@@ -437,7 +455,7 @@ test('跨宿主：发布 DSH presence，DSH→Claude 请求进 Claude 信箱，C
   assert.deepEqual(onlyClaude.sessions.map(x => x.id), ['claude:cc1'])
 })
 
-test('Claude 管理者经邮箱路由 DSH 管理：实时重验授权、只读创建边界、首条请求回执与收回后拒绝', async t => {
+test('Claude 管理者经邮箱路由 DSH 管理：实时重验授权、可信权限上限与 access 转授、首条请求回执与收回后拒绝', async t => {
   const h = await harness({ defaultPermission: 'workspace-write' })
   t.after(() => h.cleanup())
   await h.ledger.grantByUser('claude:cm', 'manage')
@@ -451,9 +469,9 @@ test('Claude 管理者经邮箱路由 DSH 管理：实时重验授权、只读�
     }, 'manager_result ' + callId, 4000)
     return found
   }
-  const send = async (callId, args) => {
+  const send = async (callId, args, extra = {}) => {
     await enqueue('dsh', { kind: 'manager_action', callId, fromId: 'claude:cm', fromTitle: 'Claude 管家',
-      fromCwd: '/work/cm', args, createdAt: Date.now(), expiresAt: Date.now() + 60000 }, process.env)
+      fromCwd: '/work/cm', ...extra, args, createdAt: Date.now(), expiresAt: Date.now() + 60000 }, process.env)
     return await waitResult(callId)
   }
 
@@ -464,19 +482,36 @@ test('Claude 管理者经邮箱路由 DSH 管理：实时重验授权、只读�
   assert.equal(env.result.stopped, true)
   assert.equal(h.b.cancelled, 1)
 
-  // 未给 permission 时 DSH 默认 workspace-write 超出 Claude→DSH 的只读安全边界。
+  // No host-supplied permission snapshot means no trustworthy comparison.
   env = await send('adm-create-1', { action: 'create', workspace: '工作区乙' })
   assert.equal(env.result.status, 'needs_user')
   assert.equal(h.createCalls, 0)
 
+  // A real default-mode snapshot has a read-only + ask ceiling, so the
+  // DSH default (workspace-write + ask) is still refused.
+  env = await send('adm-create-default-write', { action: 'create', workspace: '工作区乙' },
+    { callerPermission: { mode: 'default', rulesClean: true } })
+  assert.equal(env.result.status, 'needs_user')
+  assert.equal(h.createCalls, 0)
+  assert.equal(env.result.caller_permission_mode, 'default')
+
+  // Extra Claude rules/directories make the cross-host ceiling unknowable.
+  env = await send('adm-create-extra-rules', { action: 'create', workspace: '工作区乙', permission: 'read-only' },
+    { callerPermission: { mode: 'acceptEdits', rulesClean: false } })
+  assert.equal(env.result.status, 'needs_user')
+  assert.equal(h.createCalls, 0)
+
   env = await send('adm-create-2', { action: 'create', workspace: '工作区乙', title: 'Claude 管家的只读子任务',
-    permission: 'read-only', message: '请汇报状态', expect_reply: true })
+    permission: 'read-only', access: 'contact', message: '请汇报状态', expect_reply: true },
+    { callerPermission: { mode: 'default', rulesClean: true } })
   const created = env.result
   assert.equal(created.status, 'accepted')
   assert.match(created.session_id, /^dsh:new-/)
   assert.equal(h.createCalls, 1)
   const raw = created.session_id.slice(4)
   assert.equal(h.sessionPermission.get(raw), 'read-only')
+  assert.equal(created.actual.access, 'contact')
+  assert.equal(await h.ledger.levelOf(created.session_id), 'contact')
   assert.equal(h.titles.get(raw), 'Claude 管家的只读子任务')
   let req = await h.ledger.getRequest(created.request_id)
   assert.equal(req.from, 'claude:cm')
@@ -484,6 +519,8 @@ test('Claude 管理者经邮箱路由 DSH 管理：实时重验授权、只读�
   assert.equal(req.to, created.session_id)
   assert.equal(req.status, 'accepted')
   const targetAgent = h.agents.get(raw)
+  assert.equal(h.tool(targetAgent, 'session_manage'), undefined)
+  assert.ok(h.tool(targetAgent, 'session_task'))
   await until(() => targetAgent.followups.length === 1, '目标收到首条请求', 3000)
   await h.completeTurn(targetAgent, 31, 'REMOTE_DSH_DONE', targetAgent.followups[0])
   let receipt = null
@@ -497,6 +534,42 @@ test('Claude 管理者经邮箱路由 DSH 管理：实时重验授权、只读�
   req = await h.ledger.getRequest(created.request_id)
   assert.equal(req.status, 'completed')
   assert.ok(req.receiptSentAt)
+
+  // acceptEdits maps to workspace-write + ask and auto maps to
+  // danger-full-access + ask (not bypass). Access is delegated explicitly
+  // and remains bounded by the manager own manage level.
+  env = await send('adm-create-acceptedits', { action: 'create', workspace: '工作区乙', permission: 'workspace-write', access: 'manage' },
+    { callerPermission: { mode: 'acceptEdits', rulesClean: true } })
+  assert.equal(env.result.status, 'completed')
+  assert.equal(env.result.actual.access, 'manage')
+  assert.equal(h.sessionPermission.get(env.result.session_id.slice(4)), 'workspace-write')
+  assert.equal(await h.ledger.levelOf(env.result.session_id), 'manage')
+  const acceptedAgent = h.agents.get(env.result.session_id.slice(4))
+  assert.ok(h.tool(acceptedAgent, 'session_manage'))
+  assert.equal(h.sessionMode.get(env.result.session_id.slice(4)), 'standard')
+
+  const callsBeforeAuto = h.createCalls
+  env = await send('adm-create-auto-needs-permission', { action: 'create', workspace: '工作区乙', permission: 'danger-full-access' },
+    { callerPermission: { mode: 'auto', rulesClean: true } })
+  assert.equal(env.result.status, 'needs_user')
+  assert.equal(env.result.caller_permission_mode, 'auto')
+  assert.equal(h.createCalls, callsBeforeAuto)
+  env = await send('adm-create-auto-ask', { action: 'create', workspace: '工作区乙', permission: 'full-ask' },
+    { callerPermission: { mode: 'auto', rulesClean: true } })
+  assert.equal(env.result.status, 'completed')
+  assert.equal(await h.ledger.levelOf(env.result.session_id), 'none', 'create defaults access to none')
+
+  env = await send('adm-create-bypass', { action: 'create', workspace: '工作区乙', permission: 'danger-full-access' },
+    { callerPermission: { mode: 'bypassPermissions', rulesClean: true } })
+  assert.equal(env.result.status, 'completed')
+  assert.equal(h.sessionPermission.get(env.result.session_id.slice(4)), 'danger-full-access')
+
+  const callsBeforeBad = h.createCalls
+  env = await send('adm-create-bad-access', { action: 'create', workspace: '工作区乙', access: 'owner' },
+    { callerPermission: { mode: 'bypassPermissions', rulesClean: true } })
+  assert.equal(env.result.status, 'failed')
+  assert.match(env.result.reason, /access 只能是/)
+  assert.equal(h.createCalls, callsBeforeBad)
 
   await h.ledger.revokeByUser({ target: 'claude:cm' })
   const cancelledBefore = h.b.cancelled
@@ -576,4 +649,31 @@ test('同源授权接口：用户可改档、看见多来源警告、收回其�
   assert.equal(badOp.status, 400)
   const unknown = await h.http('/session-manager/access', { method: 'POST', body: { op: 'set_level', target: 'dsh:missing', level: 'contact' } })
   assert.equal(unknown.status, 404)
+})
+
+test('授权快照只查授权来源标题，改档校验也不枚举全部会话', async t => {
+  const h = await harness()
+  t.after(() => h.cleanup())
+  let workspaceLists = 0
+  const originalWorkspaceList = h.workspaceRegistry.list
+  h.workspaceRegistry.list = async () => { workspaceLists += 1; return originalWorkspaceList() }
+  const titleReads = []
+  const originalReadTitle = h.sessionQuery.readTitle
+  h.sessionQuery.readTitle = async id => { titleReads.push(String(id)); return originalReadTitle(id) }
+
+  await h.ledger.grantByUser('dsh:a', 'manage')
+  await h.ledger.grantBySession({ from: 'dsh:a', to: 'dsh:b', level: 'contact' })
+  const first = await h.http('/session-manager/access', { url: '/session-manager/access?sessionId=dsh:b' })
+  assert.equal(first.status, 200)
+  assert.equal(first.snapshot.effective_level, 'contact')
+  const delegated = first.snapshot.grants.find(grant => grant.source_kind === 'session')
+  assert.equal(delegated.source_title, '甲主会话')
+  assert.equal(workspaceLists, 0, '快照不能走 getMainRecords 全量列表')
+  assert.ok(titleReads.every(id => id === 'a'), '只读取转授来源的标题，不读所有会话')
+
+  const changed = await h.http('/session-manager/access', { method: 'POST', body: { op: 'set_level', target: 'dsh:b', level: 'manage' } })
+  assert.equal(changed.status, 200)
+  assert.equal(changed.snapshot.effective_level, 'manage')
+  assert.equal(workspaceLists, 0, '改档校验只用单会话存在性查询')
+  assert.ok(titleReads.every(id => id === 'a'))
 })

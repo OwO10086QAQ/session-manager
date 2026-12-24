@@ -70,6 +70,7 @@ async function relayManage(payload) {
   const callId = 'adm-' + randomUUID()
   await enqueue('dsh', {
     kind: 'manager_action', callId, fromId, fromTitle: payload.fromTitle || '', fromCwd: payload.fromCwd || '',
+    ...(payload.callerPermission ? { callerPermission: payload.callerPermission } : {}),
     args: payload.args, createdAt: Date.now(), expiresAt: Date.now() + 60000,
   })
   const deadline = Date.now() + 55000

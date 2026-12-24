@@ -14,6 +14,25 @@ const MAX_REPLY = 12000
 // through a tiny Node helper invoked by the host; the model never sees it.
 const RUNTIMES = ['dsh', 'claude']
 const LEVELS = ['contact', 'manage']
+const SANDBOX_RANK = { 'read-only': 0, 'workspace-write': 1, 'danger-full-access': 2 }
+const APPROVAL_RANK = { ask: 0, never: 1 }
+const CLAUDE_PERMISSION_MODES = ['default', 'acceptEdits', 'bypassPermissions', 'plan', 'dontAsk', 'auto']
+// Same conservative mode-to-DSH ceiling table the DSH plugin uses. It only
+// interprets a mode's documented baseline; extra rules are checked separately.
+const CLAUDE_MODE_BOUNDARY = {
+  plan: { sandbox: 'read-only', approval: 'ask' },
+  default: { sandbox: 'read-only', approval: 'ask' },
+  dontAsk: { sandbox: 'read-only', approval: 'ask' },
+  acceptEdits: { sandbox: 'workspace-write', approval: 'ask' },
+  auto: { sandbox: 'danger-full-access', approval: 'ask' },
+  bypassPermissions: { sandbox: 'danger-full-access', approval: 'never' },
+}
+function boundaryWithin(caller, requested) {
+  if (!caller || !requested) return false
+  const a = SANDBOX_RANK[caller.sandbox], b = SANDBOX_RANK[requested.sandbox]
+  const x = APPROVAL_RANK[caller.approval], y = APPROVAL_RANK[requested.approval]
+  return a !== undefined && b !== undefined && x !== undefined && y !== undefined && b <= a && y <= x
+}
 let host = null
 let localUuidCounter = 0
 let adminRowsCache = []
@@ -133,7 +152,7 @@ function parseRequest(text) {
 }
 
 const taskDescription = '向另一个主会话（DSH 或 Claude Code，可跨工作区）发一条具体请求或告知。to 用稳定 ID 或唯一标题；结果模糊会返回 candidates 且不发送。expect_reply 默认 true：接受后不用轮询、不重发，宿主会在目标完成这一轮后自动给发起会话投递一次可见回执。expect_reply=false 只投递，不等待答复。'
-const manageDescription = '管理已授权给你的主会话（DSH 或 Claude Code）；一次只做一个 action。list/status/grant/revoke/list_access 可跨宿主；create/stop/resume/archive/unarchive 也可对任一宿主执行，路由由宿主插件自动处理。create 省略 runtime 就在当前宿主创建，runtime 可指定 dsh 或 claude；可设 workspace、title、model、reasoning_effort，并可附首条 message。Claude 没有与 DSH 同义的 mode/provider，目标为 Claude 时传了会返回 unsupported；Claude 管理者跨宿主创建 DSH 会话时，无法比较两宿主权限，只允许显式 permission=read-only（省略时若 DSH 默认超出只读边界会 needs_user），Claude 目标则只可由管理者指定 plan，其他请用户开。stop 只停本插件持有或可控的当前轮，不碰外部活终端；resume 只在无活进程时且单主；archive/unarchive 是目标宿主官方可逆归档；delete 本版不支持。grant 不能超过自己且不能给自己；revoke 只动自己发出的授权；不能改已有会话设置。'
+const manageDescription = '管理已授权给你的主会话（DSH 或 Claude Code）；一次只做一个 action。list/status/grant/revoke/list_access 可跨宿主；create/stop/resume/archive/unarchive 也可对任一宿主执行，路由由宿主插件自动处理。create 省略 runtime 就在当前宿主创建，runtime 可指定 dsh 或 claude；可设 workspace、title、model、reasoning_effort，并可附首条 message。还可选 access=none|contact|manage（默认 none）：新会话建好后由你转授，不能高于自己的档位；没授权它不会自动拿到工具。Claude 没有与 DSH 同义的 mode/provider，目标为 Claude 时传了会返回 unsupported。create 的执行权限按调用者真实权限比较，不能越级：本机 Claude 管理者用官方 state.get 的 mode 与 rules；Claude→DSH 时若有额外权限规则或目录会 needs_user。权限模式按保守上限表比较：default/plan/dontAsk ≤ read-only+ask，acceptEdits ≤ workspace-write+ask，auto ≤ danger-full-access+ask（不能当作 bypass），bypassPermissions ≤ danger-full-access+never；DSH 的 permission preset 也用同一表映射为 Claude 目标的下限。无法判定时会 needs_user，不会默默降级或越权。stop 只停本插件持有或可控的当前轮，不碰外部活终端；resume 只在无活进程时且单主；archive/unarchive 是目标宿主官方可逆归档；delete 本版不支持。grant 不能超过自己且不能给自己；revoke 只动自己发出的授权；不能改已有会话设置。'
 
 const taskSchema = {
   type: 'object',
@@ -158,12 +177,13 @@ const manageSchema = {
     include_archived: { type: 'boolean', description: 'list：是否也列出已归档会话。' },
     title: { type: 'string', description: 'create：新会话标题。' },
     mode: { type: 'string', description: 'create：该宿主的模式/agent preset。' },
-    permission: { type: 'string', description: 'create：Claude 目标只可指定 plan；跨宿主创建 DSH 目标只可显式给 read-only；省略时用目标宿主默认，超出安全边界会 needs_user。' },
+    permission: { type: 'string', description: 'create：DSH 的 permission preset 名或 Claude 的 permissionMode。会与当前管理者从官方 state.get 读到的真实权限按保守上限表比较，不能越级；省略时用目标默认，同样要比较。读不到或无法判定会 needs_user。' },
     model: { type: 'string', description: 'create：新会话模型。' },
     provider: { type: 'string', description: 'create：模型 provider（换 provider 时通常需同时给 model）。' },
     reasoning_effort: { type: 'string', description: 'create：推理等级。' },
     message: { type: 'string', description: 'create：创建后立即发一条首条请求（可选）。' },
     expect_reply: { type: 'boolean', description: 'create 的 message 是否要最终答复；默认 true。' },
+    access: { type: 'string', enum: ['none', 'contact', 'manage'], description: 'create：建好后授予新会话的跨会话档位，默认 none；不能高于自己。' },
     level: { type: 'string', enum: ['contact', 'manage'], description: 'grant：转授的档位，不能超过自己。' },
   },
   required: ['action'],
@@ -198,6 +218,24 @@ export function register(on) {
     let st = states.get(sid)
     if (!st) { st = { pending: new Set(), currentTurn: null, offered: new Map(), lastLevelSeen: undefined }; states.set(sid, st) }
     return st
+  }
+
+  // Read the manager's real Claude mode from the official mods state API.
+  // Do not infer permissions from the transcript or from the model arguments.
+  async function currentClaudePermission() {
+    let modeBox, rulesBox
+    try {
+      modeBox = await host.engineMode()
+      rulesBox = await host.engineRules()
+    } catch (err) {
+      return { ok: false, out: { status: 'needs_user', reason: '无法通过 Claude 官方 state.get 读取当前执行权限，不能证明新建会话不越权；没有创建会话。' + errorText(err) } }
+    }
+    const mode = modeBox?.value
+    const boundary = typeof mode === 'string' ? CLAUDE_MODE_BOUNDARY[mode] : null
+    if (!boundary) return { ok: false, out: { status: 'needs_user', reason: '无法识别当前 Claude permissionMode，不能证明新建会话不越权；没有创建会话。', ...(typeof mode === 'string' ? { caller_permission_mode: mode } : {}) } }
+    const rules = rulesBox?.value
+    const rulesClean = Boolean(rules && Array.isArray(rules.rules) && rules.rules.length === 0 && Array.isArray(rules.directories) && rules.directories.length === 0)
+    return { ok: true, mode, boundary, rulesClean }
   }
 
   async function authz(needed) {
@@ -457,14 +495,20 @@ export function register(on) {
     for (const key of ['title', 'model', 'reasoning_effort']) {
       if (e[key] !== undefined && (typeof e[key] !== 'string' || !e[key].trim())) return fail(key + ' 必须是非空字符串。')
     }
-    let permissionMode
+    const access = e.access === undefined ? 'none' : e.access
+    if (typeof access !== 'string' || (access !== 'none' && !LEVELS.includes(access))) return fail('access 只能是 none、contact 或 manage。')
+    if ((LEVEL_RANK[access] ?? 99) > (LEVEL_RANK[auth.level] ?? 0)) return fail('access 不能高于自己的当前档位。')
+    let permissionMode = 'default'
     if (e.permission !== undefined) {
       if (typeof e.permission !== 'string' || !e.permission.trim()) return fail('permission 必须是非空字符串。')
       permissionMode = e.permission.trim()
-      if (permissionMode !== 'plan') {
-        return { status: 'needs_user', requested_permission: permissionMode,
-          reason: 'Claude mods 没有取得当前会话执行权限的受支持入口，不能证明 permissionMode「' + permissionMode + '」不越过你（管理者）的权限。只有更受限的 plan 可由管理者直接指定；省略 permission 会用 Claude 默认；其他模式请由用户开新会话。没有创建会话。' }
-      }
+      if (!CLAUDE_PERMISSION_MODES.includes(permissionMode)) return { status: 'unsupported', reason: 'permission 不是已知的 Claude permissionMode；没有创建会话。' }
+    }
+    const caller = await currentClaudePermission()
+    if (!caller.ok) return caller.out
+    if (!boundaryWithin(caller.boundary, CLAUDE_MODE_BOUNDARY[permissionMode])) {
+      return { status: 'needs_user', requested_permission: permissionMode, caller_permission_mode: caller.mode,
+        reason: '请求的 Claude permissionMode「' + permissionMode + '」高于你当前模式「' + caller.mode + '」的可授权限上限；不能借新建会话提权。请降低 permission，或由用户在本机创建会话。没有创建会话。' }
     }
     const cwdRes = await createCwdFor(e.workspace)
     if (!cwdRes.ok) return cwdRes.out
@@ -478,9 +522,17 @@ export function register(on) {
     if (!created || created.status !== 'completed' || !created.session?.id) return created || fail('Claude admin 没有返回新会话。')
     adminRowsAt = 0
     const requested = { runtime: 'claude', workspace: cwdRes.cwd }
-    for (const key of ['title', 'permission', 'model', 'reasoning_effort']) if (e[key] !== undefined) requested[key] = e[key]
-    const meta = { session_id: created.session.id, requested,
-      actual: { ...created.actual, runtime: 'claude', cwd: created.actual?.cwd || cwdRes.cwd }, init: created.init || null }
+    for (const key of ['title', 'permission', 'model', 'reasoning_effort', 'access']) if (e[key] !== undefined) requested[key] = e[key]
+    const actual = { ...created.actual, runtime: 'claude', cwd: created.actual?.cwd || cwdRes.cwd, permission: permissionMode, access }
+    const meta = { session_id: created.session.id, requested, actual, init: created.init || null }
+    if (access !== 'none') {
+      try {
+        await ledger.grantBySession({ from: auth.key, to: created.session.id, level: access, sourceSession: auth.key })
+        await invalidateOffers()
+      } catch (err) {
+        return { status: 'failed', reason: 'Claude 会话已创建，但授予访问档位失败：' + errorText(err), ...meta }
+      }
+    }
     if (e.message === undefined) return { status: 'completed', ...meta }
     const expectReply = e.expect_reply !== false
     const requestId = 'req-' + randomUUID()
@@ -503,8 +555,16 @@ export function register(on) {
     let fromCwd = ''
     try { fromCwd = await host.cwd() } catch {}
     const fromTitle = titles.get(auth.sid) || basename(fromCwd) || 'Claude 主会话'
+    let callerPermission
+    if (e.action === 'create') {
+      const caller = await currentClaudePermission()
+      if (!caller.ok) return caller.out
+      if (!caller.rulesClean) return { status: 'needs_user', caller_permission_mode: caller.mode,
+        reason: '当前 Claude 管理会话还有额外权限规则或目录；两宿主的权限不能可靠比较，不能证明新建目标不越权。没有创建会话。' }
+      callerPermission = { mode: caller.mode, rulesClean: true }
+    }
     try {
-      const out = await rpc('relay.manage', { fromId: auth.key, fromTitle, fromCwd, args: withoutHostFields(e) })
+      const out = await rpc('relay.manage', { fromId: auth.key, fromTitle, fromCwd, ...(callerPermission ? { callerPermission } : {}), args: withoutHostFields(e) })
       adminRowsAt = 0
       return out
     } catch (err) { return { status: 'failed', reason: '经 DSH 管理失败：' + errorText(err) } }
@@ -594,6 +654,8 @@ export function register(on) {
       invalidate: (name) => $.ui.invalidate(name),
       processRun: (argv, init) => $.process.run(argv, init),
       pluginRoot: $.plugin.root,
+      engineMode: () => $.state.get({ plugin: 'engine', key: 'mode' }),
+      engineRules: () => $.state.get({ plugin: 'engine', key: 'rules' }),
     }
     try {
       if (!registered) {

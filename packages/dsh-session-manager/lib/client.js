@@ -13,6 +13,10 @@
       const SECTION_ID = "dsh-session-manager";
       const LEVELS = ["none", "contact", "manage"];
       const RANK = { none: 0, contact: 1, manage: 2 };
+      const snapshotCache = /* @__PURE__ */ new Map();
+      const snapshotEpochs = /* @__PURE__ */ new Map();
+      let overviewCache = null;
+      let overviewEpoch = 0;
       const zh = {
         "section": "\u4F1A\u8BDD\u7BA1\u7406",
         "menu.label": "\u4F1A\u8BDD\u7BA1\u7406",
@@ -217,7 +221,10 @@
       }
       function useAccessSnapshot(sessionId, pollMs) {
         const target = "dsh:" + sessionId;
-        const [state, setState] = React.useState({ snapshot: null, error: null, loading: true });
+        const [state, setState] = React.useState(function() {
+          const cached2 = snapshotCache.get(target) || null;
+          return { target, snapshot: cached2, error: null, loading: !cached2 };
+        });
         const [nonce, setNonce] = React.useState(0);
         React.useEffect(function() {
           let cancelled = false;
@@ -225,14 +232,21 @@
           const load = async function() {
             if (inFlight) return;
             inFlight = true;
+            const epoch = snapshotEpochs.get(target) || 0;
             try {
               const payload = await requestJson("GET", ACCESS_PATH + "?sessionId=" + encodeURIComponent(target));
-              if (!cancelled) setState(function(prev) {
-                return { snapshot: payload.snapshot || prev.snapshot, error: null, loading: false };
-              });
+              if (!cancelled && payload.snapshot && (snapshotEpochs.get(target) || 0) === epoch) {
+                snapshotCache.set(target, payload.snapshot);
+                setState({ target, snapshot: payload.snapshot, error: null, loading: false });
+              }
             } catch (error) {
               if (!cancelled) setState(function(prev) {
-                return { snapshot: prev.snapshot, error: errorMessage(error), loading: false };
+                return {
+                  target,
+                  snapshot: prev.target === target ? prev.snapshot : snapshotCache.get(target) || null,
+                  error: errorMessage(error),
+                  loading: false
+                };
               });
             } finally {
               inFlight = false;
@@ -254,12 +268,15 @@
             window.removeEventListener(CHANGE_EVENT, onChange);
           };
         }, [target, pollMs, nonce]);
+        const cached = snapshotCache.get(target) || null;
+        const visible = state.target === target ? state : { target, snapshot: cached, error: null, loading: !cached };
         return {
-          state,
+          state: visible,
           applySnapshot: function(snapshot) {
-            setState(function() {
-              return { snapshot, error: null, loading: false };
-            });
+            if (!snapshot) return;
+            snapshotCache.set(target, snapshot);
+            snapshotEpochs.set(target, (snapshotEpochs.get(target) || 0) + 1);
+            setState({ target, snapshot, error: null, loading: false });
           },
           reload: function() {
             setNonce(function(n) {
@@ -269,7 +286,9 @@
         };
       }
       function useOverview(pollMs) {
-        const [state, setState] = React.useState({ data: null, error: null, loading: true });
+        const [state, setState] = React.useState(function() {
+          return { data: overviewCache, error: null, loading: !overviewCache };
+        });
         const [nonce, setNonce] = React.useState(0);
         React.useEffect(function() {
           let cancelled = false;
@@ -277,12 +296,16 @@
           const load = async function() {
             if (inFlight) return;
             inFlight = true;
+            const epoch = overviewEpoch;
             try {
               const payload = await requestJson("GET", OVERVIEW_PATH);
-              if (!cancelled) setState({ data: payload, error: null, loading: false });
+              if (!cancelled && epoch === overviewEpoch) {
+                overviewCache = payload;
+                setState({ data: payload, error: null, loading: false });
+              }
             } catch (error) {
               if (!cancelled) setState(function(prev) {
-                return { data: prev.data, error: errorMessage(error), loading: false };
+                return { data: prev.data || overviewCache, error: errorMessage(error), loading: false };
               });
             } finally {
               inFlight = false;
@@ -307,9 +330,14 @@
             });
           },
           applySnapshot: function(snapshot) {
+            if (snapshot && snapshot.session_id) {
+              snapshotCache.set(snapshot.session_id, snapshot);
+              snapshotEpochs.set(snapshot.session_id, (snapshotEpochs.get(snapshot.session_id) || 0) + 1);
+            }
             setState(function(prev) {
-              if (!prev.data) return prev;
-              const sessions = prev.data.sessions.map(function(session) {
+              const base = prev.data || overviewCache;
+              if (!base) return prev;
+              const sessions = base.sessions.map(function(session) {
                 if (session.id !== snapshot.session_id) return session;
                 return Object.assign({}, session, {
                   effective_level: snapshot.effective_level,
@@ -317,7 +345,10 @@
                   grants: snapshot.grants
                 });
               });
-              return { data: Object.assign({}, prev.data, { sessions }), error: null, loading: false };
+              const data = Object.assign({}, base, { sessions });
+              overviewEpoch += 1;
+              overviewCache = data;
+              return { data, error: null, loading: false };
             });
           }
         };
