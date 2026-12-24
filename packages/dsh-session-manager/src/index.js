@@ -181,6 +181,7 @@ function publicSession(record, access) {
     cwd: record.cwd || record.workspacePath || '',
     runtime: record.runtime || 'dsh',
     workspace: record.workspace || '',
+    workspace_id: record.workspaceId || '',
     workspace_path: record.workspacePath || record.cwd || '',
     managed_by_plugin: Boolean(record.managed_by_plugin),
     live: record.live,
@@ -1094,6 +1095,41 @@ export function apply(ctx) {
     }
   }
 
+  async function manageListWorkspaces(args, auth) {
+    const records = await getMainRecords()
+    const workspaces = (await ctx.workspaceRegistry.list()) || []
+    const levels = await ledger.levels()
+    const byWorkspace = new Map(workspaces.map(workspace => [String(workspace.id), []]))
+    const unassigned = []
+    for (const record of records) {
+      const bucket = record.workspaceId && byWorkspace.has(String(record.workspaceId))
+        ? byWorkspace.get(String(record.workspaceId))
+        : unassigned
+      bucket.push(record)
+    }
+    const pub = record => publicSession(record, levels.get(record.id))
+    return {
+      status: 'completed', your_access: auth.level,
+      workspaces: workspaces.map(workspace => {
+        const list = byWorkspace.get(String(workspace.id)) || []
+        return {
+          id: String(workspace.id),
+          title: workspace.title || (workspace.path ? basename(workspace.path) : ''),
+          path: workspace.path || '',
+          updated_at: workspace.updatedAt ?? null,
+          session_count: list.length,
+          live_count: list.filter(record => record.live).length,
+          archived_count: list.filter(record => record.archived).length,
+          sessions: list.map(pub),
+        }
+      }),
+      unassigned_sessions: unassigned.map(pub),
+      total_workspaces: workspaces.length,
+      total_sessions: records.length,
+      ordering: '每个 sessions 数组按 DSH sessionQuery.listSessions 的最近活动新→旧顺序（DSH 未暴露绝对活动时间）；含 archived 会话，按 archived 字段判断。',
+    }
+  }
+
   async function manageStatus(args) {
     if (typeof args.to !== 'string' || !args.to.trim()) return fail('缺少 to。')
     const resolved = await resolveTarget({ to: args.to, workspace: args.workspace })
@@ -1666,6 +1702,7 @@ export function apply(ctx) {
       list: ['action', 'query', 'workspace', 'runtime', 'include_archived'],
       status: ['action', 'to', 'workspace'],
       fork: ['action', 'to', 'workspace', 'title', 'at_seq'],
+      list_workspaces: ['action'],
       create: ['action', 'runtime', 'workspace', 'title', 'mode', 'permission', 'model', 'provider', 'reasoning_effort', 'message', 'expect_reply', 'access'],
       stop: ['action', 'to', 'workspace'],
       release: ['action', 'to', 'workspace'],
@@ -1685,6 +1722,7 @@ export function apply(ctx) {
       case 'list': return await manageList(args, auth)
       case 'status': return await manageStatus(args)
       case 'fork': return await manageFork(args)
+      case 'list_workspaces': return await manageListWorkspaces(args, auth)
       case 'create': return await manageCreate(args, auth, exec)
       case 'stop': return await manageStop(args)
       case 'release': return await manageRelease(args)
@@ -1726,11 +1764,11 @@ export function apply(ctx) {
 
   const sessionManage = {
     name: 'session_manage',
-    description: '管理已授权给你的主会话（DSH 或已接入的 Claude Code）；一次只做一个 action。list 可按 query/workspace/runtime 查主会话（include_archived 可含归档）；status(to)；fork(to, at_seq?, title?) 分叉一个 DSH 会话：默认切在最近已完成轮次，at_seq 可指定源事件 seq（含边界）；省略 title 时按源标题 (1) 递增；create 的 runtime 可为 dsh 或 claude（默认 dsh），一次给 workspace、title、mode、permission、model、provider、reasoning_effort，并可在同一调用里附 message 发首条请求。create 还可选 access=none|contact|manage（默认 none）：会话建好后由你转授，不能高于自己；新建本身不会自动获得工具。create 的默认执行权限与上限由用户的插件设置「管理会话创建的会话的默认权限」决定（默认 full：DSH 完全权限 / Claude bypassPermissions；也可设为工作区可写或只读）；不比较管理者自己的权限。省略 permission 用该设置；显式 permission 可更低或等同上限，超过会 needs_user 并提示用户去设置调整。mode/provider 在 Claude 无同义能力时返回 unsupported。stop/resume/archive/unarchive/delete 已接入两宿主；Claude 的 create 使用 Claude Code 官方后台主会话（cli 来源），新目录会自动创建并接受该目录的 Workspace trust，新会话会出现在普通 /resume；DSH 的 create 给未注册绝对路径会先 mkdir 再建工作区。stop 对 SDK 持有的会话只停当前轮，对上述后台主会话停止该后台进程但保留对话（可 resume），都不碰外部活终端；release 仅对由 Claude 管理进程持有且不忙、没有待办请求的 Claude 会话生效（停止/关闭它并交还，记录、UUID、授权保留，之后终端可 resume），DSH 会话不支持 release；resume 对后台主会话用同一 UUID 恢复，其他情况只在无其他活进程（含普通 Claude 终端的活动索引）时单主恢复；delete 永久删除目标会话（不可恢复）：先停住活动轮次，再释放活 Agent、移出工作区、删会话存储/投影缓存并撤销测试授权；不能删除自己，正在外部终端占用的 Claude 会话会和退。grant(to,level=contact|manage)、revoke(to) 只动自己发出的授权，list_access 可跨宿主。不能改已有会话的设置。',
+    description: '管理已授权给你的主会话（DSH 或已接入的 Claude Code）；一次只做一个 action。list 可按 query/workspace/runtime 查主会话（include_archived 可含归档）；list_workspaces 按 DSH 注册工作区分组（含空工作区、未归属会话；每区 sessions 按最近活动新→旧、含 archived 标记）；status(to)；fork(to, at_seq?, title?) 分叉一个 DSH 会话：默认切在最近已完成轮次，at_seq 可指定源事件 seq（含边界）；省略 title 时按源标题 (1) 递增；create 的 runtime 可为 dsh 或 claude（默认 dsh），一次给 workspace、title、mode、permission、model、provider、reasoning_effort，并可在同一调用里附 message 发首条请求。create 还可选 access=none|contact|manage（默认 none）：会话建好后由你转授，不能高于自己；新建本身不会自动获得工具。create 的默认执行权限与上限由用户的插件设置「管理会话创建的会话的默认权限」决定（默认 full：DSH 完全权限 / Claude bypassPermissions；也可设为工作区可写或只读）；不比较管理者自己的权限。省略 permission 用该设置；显式 permission 可更低或等同上限，超过会 needs_user 并提示用户去设置调整。mode/provider 在 Claude 无同义能力时返回 unsupported。stop/resume/archive/unarchive/delete 已接入两宿主；Claude 的 create 使用 Claude Code 官方后台主会话（cli 来源），新目录会自动创建并接受该目录的 Workspace trust，新会话会出现在普通 /resume；DSH 的 create 给未注册绝对路径会先 mkdir 再建工作区。stop 对 SDK 持有的会话只停当前轮，对上述后台主会话停止该后台进程但保留对话（可 resume），都不碰外部活终端；release 仅对由 Claude 管理进程持有且不忙、没有待办请求的 Claude 会话生效（停止/关闭它并交还，记录、UUID、授权保留，之后终端可 resume），DSH 会话不支持 release；resume 对后台主会话用同一 UUID 恢复，其他情况只在无其他活进程（含普通 Claude 终端的活动索引）时单主恢复；delete 永久删除目标会话（不可恢复）：先停住活动轮次，再释放活 Agent、移出工作区、删会话存储/投影缓存并撤销测试授权；不能删除自己，正在外部终端占用的 Claude 会话会和退。grant(to,level=contact|manage)、revoke(to) 只动自己发出的授权，list_access 可跨宿主。不能改已有会话的设置。',
     parameters: {
       type: 'object',
       properties: {
-        action: { type: 'string', enum: ['list', 'status', 'create', 'fork', 'stop', 'release', 'resume', 'archive', 'unarchive', 'delete', 'grant', 'revoke', 'list_access'] },
+        action: { type: 'string', enum: ['list', 'list_workspaces', 'status', 'create', 'fork', 'stop', 'release', 'resume', 'archive', 'unarchive', 'delete', 'grant', 'revoke', 'list_access'] },
         to: { type: 'string', description: '目标主会话的稳定 ID 或唯一标题（大多数 action 必填）。' },
         workspace: { type: 'string', description: '工作区名或路径：按标题匹配目标时作限定；list 时作筛选；create 时指定新会话所在工作区。create DSH 时，给一个已存在但未注册的绝对目录路径会先新建并注册该 DSH 工作区。' },
         query: { type: 'string', description: 'list：按标题、ID 或工作区筛选的子串。' },
