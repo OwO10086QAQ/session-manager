@@ -824,11 +824,12 @@ function attachAccessRoutes(ctx, deps) {
 }
 
 // packages/core/src/access-marks.js
-var ACCESS_TITLE_MARKS = Object.freeze({ contact: "\u{1F4AC} \u8054\u7EDC\uFF5C", manage: "\u{1F6E1}\uFE0F \u7BA1\u7406\uFF5C" });
+var ACCESS_TITLE_MARKS = Object.freeze({ contact: "C \xB7 ", manage: "M \xB7 " });
 var MARKS = Object.values(ACCESS_TITLE_MARKS);
+var LEGACY_MARKS = ["\u{1F6E1}\uFE0F \u7BA1\u7406\uFF5C", "\u{1F6E1} \u7BA1\u7406\uFF5C", "\u{1F4AC} \u8054\u7EDC\uFF5C"];
 function stripAccessTitleMark(title) {
   const text = String(title || "");
-  for (const mark of MARKS) if (text.startsWith(mark)) return text.slice(mark.length);
+  for (const mark of MARKS.concat(LEGACY_MARKS)) if (text.startsWith(mark)) return text.slice(mark.length);
   return text;
 }
 function titleWithAccessMark(title, level) {

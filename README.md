@@ -3,7 +3,7 @@
 > 状态：0.1.0 本地开发版，2026-12-24 在 DSH 0.3.0-rc.5、Claude Code 2.1.357 上验证。  
 > 设计基线见 `../docs/superpowers/specs/session-manager/README.md`；实现差异、真机证据与未兑现项以 `docs/IMPLEMENTATION.md` 为准。
 
-让 DSH 与 Claude Code 的主会话使用同一套工具互相派活：`session_task` 发请求，`session_manage` 管理已授权的主会话。权限跟着具体会话走，默认全无；没有档位的会话不向模型提供这两个工具，也没有本插件的常驻提示词。DSH 用户可以在模型菜单改档、看授权来源、收回；设置页只列已授权会话并可解除授权。Claude Code 会话内可用 `/session-access` 设置自己的档位；本机 CLI 保留用于脚本和排查。
+让 DSH 与 Claude Code 的主会话使用同一套工具互相派活：`session_task` 发请求，`session_manage` 管理已授权的主会话。权限跟着具体会话走，默认全无；没有档位的会话不向模型提供这两个工具，也没有本插件的常驻提示词。DSH 用户可以在模型菜单改档、看授权来源、收回；设置页只列已授权会话并可解除授权。Claude Code 会话内可用 `/sess` 设置自己的档位；本机 CLI 保留用于脚本和排查。
 
 ## 包里有什么
 
@@ -30,7 +30,7 @@ DSH 与 Claude 两个插件共用 `~/.dsh/session-manager/ledger.json`（可用 
 - Claude 侧 `resume` / `archive` 会在启动或改写前查看 Claude Code 的活动索引 `~/.claude/sessions/*.json`（支持 `CLAUDE_CONFIG_DIR`），只把 `sessionId` 相同且 PID 仍存活的记录当作占用。因此你在普通终端开着的会话会返回 `needs_user`，不会并发抢写；已死进程的残留索引不拦截，索引读不了则按“无法确认”拒绝恢复/归档。`list` / `status` 还返回 `occupied_by`（进程占用，不等于可投递的 `live`），方便管理者看见谁正开着它。
 - `session_manage action=release` 只释放本插件持有、当前不忙且没有未完成跨会话请求的 Claude 会话：关闭 SDK 子进程，或停止管理创建的后台主会话，然后移出持有表并清掉 presence；transcript、UUID 与授权都保留。之后可在终端用 `claude --resume <uuid>` 继续。对 SDK 持有的会话，`stop` 只中断当前轮，进程仍由插件持有，要交还就先 `stop` 不忙后再 `release`；对管理创建的后台主会话，`stop` 会停止该后台进程但保留对话，可用 `resume` 以同一 UUID 唤醒。DSH 会话没有这种持有关系，`release` 返回 `unsupported`。
 | `delete` | `unsupported`：不删会话文件、索引或日志来冒充删除 | `unsupported` |
-| 用户入口：DSH 模型菜单「会话管理：无 / 联络 / 管理」；设置页只列已授权会话并解除授权；标题前有档位标记（`🛡️ 管理｜` / `💬 联络｜`） | 已实现并真机验证 | Claude Code 内用 `/session-access [none|contact|manage]`（无参数看当前档位）；不是左右键交互选择器 |
+| 用户入口：DSH 模型菜单「会话管理：无 / 联络 / 管理」；设置页只列已授权会话并解除授权；标题前有档位标记（`M · …` / `C · …`） | 已实现并真机验证 | Claude Code 内用 `/sess [n|c|m]`（`n` 无 / `c` 联络 / `m` 管理，无参数看当前档位）；不是左右键交互选择器 |
 
 授权档位只有 `contact`（联络，只见 `session_task`）与 `manage`（管理，两工具都可见）。管理档可在不超过自己档位的范围内转授，不能改自己、不能撤用户或别的来源给的授权；来源断链后其转授失效。授权变更后，下一次真正执行还会实时重验账本，不靠模型「看见没看见」。
 
@@ -47,9 +47,11 @@ DSH「设置 → 会话管理」顶部有「管理会话创建的会话的默认
 
 ## 授权：用户入口
 
-默认所有主会话都是「无」，没有工具、没有常驻提示词。DSH 顶部输入框的模型菜单里有「会话管理」一行：选「联络」或「管理」就是用户直接授权，也可以改档、收回或撤来源。设置 → 会话管理不再列全部会话、也不提供授权入口，只列 effective_level 非 none 的已授权会话，每行只有一个「解除授权」。授权后用共享标题前缀标记：管理是 `🛡️ 管理｜…`，联络是 `💬 联络｜…`；DSH 与 Claude Code 的 `/resume` 标题都会更新，撤销后剥掉。前缀只是显示，授权判断始终读账本。
+默认所有主会话都是「无」，没有工具、没有常驻提示词。DSH 顶部输入框的模型菜单里有「会话管理」一行：选「联络」或「管理」就是用户直接授权，也可以改档、收回或撤来源。设置 → 会话管理不再列全部会话、也不提供授权入口，只列 effective_level 非 none 的已授权会话，每行只有一个「解除授权」。授权后用共享标题前缀标记：管理是 `M · …`，联络是 `C · …`；DSH 与 Claude Code 的 `/resume` 标题都会更新，撤销后剥掉。前缀只是显示，授权判断始终读账本。
 
-Claude Code 会话内可直接用用户命令（不经模型工具）：`/session-access [none|contact|manage]`；不带参数显示当前档位。`contact` 是联络，`manage` 是管理，`none` 清掉这个会话的全部授权来源。它直接改共同账本，并用官方 `renameSession` 更新标题标记。模型菜单摘要和授权面板共享模块级快照缓存；授权快照只读账本、只为已有转授来源查标题，不枚举全部会话或调用 Claude admin 列表。设置页的 overview 也只从 `ledger.levels()` 的已授权目标构建，不再枚举全部主会话。
+Claude Code 会话内可直接用用户命令（不经模型工具）：`/sess [n|c|m]`；不带参数显示当前档位。`c` 是联络，`m` 是管理，`n` 清掉这个会话的全部授权来源（也接受完整写法 contact / manage / none）。它直接改共同账本，并用官方 `renameSession` 更新标题标记。
+
+Claude Code 会自动给插件内命令加 `/session-manager:` 命名空间，且插件 command 的 inline shell 拿不到 `CLAUDE_PLUGIN_ROOT`；短命令 `/sess` 由用户目录的 `~/.claude/commands/sess.md` 提供（`node packages/claude-session-manager/scripts/install-short-command.js` 可重复安装，指向本 checkout 的 helper）。模型菜单摘要和授权面板共享模块级快照缓存；授权快照只读账本、只为已有转授来源查标题，不枚举全部会话或调用 Claude admin 列表。设置页的 overview 也只从 `ledger.levels()` 的已授权目标构建，不再枚举全部主会话。
 
 不想用界面时仍可用本机 CLI（目标是 `dsh:<sessionId>` 或 `claude:<uuid>`）：
 
@@ -70,6 +72,7 @@ cd "/Volumes/1T/AI 空间/session-manager"
 npm install
 npm run build          # 生成 DSH 的 lib、Claude 的 hooks 和 DSH 浏览器 bundle
 npm run test:all       # Node 36 条 + Claude mods 7 条
+node packages/claude-session-manager/scripts/install-short-command.js   # 给当前用户安装 `/sess` 快捷命令
 npm run test:claude    # 需要 PATH 中有支持 mods 的 claude 2.1.287+
 claude plugin validate packages/claude-session-manager
 ```

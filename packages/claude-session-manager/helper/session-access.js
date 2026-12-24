@@ -10,12 +10,14 @@ import { titleWithAccessMark } from '../../core/src/access-marks.js'
 import { listSessions, renameSession } from '@anthropic-ai/claude-agent-sdk'
 
 const USAGE = [
-  '用法：/session-access [none|contact|manage]',
+  '用法：/sess [n|c|m]',
+  '  n：无（解除这个会话的全部授权来源）',
+  '  c：联络（可请求其他主会话做事）',
+  '  m：管理（还能查看、创建、停止、恢复会话并转授）',
   '  不带参数：查看当前会话的档位',
-  '  none：解除这个会话的全部授权来源',
-  '  contact：联络（可请求其他主会话做事）',
-  '  manage：管理（还能查看、创建、停止、恢复会话并转授）',
+  '  也接受 none / contact / manage 完整写法',
 ].join('\n')
+const LEVEL_ARGS = { n: 'none', c: 'contact', m: 'manage', none: 'none', contact: 'contact', manage: 'manage' }
 
 function sessionFromAncestors() {
   let pid = process.ppid
@@ -51,16 +53,17 @@ async function main(argv) {
   if (at !== -1 && args[at + 1]) { explicit = args.splice(at, 2)[1] }
   if (args[0] === '--help' || args[0] === '-h' || args[0] === 'help') { console.log(USAGE); return }
   const sid = explicit || currentSessionId()
-  if (!sid) { console.error('找不到当前 Claude Code 会话。请在 Claude Code 里调用 /session-access。'); process.exitCode = 2; return }
-  const level = (args[0] || '').toLowerCase()
+  if (!sid) { console.error('找不到当前 Claude Code 会话。请在 Claude Code 里调用 /sess。'); process.exitCode = 2; return }
+  const arg = (args[0] || '').toLowerCase()
+  const level = LEVEL_ARGS[arg]
   const target = 'claude:' + sid
   const ledger = new Ledger({ path: defaultLedgerPath(process.env) })
-  if (!level) {
+  if (!arg) {
     console.log('当前会话：' + target + '\n有效档位：' + (await ledger.levelOf(target)))
     console.log(USAGE)
     return
   }
-  if (!['none', 'contact', 'manage'].includes(level)) { console.error('未知档位：' + level + '\n' + USAGE); process.exitCode = 2; return }
+  if (!level) { console.error('未知档位：' + arg + '\n' + USAGE); process.exitCode = 2; return }
   let changed = false
   if (level === 'none') changed = (await ledger.revokeAllByUser({ target })).revoked > 0
   else changed = Boolean((await ledger.grantByUser(target, level)).changed)

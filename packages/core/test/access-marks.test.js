@@ -9,6 +9,8 @@ test('会话标题标记：联络/管理前缀可加、可换、可剥掉，不�
   assert.equal(titleWithAccessMark(ACCESS_TITLE_MARKS.contact + '项目甲', 'none'), '项目甲')
   assert.equal(titleWithAccessMark(ACCESS_TITLE_MARKS.contact + '项目甲', undefined), '项目甲')
   assert.equal(stripAccessTitleMark('项目甲'), '项目甲')
+  assert.equal(stripAccessTitleMark('🛡️ 管理｜旧标题'), '旧标题', '旧 emoji 前缀迁移时可剥掉')
+  assert.equal(stripAccessTitleMark('💬 联络｜旧标题'), '旧标题')
 })
 
 test('会话标题标记：只剥开头标记，不动名字里的同样文字', () => {
