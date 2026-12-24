@@ -52,7 +52,7 @@ DSH「设置 → 会话管理」顶部有「管理会话创建的会话的默认
 
 默认所有主会话都是「无」，没有工具、没有常驻提示词。DSH 顶部输入框的模型菜单里有「会话管理」一行：选「联络」或「管理」就是用户直接授权，也可以改档、收回或撤来源。设置 → 会话管理不再列全部会话、也不提供授权入口，只列 effective_level 非 none 的已授权会话，每行只有一个「解除授权」。授权后用共享标题前缀标记：管理是 `M · …`，联络是 `C · …`；DSH 与 Claude Code 的 `/resume` 标题都会更新，撤销后剥掉。前缀只是显示，授权判断始终读账本。
 
-Claude Code 会话内可直接用用户命令（不经模型工具）：`/sess [n|c|m]`；不带参数显示当前档位。`c` 是联络，`m` 是管理，`n` 清掉这个会话的全部授权来源（也接受完整写法 contact / manage / none）。它直接改共同账本，并用官方 `renameSession` 更新标题标记。
+Claude Code 会话内可直接用用户命令（不经模型工具）：`/sess [n|c|m]`；不带参数显示当前档位。`c` 是联络，`m` 是管理，`n` 清掉这个会话的全部授权来源（也接受完整写法 contact / manage / none）。它直接改共同账本，并用官方 `renameSession` 更新标题标记。**若该会话没有加载 session-manager 插件（没有在线心跳），/sess 在显示非「无」档位时会明确警告：授权已保存，但本会话不会出现 `session_task` / `session_manage`，并给出重启/加载方式**——不会再让人误以为「授权成功就一定有工具」。
 
 Claude Code 会自动给插件内命令加 `/session-manager:` 命名空间，且插件 command 的 inline shell 拿不到 `CLAUDE_PLUGIN_ROOT`；短命令 `/sess` 由用户目录的 `~/.claude/commands/sess.md` 提供（`node packages/claude-session-manager/scripts/install-short-command.js` 可重复安装，指向本 checkout 的 helper）。模型菜单摘要和授权面板共享模块级快照缓存；授权快照只读账本、只为已有转授来源查标题，不枚举全部会话或调用 Claude admin 列表。设置页的 overview 也只从 `ledger.levels()` 的已授权目标构建，不再枚举全部主会话。
 
@@ -74,13 +74,30 @@ node packages/dsh-session-manager/lib/access-cli.js revoke dsh:<sessionId>
 cd "/Volumes/1T/AI 空间/session-manager"
 npm install
 npm run build          # 生成 DSH 的 lib、Claude 的 hooks 和 DSH 浏览器 bundle
-npm run test:all       # Node 41 条 + Claude mods 9 条
+npm run test:all       # Node 47 条 + Claude mods 9 条
 node packages/claude-session-manager/scripts/install-short-command.js   # 给当前用户安装 `/sess` 快捷命令
 npm run test:claude    # 需要 PATH 中有支持 mods 的 claude 2.1.287+
 claude plugin validate packages/claude-session-manager
 ```
 
-DSH 侧两个包已在当前 desktop profile 以本地 link 安装并启用；改代码后先 `npm run build`，再用 DSH 重载。Claude 侧还没有做 user-scope 全局安装；真机是用 `--plugin-dir "...packages/claude-session-manager"` 在受控 Claude 会话中加载。Claude 侧 helper 以本机 `node` 运行，Claude 进程要能找到 `node`。
+DSH 侧两个包已在当前 desktop profile 以本地 link 安装并启用；改代码后先 `npm run build`，再用 DSH 重载。Claude 侧 helper 以本机 `node` 运行，Claude 进程要能找到 `node`。
+
+## Claude Code 用户级安装（推荐）
+
+根目录的 `.claude-plugin/marketplace.json` 是本地 marketplace 清单。构建后按顺序执行：
+
+```sh
+cd "/Volumes/1T/AI 空间/session-manager"
+npm run build
+claude plugin marketplace add "$PWD"
+claude plugin install session-manager@session-manager-local --scope user
+```
+
+`claude plugin list` 应显示 `session-manager@session-manager-local`、`Scope: user`、`Status: enabled`；`claude plugin update session-manager@session-manager-local` 会提示从本仓库目录读取，源码改动在下一次会话启动或 `/reload-plugins` 生效。**已经开着的 Claude 进程不会热加载，退出后重新打开（或让会话重启）才会带上插件。**
+
+插件用用户级安装后会对之后启动/恢复的所有 Claude Code 会话加载；未授权会话仍由 `tool.offer` 逐次判定为不提供这两个工具，所以「加载了插件」不等于「拿到了权限」。用户级安装解决的是：普通 `claude --resume <uuid>` 不会继承创建会话时的临时 `--plugin-dir`，插件会因此从工具清单里消失。仍可用开发方式 `claude --plugin-dir ".../packages/claude-session-manager"`（只对那次进程生效）。
+
+`npm run build` 会另外生成 `packages/claude-session-manager/helper-dist/{rpc,admin-daemon,session-access}.js` 三个自包含 bundle：Claude Code 会把插件目录拷贝进自己的缓存，脱离本仓库的 node_modules 后，`helper/` 里的相对导入（core、agent SDK）会失效；`hooks/register.js` 因此调用 `helper-dist/rpc.js`。`admin-daemon` 恢复会话时把本机 `claude` 可执行文件传给 SDK 的 `pathToClaudeCodeExecutable`，避免打包后找不到 SDK 的可选原生二进制。测试 `installed-helper.test.js` 会模拟只拷贝插件目录来验证自包含。
 
 ## 管理创建的用户级主会话，以及历史 SDK 会话的 `/resume` 入口
 
@@ -106,7 +123,7 @@ claude-sdk-resume 29e37fac-e288-48ab-8939-e25491a8e51e  # 直接恢复该 UUID
 
 - **删除已开放**：`session_manage action=delete` 对 DSH、Claude 两宿主都实现了（见上表）。不可恢复；Claude 用官方 SDK `deleteSession`；DSH 没有官方 delete API，由插件在 `agent/created` 捕获 `AgentLoop.ownership.liveAgents` 的 dispose 闭包，delete 时 `dispose()` → `detachSession` → 删 JSONL 根下该会话目录 + projcache → 立即删 presence 并撤授权。仍在真实 agent registry 里、但没有捕获 dispose handle 的旧活 Agent 会返回 `needs_user`；若只是 raw.live/presence 残留而真实 agent 已不在 registry，list 会显示 `live:false` 且 delete 可直接清理，不必重启 DSH。
 - Claude 管理者经路由对 DSH `resume` 以及 Claude→Claude 生命周期动作目前只有自动化测试，没有与 DSH→Claude 同等的真机正面证据。Claude→DSH 的正向 resume 未做：本次 DSH 测试会话一直在当前 host 内保持活进程，无法得到无主目标。
-- **Claude 插件不是装了就自动『挂』到用户已开的旧终端会话**：插件代码要在该 Claude 会话启动时加载（user-scope 安装后新启动，或 `--plugin-dir`/会话启动参数）。普通已开的 Claude 聊天仍可用官方原生 `SendMessage`；要让 DSH 管理者通过标准 `session_task` / `session_manage` 联系它，需要那个 Claude 会话加载本插件并有心跳。
+- **Claude 插件已支持 user-scope 安装，但不会『挂』到已经开着的旧进程**：用户级安装只对之后启动/恢复的会话生效，已有进程需退出重开或 `/reload-plugins`。未加载插件的普通会话可用 Claude 原生 `SendMessage`，但不能冒充本插件的标准会话；/sess 会警告这种「有授权、无工具」的情况。
 - 跨宿主到 Claude 的 `session_task` 先返回 `accepted`，完成或失败后由 Claude mods 自动交回一条可见回执；没有同步阻塞等它整轮结束。DSH 目标在同一进程内可等；超时仍为 `accepted` + 日后回执。
 - **回执去重与合并**：DSH/Claude 发送回执前都先从 ledger fresh 读 `receiptSentAt`，已写过就跳过；`session_task` 同步 waiter 拿到的完成结果也写 `receiptSentAt`，所以不再补一条回执。同一轮完成多个请求（同一 origin）时合并成一条回执（含 `requestIds` 与每条的答复）；单条仍保持原格式。
 - **跨会话消息显示为普通用户气泡**：DSH 内部投递的跨会话请求/回执，`source.kind` 改为 `'user'` 并附 `sessionManager:true`、`form:'relay'`、`purpose`、`requestId` 等字段，让 DSH 聊天渲染成普通的、不会折叠的用户气泡；正文仍明确“这不是当前用户的发言/不是新的用户请求”。请求绑定/回执识别改用 `sessionManager` 标记（兼容旧 `kind:'session-manager'`）。

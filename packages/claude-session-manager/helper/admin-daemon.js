@@ -1,5 +1,5 @@
 import { startup, listSessions, archiveSession, unarchiveSession, deleteSession, renameSession } from '@anthropic-ai/claude-agent-sdk'
-import { execFile } from 'node:child_process'
+import { execFile, execFileSync } from 'node:child_process'
 import net from 'node:net'
 import os from 'node:os'
 import fs from 'node:fs/promises'
@@ -64,6 +64,18 @@ async function livePresence() {
 // harmless and do not block resume.
 async function externalOwners(sid) {
   return await activeSessionOwners(sid)
+}
+
+// A Claude Code plugin is copied into ~/.claude/plugins/cache without its
+// workspace's hoisted node_modules. The bundled SDK can no longer discover its
+// optional native CLI package from there, so hand it the user's Claude CLI.
+function claudeExecutable() {
+  if (process.env.CLAUDE_CODE_PATH) return process.env.CLAUDE_CODE_PATH
+  try {
+    const found = execFileSync('which', ['claude'], { encoding: 'utf8' }).trim().split(/\r?\n/)[0]
+    if (found) return found
+  } catch {}
+  return undefined
 }
 
 function ownerInfo(owners) {
@@ -432,7 +444,8 @@ async function resume(a) {
     listCache = null
     return { status: 'completed', to: keyOf(sid), resumed: true, session: describeHeld(st), note: '已恢复但未发送消息；原会话 ID 与授权保留。' }
   }
-  const options = { resume: sid, cwd: info.cwd, plugins: [{ type: 'local', path: ROOT }], settings: { crossSessionInbound: 'accept' } }
+  const cliPath = claudeExecutable()
+  const options = { resume: sid, cwd: info.cwd, plugins: [{ type: 'local', path: ROOT }], settings: { crossSessionInbound: 'accept' }, ...(cliPath ? { pathToClaudeCodeExecutable: cliPath } : {}) }
   const warm = await startup({ options, initializeTimeoutMs: 30000 })
   const q = warm.query((async function* idle() { await new Promise(() => {}) })())
   const st = { sessionId: sid, cwd: info.cwd || '', title: titleOf(info), busy: false, archived: false, initSeen: false, q, actual: null, error: null }

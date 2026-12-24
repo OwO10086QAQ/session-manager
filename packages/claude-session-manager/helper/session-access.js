@@ -7,6 +7,7 @@ import path from 'node:path'
 import { execFileSync } from 'node:child_process'
 import { Ledger, defaultLedgerPath } from '../../core/src/ledger.js'
 import { titleWithAccessMark } from '../../core/src/access-marks.js'
+import { readPresence } from '../../core/src/mailbox.js'
 import { listSessions, renameSession } from '@anthropic-ai/claude-agent-sdk'
 
 const USAGE = [
@@ -18,6 +19,24 @@ const USAGE = [
   '  也接受 none / contact / manage 完整写法',
 ].join('\n')
 const LEVEL_ARGS = { n: 'none', c: 'contact', m: 'manage', none: 'none', contact: 'contact', manage: 'manage' }
+
+// /sess is a user command, not a model tool. It can change the ledger even when
+// this Claude process never loaded the plugin, which makes the grant look
+// effective while no tool can appear. The plugin refreshes this presence file
+// every tick while it is loaded in the session, so a live heartbeat is a good
+// indicator that the model will actually see the tools.
+async function pluginPresenceLoaded(sid) {
+  try {
+    const rows = await readPresence('claude', { env: process.env, maxAgeMs: 90000 })
+    return rows.some(row => row.id === 'claude:' + sid)
+  } catch { return false }
+}
+
+function notLoadedNote(level, loaded, sid) {
+  if (loaded || level === 'none') return ''
+  return '\n⚠ 未检测到 session-manager 插件在本会话中运行（没有在线心跳）。授权已保存，但本会话不会出现 session_task/session_manage 工具。'
+    + '\n  请先安装并让本会话加载插件，再重新打开/恢复本会话；可临时用：claude --plugin-dir "<本仓库>/packages/claude-session-manager" --resume ' + sid
+}
 
 function sessionFromAncestors() {
   let pid = process.ppid
@@ -59,7 +78,9 @@ async function main(argv) {
   const target = 'claude:' + sid
   const ledger = new Ledger({ path: defaultLedgerPath(process.env) })
   if (!arg) {
-    console.log('当前会话：' + target + '\n有效档位：' + (await ledger.levelOf(target)))
+    const level = await ledger.levelOf(target)
+    console.log('当前会话：' + target + '\n有效档位：' + level)
+    console.log(notLoadedNote(level, await pluginPresenceLoaded(sid), sid))
     console.log(USAGE)
     return
   }
@@ -76,7 +97,9 @@ async function main(argv) {
     } else { titled = true }
   }
   const effective = await ledger.levelOf(target)
+  const loaded = await pluginPresenceLoaded(sid)
   console.log('已设置：' + target + ' → ' + effective + (changed ? '' : '（没有变化）') + (titled ? '' : '（未改动标题）'))
+  console.log(notLoadedNote(effective, loaded, sid))
 }
 
 try { await main(process.argv.slice(2)) } catch (error) { console.error('操作失败：' + String(error?.message || error)); process.exitCode = 1 }

@@ -23,6 +23,8 @@
 | `packages/dsh-team-autonomy/test/team-autonomy.test.js` | 3 条：根可自决、子不可见不可调、省略 enabled 只读状态 |
 | `packages/claude-session-manager/tests/manager.test.ts` | 9 条：offer 按授权；恢复后首次提供带 `breakPromptCache`；同宿主 send 与自发 `prompt.submit`；Claude 管理者 list/create 与首条回执；Claude/DSH 生命周期路由且不透传宿主附加字段；默认权限来自插件设置、显式不得高于用户上限、access 默认 none 且不越级；delete 调 admin.delete 后撤授权且不能删自己；同轮多个 Claude 请求合并一条回执且 receiptSentAt 已有则跳过 |
 | `packages/claude-session-manager/test/claude-sdk-resume.test.js` | 3 条：仅生成 resume 调用/拒绝新会话参数；`sdk-ts` 只进子 claude 环境、argv 为 `--resume`；非法参数在启动前退出 2 |
+| `packages/claude-session-manager/test/session-access.test.js` | 3 条：未加载插件时 `/sess c` 明确警告“授权已保存但本会话不会出现工具”；有 presence 心跳时正常；`/sess n` 收回不误报 |
+| `packages/claude-session-manager/test/installed-helper.test.js` | 3 条：模拟只拷贝插件目录（无 node_modules、无兄弟 core）仍能读写账本；三个 helper-dist 入口无相对源码导入；安装副本中的 `/sess` 可独立运行并警告未加载插件 |
 | `packages/claude-session-manager/test/session-activity.test.js` | 3 条：Claude 活动索引只认同 sessionId 且 PID 活的记录，孤儿/坏文件不影响；目录不存在返回空、本进程 PID 认作存活；条目读不了时抛错，不能当作无占用放行 |
 | `packages/claude-session-manager/test/background-cli.test.js` | 3 条：后台主会话参数带 --bg/--name/--plugin-dir 与 per-session --settings `{"crossSessionInbound":"accept"}`、不带 --session-id；default 不再传 CLI 不识别的 mode；解析 --bg short id、只认 background 行、busy=working/busy |
 
@@ -130,10 +132,32 @@
 - 仅 DSH 目标；Claude 目标返回 failed（Claude Code 自身分叉不在此插件），Claude 管理者没有此 action。仍要求 manage 授权。
 - 测试（plugin 15）：`session_manage fork` 返回 `dsh:fork-*`、from/to；子会话在源 workspace；默认标题 `乙目标 (1)` → 第二个自动 `乙目标 (2)`；`at_seq:7` 透传；自定义 title `分支丙`；非法 `at_seq:-1` 拒绝；Claude 目标拒绝。顺手修掉上轮回执测试对 `receiptSentAt` 的时序竞态（`until` 等写入）；Node 41 全过。
 
+### Claude Code 用户级安装、helper 自包含与 /sess 误导提示（2026-12-24 晚）
+
+**现场根因（不是被卸载）**：用户让 Claude 会话 `9989b0a1-eff0-4537-9e07-1a591b4d1153` 发消息失败，它自己判断为「session-manager 插件在测试收尾时被卸载」。核对 transcript 与配置后，这个判断不成立：
+
+- 该会话 transcript 在 `2026-12-24T08:19:43Z` 从 `entrypoint=cli/2.1.358` 切到 `sdk-ts/2.1.357`（被 SDK 方式恢复），在 `2026-12-24T14:28:31.572Z` 又切回 `cli/2.1.358`（被普通 Claude 进程再次恢复）。切回的同一条 user 记录紧邻的 `deferred_tools_delta` 报 `retractedTools:[{name:'mcp__session-manager__session_task', cause:'not_configured'}]`，`mcp_instructions_delta.removedNames:['session-manager']`，这是「该进程没加载插件」的宿主提示，不是卸载日志。
+- 当时 `claude plugin list` 只有 swift-lsp；`~/.claude/settings.json.enabledPlugins` 与 `~/.claude/plugins/installed_plugins.json` 中都没有 session-manager，也没有 plugin uninstall 记录；文档本来就写着 Claude 侧只在受控会话用临时 `--plugin-dir`。
+- `--plugin-dir` 的帮助文字明确说 “for this session only”：管理员经 SDK 恢复时带的 `plugins:[{type:'local',path:ROOT}]` 或 `--bg --plugin-dir` 只对那个进程生效；普通 `claude --resume` 不会继承。于是插件在切回普通 CLI 后不再加载，`mcp__session-manager__*` 被撤回。
+- `/sess c` 是用户级命令 `~/.claude/commands/sess.md`，只写共同账本、不依赖插件；它当时没有检查当前会话有没有插件心跳，于是出现「授权成功 + 没有工具」，进一步让人误判为被卸载。
+
+**修复**：
+
+1. **user-scope 安装**：新增根 `.claude-plugin/marketplace.json`（`session-manager-local`）与本机用户级安装。执行 `claude plugin marketplace add "$PWD"`、`claude plugin install session-manager@session-manager-local --scope user` 后，`claude plugin list` 显示 `Scope: user / Status: enabled / Read from: /Volumes/1T/AI 空间/session-manager/packages/claude-session-manager`；此后新启动/恢复的普通 Claude 会话都会加载本插件。已开的旧进程不会热加载，需退出重开或 `/reload-plugins`。
+2. **安装后自包含**：Claude Code 安装会复制插件目录，脱离工作区 `node_modules` 后原来的 `helper/*.js` 相对导入 core 与 `@anthropic-ai/claude-agent-sdk` 会失败（实测拷贝后 `rpc.js` 报 `ERR_MODULE_NOT_FOUND`）。`scripts/build.mjs` 现在额外把 `rpc.js`、`admin-daemon.js`、`session-access.js` 打成 `helper-dist/*` 自包含 bundle（core 与 SDK 全内联）；`hooks/register.js` 改用 `helper-dist/rpc.js`。`admin-daemon` 在 SDK `startup` 的 options 里把 `pathToClaudeCodeExecutable` 设为本机 `claude`（可被 `CLAUDE_CODE_PATH` 覆盖），防止 bundled SDK 找不到自己的可选原生二进制。
+3. **/sess 不再误导**：`session-access.js` 在显示非「无」档位时读取 claude presence 心跳；90 秒内没有当前会话心跳，就明确打印「未检测到 session-manager 插件在本会话中运行（没有在线心跳）。授权已保存，但本会话不会出现 session_task/session_manage 工具」以及 `--plugin-dir` 兜底提示。无参数查看也会做同样判断；`/sess n` 收回不会误报。
+
+**验证**：
+
+- `npm run build` 生成 5 个原有 bundle + `helper-dist/{rpc,admin-daemon,session-access}.js` → `npm test` **47 条通过**（原 41 + 6 新断言）→ `npm run test:claude` **9 条通过** → `claude plugin validate packages/claude-session-manager` 通过（仅缺可选 icon 警告）→ `git diff --check`。
+- 真机：装好用户级插件后用 `claude -p --no-session-persistence --debug-file …` 在临时账本下运行；debug 明确 `hooks module session-manager@session-manager-local loaded (worker, tier user)`，并在临时 `presence/claude/` 写出心跳。额外加 `--plugin-dir` 时宿主提示 “Plugin session-manager from --plugin-dir overrides installed version”，不会重复加载。
+- 真机：临时账本 `admin.create` 创建 `sm-bundle-audit`，stop → release → 把插件目录拷贝到 `/tmp`（不带 `node_modules`）后调用 bundled `admin.resume`：修复前报 `Native CLI binary for darwin-arm64 not found`；加 `pathToClaudeCodeExecutable` 后返回 `resumed:true`。验证完成已 `admin.delete` 该临时会话、杀掉临时 daemon 并删除临时目录；未动 9989 会话与其他用户现场。
+- 边界：用户级安装只对新启动/恢复的 Claude 进程生效，不能热挂到已开的终端；`/sess` 心跳判断是 90 秒窗口，极少数插件被卡住但尚未退出的会话可能仍报未加载（只是提示，不改变授权）；`pathToClaudeCodeExecutable` 通过 `which claude` 查找（POSIX），Windows 未验证；bundle 体积随 SDK 增大。
+
 ## 与 v0.3 设计相比的边界 / 未兑现
 
 1. **删除已开放**（见 D/D1 轮）：Claude 用 SDK `deleteSession`，DSH 用捕获的 AgentHandle.dispose + detachSession + 删 JSONL/projcache + 立即删 presence。真实仍在 ctx.agents 中、但插件加载前就活而没有捕获 handle 的旧 DSH Agent 仍返回 `needs_user`；只有 raw.live/presence 残影而没有真实 Agent 的记录现在 live:false，可直接 delete。归档仍用官方可逆接口。
-2. **Claude 侧尚未 user-scope 安装**：只在受控会话以 `claude --plugin-dir ...` 验证（`-p` 也仅作可控测试）。正常启动的 Claude 会话要在启动时加载本插件才会参与标准收发；未加载的普通会话仍可使用 Claude 原生 SendMessage，但不能冒充本插件的标准会话。
+2. **Claude 侧已做 user-scope 安装（2026-12-24 晚）**：本地 marketplace + `claude plugin install --scope user`；之后启动/恢复的普通 Claude 会话都会加载本插件，未授权会话仍不会看到工具。已开的旧进程不会热加载，需退出重开或 `/reload-plugins`；未加载的普通会话仍可使用 Claude 原生 SendMessage，但不能冒充本插件的标准会话。
 3. **Claude 独立图形入口未做**：有会话内 `/sess [n|c|m]` 用户命令，但没有左右选档的独立图形页；DSH 的模型菜单可改当前会话档位，设置页只剩已授权列表 + 解除授权，不再授权。
 4. **`resume` / 部分 Claude→Claude 生命周期以自动化测试为准**：没有全部做成与 DSH→Claude 等同的真机证据。创建权限采用用户设置作为默认值/上限与保守映射，不是 Claude 模式与 DSH 权限的完全等价（见 README 权限边界）。
 5. **运行状态含义有限**：DSH 目标用真实 agent 状态；Claude 检查官方 SDK 索引/本插件 daemon/后台会话；管理创建的后台主会话 `running` 由 `claude agents --json` 刷新，外部普通终端会话体现为 `occupied_by` 且无插件心跳时 `live:false`，不能派任务。`resume` / `archive` 另查 Claude 活动索引并校验 PID，发现活的外部 owner 就拒绝；检测依赖 Claude Code 当前内部索引，不是跨进程锁，检查与启动间存在极短竞态窗口。

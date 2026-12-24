@@ -53,7 +53,7 @@ function randomUUID() {
 }
 async function rpc(method, args = {}) {
   if (!host) throw new Error('Claude host API unavailable')
-  const out = await host.processRun(['node', host.pluginRoot + '/helper/rpc.js'], {
+  const out = await host.processRun(['node', host.pluginRoot + '/helper-dist/rpc.js'], {
     stdin: JSON.stringify({ method, args }), timeoutMs: method.startsWith('admin.') || method === 'relay.manage' ? 70000 : 15000,
   })
   if (out.exitCode !== 0) throw new Error('ledger helper exit ' + out.exitCode + ': ' + String(out.stderr || '').slice(0, 300))

@@ -1,0 +1,664 @@
+// packages/claude-session-manager/helper/rpc.js
+import { promises as fs3 } from "node:fs";
+import net from "node:net";
+import path from "node:path";
+import { spawn } from "node:child_process";
+import { fileURLToPath } from "node:url";
+import { randomUUID as randomUUID3 } from "node:crypto";
+
+// packages/core/src/ledger.js
+import { promises as fs } from "node:fs";
+import { dirname, join } from "node:path";
+import { homedir } from "node:os";
+import { randomUUID } from "node:crypto";
+import { setTimeout as sleep } from "node:timers/promises";
+var LEVELS = Object.freeze(["contact", "manage"]);
+var CREATED_SESSION_PERMISSION_LEVELS = Object.freeze(["full", "workspace", "readonly"]);
+var DEFAULT_CREATED_SESSION_PERMISSION = "full";
+var LEVEL_RANK = { contact: 1, manage: 2 };
+var STATE_VERSION = 1;
+function defaultLedgerPath(env = process.env) {
+  if (env.DSH_SESSION_MANAGER_LEDGER) return env.DSH_SESSION_MANAGER_LEDGER;
+  const home = env.DSH_HOME || join(homedir(), ".dsh");
+  return join(home, "session-manager", "ledger.json");
+}
+function emptyState() {
+  return { version: STATE_VERSION, grants: [], requests: [] };
+}
+function normalizeState(raw) {
+  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
+    throw new Error("session-manager ledger is not a JSON object");
+  }
+  if (raw.version !== STATE_VERSION) {
+    throw Object.assign(new Error("unsupported session-manager ledger version: " + String(raw.version)), { code: "LEDGER_VERSION" });
+  }
+  if (!Array.isArray(raw.grants) || !Array.isArray(raw.requests)) {
+    throw new Error("session-manager ledger is missing grants or requests arrays");
+  }
+  return raw;
+}
+function effectiveLevels(state) {
+  const levels = /* @__PURE__ */ new Map();
+  const raise = (target, level) => {
+    const previous = levels.get(target);
+    if ((LEVEL_RANK[level] ?? 0) > (LEVEL_RANK[previous] ?? 0)) {
+      levels.set(target, level);
+      return true;
+    }
+    return false;
+  };
+  for (const grant of state.grants) {
+    if (grant.revokedAt) continue;
+    if (grant.granter?.kind !== "user") continue;
+    if (!LEVELS.includes(grant.level)) continue;
+    raise(grant.target, grant.level);
+  }
+  let changed = true;
+  let guard = state.grants.length + 1;
+  while (changed && guard-- > 0) {
+    changed = false;
+    for (const grant of state.grants) {
+      if (grant.revokedAt || grant.granter?.kind !== "session") continue;
+      if (!LEVELS.includes(grant.level)) continue;
+      const source = grant.granter.sessionId;
+      if (source === grant.target) continue;
+      if (levels.get(source) !== "manage") continue;
+      if (raise(grant.target, grant.level)) changed = true;
+    }
+  }
+  return levels;
+}
+function presentGrant(grant, levels) {
+  const active = !grant.revokedAt;
+  const valid = active && (grant.granter?.kind === "user" ? LEVELS.includes(grant.level) : levels.get(grant.granter?.sessionId) === "manage");
+  return {
+    id: grant.id,
+    target: grant.target,
+    level: grant.level,
+    source: grant.granter?.kind === "user" ? { kind: "user" } : { kind: "session", sessionId: grant.granter.sessionId },
+    source_session: grant.sourceSession,
+    createdAt: grant.createdAt,
+    valid,
+    revokedAt: grant.revokedAt ?? null,
+    revokeReason: grant.revokeReason ?? void 0
+  };
+}
+function ledgerError(code, message) {
+  return Object.assign(new Error(message), { code });
+}
+var Ledger = class {
+  constructor(options = {}) {
+    this.path = options.path ?? defaultLedgerPath(options.env ?? process.env);
+    this.lockPath = this.path + ".lock";
+    this.now = options.now ?? (() => Date.now());
+    this.lockWaitMs = options.lockWaitMs ?? 4e3;
+    this.lockStaleMs = options.lockStaleMs ?? 1e4;
+  }
+  async read() {
+    try {
+      const text = await fs.readFile(this.path, "utf8");
+      return normalizeState(JSON.parse(text));
+    } catch (error) {
+      if (error?.code === "ENOENT") return emptyState();
+      throw error;
+    }
+  }
+  async #lock() {
+    await fs.mkdir(dirname(this.path), { recursive: true, mode: 448 });
+    const deadline = Date.now() + this.lockWaitMs;
+    for (; ; ) {
+      try {
+        const handle = await fs.open(this.lockPath, "wx", 384);
+        await handle.writeFile(String(process.pid));
+        return handle;
+      } catch (error) {
+        if (error?.code !== "EEXIST") throw error;
+        try {
+          const stat = await fs.stat(this.lockPath);
+          if (Date.now() - stat.mtimeMs > this.lockStaleMs) {
+            await fs.unlink(this.lockPath);
+            continue;
+          }
+        } catch (statError) {
+          if (statError?.code !== "ENOENT") throw statError;
+        }
+        if (Date.now() >= deadline) throw ledgerError("LEDGER_BUSY", "session-manager ledger is busy");
+        await sleep(20);
+      }
+    }
+  }
+  async #save(state) {
+    await fs.mkdir(dirname(this.path), { recursive: true, mode: 448 });
+    const temp = this.path + "." + process.pid + "." + randomUUID() + ".tmp";
+    await fs.writeFile(temp, JSON.stringify(state, null, 2) + "\n", { mode: 384 });
+    await fs.rename(temp, this.path);
+  }
+  async #mutate(mutator) {
+    const handle = await this.#lock();
+    try {
+      let state;
+      try {
+        state = normalizeState(JSON.parse(await fs.readFile(this.path, "utf8")));
+      } catch (error) {
+        if (error?.code === "ENOENT") state = emptyState();
+        else throw error;
+      }
+      const outcome = await mutator(state);
+      if (outcome?.write !== false) await this.#save(state);
+      return outcome?.value;
+    } finally {
+      await handle.close().catch(() => {
+      });
+      await fs.unlink(this.lockPath).catch(() => {
+      });
+    }
+  }
+  async levels() {
+    return effectiveLevels(await this.read());
+  }
+  /** User policy shared by both host plugins. This is deliberately not a
+   * model-facing tool: only the local settings UI can change it. */
+  async getSettings() {
+    const stored = (await this.read()).settings?.createdSessionPermission;
+    if (stored === void 0) return { createdSessionPermission: DEFAULT_CREATED_SESSION_PERMISSION };
+    if (!CREATED_SESSION_PERMISSION_LEVELS.includes(stored)) {
+      throw ledgerError("BAD_SETTINGS", "createdSessionPermission in the ledger is not valid");
+    }
+    return { createdSessionPermission: stored };
+  }
+  /** Set the default execution permission for sessions created through session_manage. */
+  async setSettings({ createdSessionPermission } = {}) {
+    if (!CREATED_SESSION_PERMISSION_LEVELS.includes(createdSessionPermission)) {
+      throw ledgerError("BAD_SETTING", "createdSessionPermission must be full, workspace, or readonly");
+    }
+    return this.#mutate((state) => {
+      if (state.settings?.createdSessionPermission === createdSessionPermission) {
+        return { write: false, value: { changed: false, settings: { createdSessionPermission } } };
+      }
+      state.settings = { ...state.settings || {}, createdSessionPermission };
+      return { value: { changed: true, settings: { createdSessionPermission } } };
+    });
+  }
+  async levelOf(target) {
+    return (await this.levels()).get(target) ?? "none";
+  }
+  async listGrants({ target, includeRevoked = false } = {}) {
+    const state = await this.read();
+    const levels = effectiveLevels(state);
+    return state.grants.filter((grant) => target === void 0 || grant.target === target).filter((grant) => includeRevoked || !grant.revokedAt).map((grant) => presentGrant(grant, levels));
+  }
+  /** User authority is the root of every chain. One current user record per target. */
+  async grantByUser(target, level) {
+    if (!LEVELS.includes(level)) throw ledgerError("BAD_LEVEL", "level must be contact or manage");
+    return this.#mutate((state) => {
+      const now = this.now();
+      const active = state.grants.find((g) => g.target === target && g.granter?.kind === "user" && !g.revokedAt);
+      if (active?.level === level) return { write: false, value: { changed: false, grant: active } };
+      if (active) {
+        active.revokedAt = now;
+        active.revokeReason = "superseded";
+      }
+      const grant = { id: "g-" + randomUUID(), target, level, granter: { kind: "user" }, createdAt: now, revokedAt: null };
+      state.grants.push(grant);
+      return { value: { changed: true, grant } };
+    });
+  }
+  /** A session may grant only from its own effective manage authority and never to itself. */
+  async grantBySession({ from, to, level, sourceSession }) {
+    if (!LEVELS.includes(level)) throw ledgerError("BAD_LEVEL", "level must be contact or manage");
+    if (from === to) throw ledgerError("SELF_GRANT", "a session cannot change its own authority");
+    return this.#mutate((state) => {
+      const levels = effectiveLevels(state);
+      if (levels.get(from) !== "manage") throw ledgerError("NOT_MANAGER", "only an effective manage session can grant");
+      const active = state.grants.find((g) => g.target === to && g.granter?.kind === "session" && g.granter?.sessionId === from && !g.revokedAt);
+      if (active?.level === level) return { write: false, value: { changed: false, grant: active } };
+      const now = this.now();
+      if (active) {
+        active.revokedAt = now;
+        active.revokeReason = "superseded";
+      }
+      const grant = {
+        id: "g-" + randomUUID(),
+        target: to,
+        level,
+        granter: { kind: "session", sessionId: from },
+        sourceSession: sourceSession ?? void 0,
+        createdAt: now,
+        revokedAt: null
+      };
+      state.grants.push(grant);
+      return { value: { changed: true, grant } };
+    });
+  }
+  async revokeBySession({ from, to }) {
+    return this.#mutate((state) => {
+      const now = this.now();
+      let revoked = 0;
+      for (const grant of state.grants) {
+        if (grant.revokedAt) continue;
+        if (grant.target !== to) continue;
+        if (grant.granter?.kind !== "session" || grant.granter?.sessionId !== from) continue;
+        grant.revokedAt = now;
+        grant.revokeReason = "revoked-by-granter";
+        revoked += 1;
+      }
+      if (revoked === 0) throw ledgerError("NO_GRANT", "you have no active grant for that target to revoke");
+      return { value: { revoked } };
+    });
+  }
+  /** Direct user action from a local interface or CLI; never exposed to model tools. */
+  async revokeByUser({ target, grantId }) {
+    return this.#mutate((state) => {
+      const now = this.now();
+      let revoked = 0;
+      for (const grant of state.grants) {
+        if (grant.revokedAt || grant.granter?.kind !== "user") continue;
+        if (grantId !== void 0 && grant.id !== grantId) continue;
+        if (grantId === void 0 && grant.target !== target) continue;
+        grant.revokedAt = now;
+        grant.revokeReason = "revoked-by-user";
+        revoked += 1;
+      }
+      if (revoked === 0) throw ledgerError("NO_GRANT", "no active user grant matched");
+      return { value: { revoked } };
+    });
+  }
+  /**
+   * User-owned overrides. The model-facing tools can only change grants they
+   * themselves issued; these methods back the explicit local user controls.
+   * They are intentionally idempotent so a stale settings row is harmless.
+   */
+  async revokeAnyByUser({ grantId }) {
+    if (typeof grantId !== "string" || grantId.length === 0) {
+      throw ledgerError("BAD_REQUEST", "grantId is required");
+    }
+    return this.#mutate((state) => {
+      const now = this.now();
+      let revoked = 0;
+      for (const grant of state.grants) {
+        if (grant.revokedAt || grant.id !== grantId) continue;
+        grant.revokedAt = now;
+        grant.revokeReason = "revoked-by-user";
+        revoked += 1;
+      }
+      return { write: revoked > 0, value: { revoked } };
+    });
+  }
+  /** Choosing "none" removes every source, not just the direct user record. */
+  async revokeAllByUser({ target }) {
+    if (typeof target !== "string" || target.length === 0) {
+      throw ledgerError("BAD_REQUEST", "target is required");
+    }
+    return this.#mutate((state) => {
+      const now = this.now();
+      let revoked = 0;
+      for (const grant of state.grants) {
+        if (grant.revokedAt || grant.target !== target) continue;
+        grant.revokedAt = now;
+        grant.revokeReason = "revoked-by-user";
+        revoked += 1;
+      }
+      return { write: revoked > 0, value: { revoked } };
+    });
+  }
+  /** "Change to this level and revoke other sources" keeps only the user root. */
+  async revokeDelegatedByUser({ target }) {
+    if (typeof target !== "string" || target.length === 0) {
+      throw ledgerError("BAD_REQUEST", "target is required");
+    }
+    return this.#mutate((state) => {
+      const now = this.now();
+      let revoked = 0;
+      for (const grant of state.grants) {
+        if (grant.revokedAt || grant.target !== target) continue;
+        if (grant.granter?.kind !== "session") continue;
+        grant.revokedAt = now;
+        grant.revokeReason = "revoked-by-user";
+        revoked += 1;
+      }
+      return { write: revoked > 0, value: { revoked } };
+    });
+  }
+  // Request metadata intentionally has no chat body. The public snapshot keeps
+  // only the routing fields a host needs to finish the right request once.
+  async createRequest(record) {
+    return this.#mutate((state) => {
+      const existing = state.requests.find((request2) => request2.id === record.id);
+      if (existing) return { write: false, value: { created: false, request: existing } };
+      const request = {
+        id: record.id,
+        from: record.from,
+        fromTitle: record.fromTitle ?? "",
+        to: record.to,
+        toTitle: record.toTitle ?? "",
+        expectReply: record.expectReply !== false,
+        createdAt: this.now(),
+        status: "queued",
+        anchorTurn: null,
+        receiptSentAt: null,
+        finishedAt: null,
+        reason: null
+      };
+      state.requests.push(request);
+      return { value: { created: true, request } };
+    });
+  }
+  async getRequest(id) {
+    const state = await this.read();
+    return state.requests.find((request) => request.id === id) ?? null;
+  }
+  async listRequests() {
+    return [...(await this.read()).requests];
+  }
+  async updateRequest(id, patch, { ifStatusIn } = {}) {
+    return this.#mutate((state) => {
+      const request = state.requests.find((entry) => entry.id === id);
+      if (!request) return { write: false, value: { changed: false, request: null } };
+      if (ifStatusIn && !ifStatusIn.includes(request.status)) return { write: false, value: { changed: false, request } };
+      const allowed = ["status", "anchorTurn", "receiptSentAt", "finishedAt", "reason", "expectReply"];
+      let changed = false;
+      for (const key of allowed) {
+        if (Object.prototype.hasOwnProperty.call(patch, key) && request[key] !== patch[key]) {
+          request[key] = patch[key];
+          changed = true;
+        }
+      }
+      return { write: changed, value: { changed, request } };
+    });
+  }
+};
+
+// packages/core/src/mailbox.js
+import { promises as fs2 } from "node:fs";
+import { join as join2, dirname as dirname2 } from "node:path";
+import { randomUUID as randomUUID2 } from "node:crypto";
+var RUNTIMES = Object.freeze(["dsh", "claude"]);
+function defaultSessionManagerDir(env = process.env) {
+  return dirname2(defaultLedgerPath(env));
+}
+function safeId(id) {
+  return String(id).replace(/[^a-zA-Z0-9._-]/g, "_").slice(0, 160) || "unknown";
+}
+async function atomicWrite(path2, value) {
+  await fs2.mkdir(dirname2(path2), { recursive: true });
+  const tmp = path2 + ".tmp-" + process.pid + "-" + randomUUID2();
+  await fs2.writeFile(tmp, JSON.stringify(value), { mode: 384 });
+  await fs2.rename(tmp, path2);
+}
+async function publishPresence(record, env = process.env) {
+  if (!RUNTIMES.includes(record.runtime)) throw new Error("unknown runtime");
+  if (!record.id) throw new Error("presence needs id");
+  const path2 = join2(defaultSessionManagerDir(env), "presence", record.runtime, safeId(record.id) + ".json");
+  const value = {
+    runtime: record.runtime,
+    id: record.id,
+    rawId: record.rawId ?? null,
+    title: record.title ?? null,
+    cwd: record.cwd ?? null,
+    live: record.live !== false,
+    updatedAt: Date.now()
+  };
+  await atomicWrite(path2, value);
+  return value;
+}
+async function removePresence(runtime, id, env = process.env) {
+  try {
+    await fs2.unlink(join2(defaultSessionManagerDir(env), "presence", runtime, safeId(id) + ".json"));
+  } catch (e) {
+    if (e.code !== "ENOENT") throw e;
+  }
+}
+async function readPresence(runtime, { env = process.env, maxAgeMs = 9e4 } = {}) {
+  const dir = join2(defaultSessionManagerDir(env), "presence", runtime);
+  let names;
+  try {
+    names = await fs2.readdir(dir);
+  } catch (e) {
+    if (e.code === "ENOENT") return [];
+    throw e;
+  }
+  const out2 = [];
+  const now = Date.now();
+  for (const name of names) {
+    if (!name.endsWith(".json")) continue;
+    try {
+      const v = JSON.parse(await fs2.readFile(join2(dir, name), "utf8"));
+      if (v.runtime === runtime && typeof v.id === "string" && now - v.updatedAt <= maxAgeMs) out2.push(v);
+    } catch {
+    }
+  }
+  return out2.sort((a, b) => (a.title || a.id).localeCompare(b.title || b.id));
+}
+async function enqueue(runtime, value, env = process.env) {
+  if (!RUNTIMES.includes(runtime)) throw new Error("unknown runtime");
+  const envelope = { ...value, id: value.id || "env-" + randomUUID2(), runtime, createdAt: value.createdAt || Date.now() };
+  const path2 = join2(defaultSessionManagerDir(env), "mailbox", "to-" + runtime, safeId(envelope.id) + ".json");
+  await atomicWrite(path2, envelope);
+  return envelope;
+}
+async function listEnvelopes(runtime, env = process.env) {
+  const dir = join2(defaultSessionManagerDir(env), "mailbox", "to-" + runtime);
+  let names;
+  try {
+    names = await fs2.readdir(dir);
+  } catch (e) {
+    if (e.code === "ENOENT") return [];
+    throw e;
+  }
+  const out2 = [];
+  for (const name of names) {
+    if (!name.endsWith(".json")) continue;
+    const path2 = join2(dir, name);
+    try {
+      out2.push({ envelope: JSON.parse(await fs2.readFile(path2, "utf8")), path: path2 });
+    } catch {
+    }
+  }
+  return out2.sort((a, b) => a.envelope.createdAt - b.envelope.createdAt);
+}
+async function claim(runtime, path2) {
+  const work = path2 + ".work-" + process.pid + "-" + randomUUID2();
+  try {
+    await fs2.rename(path2, work);
+    return { path: work, discard: () => fs2.unlink(work), release: () => fs2.rename(work, path2) };
+  } catch (e) {
+    if (e.code === "ENOENT") return null;
+    throw e;
+  }
+}
+
+// packages/claude-session-manager/helper/rpc.js
+var input = "";
+for await (const chunk of process.stdin) input += chunk;
+function adminSocketPath() {
+  return path.join(path.dirname(defaultLedgerPath(process.env)), "claude-admin.sock");
+}
+function connectAdmin(socketPath, timeoutMs) {
+  return new Promise((resolve, reject) => {
+    const socket = net.createConnection(socketPath);
+    let done = false;
+    const timer = setTimeout(() => {
+      if (!done) {
+        done = true;
+        socket.destroy();
+        const e = new Error("admin connect timeout");
+        e.code = "ETIMEDOUT";
+        reject(e);
+      }
+    }, timeoutMs);
+    socket.once("connect", () => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      resolve(socket);
+    });
+    socket.once("error", (error) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      reject(error);
+    });
+  });
+}
+async function adminCall(method, args) {
+  const socketPath = adminSocketPath();
+  let socket;
+  try {
+    socket = await connectAdmin(socketPath, 1200);
+  } catch (error) {
+    if (error.code === "ENOENT" || error.code === "ECONNREFUSED") {
+      try {
+        await fs3.unlink(socketPath);
+      } catch {
+      }
+    }
+    const daemon = fileURLToPath(new URL("./admin-daemon.js", import.meta.url));
+    const child = spawn(process.execPath, [daemon], { detached: true, stdio: "ignore", env: process.env, cwd: path.dirname(daemon) });
+    child.unref();
+    let last = error;
+    for (let i = 0; i < 50 && !socket; i++) {
+      await new Promise((resolve) => setTimeout(resolve, 200));
+      try {
+        socket = await connectAdmin(socketPath, 1200);
+      } catch (e) {
+        last = e;
+      }
+    }
+    if (!socket) throw new Error("Claude admin daemon \u672A\u542F\u52A8\uFF1A" + String(last?.message || last));
+  }
+  return await new Promise((resolve, reject) => {
+    let buf = "";
+    let settled = false;
+    const finish = (fn, value) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      socket.destroy();
+      fn(value);
+    };
+    const timer = setTimeout(() => finish(reject, new Error("Claude admin \u8C03\u7528\u8D85\u65F6\uFF1A" + method)), 65e3);
+    socket.setEncoding("utf8");
+    socket.on("data", (chunk) => {
+      buf += chunk;
+      const nl = buf.indexOf("\n");
+      if (nl < 0) return;
+      try {
+        const msg = JSON.parse(buf.slice(0, nl));
+        if (!msg.ok) {
+          const e = new Error(msg.error?.message || "admin error");
+          e.code = msg.error?.code || "ADMIN_ERROR";
+          finish(reject, e);
+        } else finish(resolve, msg.value);
+      } catch (e) {
+        finish(reject, e);
+      }
+    });
+    socket.on("error", (e) => finish(reject, e));
+    socket.write(JSON.stringify({ method, args: args || {} }) + "\n");
+  });
+}
+async function relayManage(payload) {
+  const fromId = payload?.fromId;
+  if (typeof fromId !== "string" || !fromId.startsWith("claude:") || !payload.args || typeof payload.args !== "object") {
+    return { status: "failed", reason: "\u8DE8\u5BBF\u4E3B\u7BA1\u7406\u8C03\u7528\u7F3A\u5C11\u6709\u6548\u7684\u53D1\u8D77\u4F1A\u8BDD\u6216\u53C2\u6570\u3002" };
+  }
+  const dshLive = await readPresence("dsh", { maxAgeMs: 9e4 });
+  if (!dshLive.length) return { status: "unreachable", reason: "\u5F53\u524D\u6CA1\u6709\u6D3B\u8DC3\u7684 DSH \u4E3B\u4F1A\u8BDD\u80FD\u5904\u7406\u8FD9\u4E2A\u7BA1\u7406\u8BF7\u6C42\uFF1B\u6CA1\u6709\u6267\u884C\u4EFB\u4F55\u64CD\u4F5C\u3002" };
+  const callId = "adm-" + randomUUID3();
+  await enqueue("dsh", {
+    kind: "manager_action",
+    callId,
+    fromId,
+    fromTitle: payload.fromTitle || "",
+    fromCwd: payload.fromCwd || "",
+    args: payload.args,
+    createdAt: Date.now(),
+    expiresAt: Date.now() + 6e4
+  });
+  const deadline = Date.now() + 55e3;
+  while (Date.now() < deadline) {
+    let items = [];
+    try {
+      items = await listEnvelopes("claude");
+    } catch {
+    }
+    for (const item of items) {
+      const env = item.envelope;
+      if (!env || env.kind !== "manager_result" || env.callId !== callId || env.toId !== fromId) continue;
+      const hold = await claim("claude", item.path);
+      if (!hold) continue;
+      try {
+        await hold.discard();
+      } catch {
+      }
+      return env.result || { status: "failed", reason: "DSH \u8FD4\u56DE\u4E86\u7A7A\u7684\u7BA1\u7406\u64CD\u4F5C\u7ED3\u679C\u3002" };
+    }
+    await new Promise((resolve) => setTimeout(resolve, 150));
+  }
+  return { status: "accepted", pending: true, call_id: callId, note: "\u7BA1\u7406\u8BF7\u6C42\u5DF2\u4EA4\u7ED9 DSH\uFF0C\u4F46 55 \u79D2\u5185\u6CA1\u6709\u6536\u5230\u7ED3\u679C\uFF1B\u64CD\u4F5C\u53EF\u80FD\u4ECD\u4F1A\u6267\u884C\uFF0C\u4E0D\u8981\u76F4\u63A5\u91CD\u53D1\u3002\u5148\u67E5 status \u786E\u8BA4\u3002" };
+}
+async function dispatch(method, a) {
+  if (method === "relay.manage") return { value: await relayManage(a) };
+  if (method.startsWith("admin.")) return { value: await adminCall(method, a) };
+  const ledger = new Ledger();
+  switch (method) {
+    case "ledger.levels":
+      return { value: [...(await ledger.levels()).entries()] };
+    case "ledger.getSettings":
+      return { value: await ledger.getSettings() };
+    case "ledger.levelOf":
+      return { value: await ledger.levelOf(a.key) };
+    case "ledger.listGrants":
+      return { value: await ledger.listGrants(a.options || {}) };
+    case "ledger.listRequests":
+      return { value: await ledger.listRequests() };
+    case "ledger.getRequest":
+      return { value: await ledger.getRequest(a.id) };
+    case "ledger.createRequest":
+      return { value: await ledger.createRequest(a.record) };
+    case "ledger.updateRequest":
+      return { value: await ledger.updateRequest(a.id, a.patch, a.options || {}) };
+    case "ledger.grantBySession":
+      return { value: await ledger.grantBySession(a.input) };
+    case "ledger.revokeBySession":
+      return { value: await ledger.revokeBySession(a.input) };
+    case "ledger.revokeAllByUser":
+      return { value: await ledger.revokeAllByUser({ target: a.target }) };
+    case "ledger.grantByUser":
+      return { value: await ledger.grantByUser(a.target, a.level) };
+    case "ledger.revokeByUser":
+      return { value: await ledger.revokeByUser(a.options || {}) };
+    case "presence.publish":
+      return { value: await publishPresence(a.record) };
+    case "presence.remove":
+      return { value: await removePresence(a.runtime, a.id) };
+    case "presence.read":
+      return { value: await readPresence(a.runtime, a.options || {}) };
+    case "mailbox.enqueue":
+      return { value: await enqueue(a.runtime, a.value) };
+    case "mailbox.list":
+      return { value: await listEnvelopes(a.runtime) };
+    case "mailbox.claim": {
+      const hold = await claim(a.runtime, a.path);
+      return { value: hold ? { workPath: hold.path } : null };
+    }
+    case "mailbox.discard":
+      await fs3.unlink(a.workPath);
+      return { value: true };
+    case "mailbox.release":
+      await fs3.rename(a.workPath, a.originalPath);
+      return { value: true };
+    default:
+      throw new Error("unknown helper method: " + method);
+  }
+}
+var out;
+try {
+  const call = JSON.parse(input);
+  if (!call || typeof call.method !== "string") throw new Error("helper needs {method, args}");
+  const result = await dispatch(call.method, call.args || {});
+  out = { ok: true, value: result.value === void 0 ? null : result.value };
+} catch (e) {
+  out = { ok: false, error: { message: String(e?.message || e).slice(0, 600), code: e?.code || e?.name || null } };
+}
+process.stdout.write(JSON.stringify(out));
