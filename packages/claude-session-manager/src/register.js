@@ -2,9 +2,11 @@
 // unauthorised Claude session is offered neither tool and has no plugin prompt.
 const TASK = 'session_task'
 const MANAGE = 'session_manage'
+const WS = 'session_workspaces'
 const FULL_TASK = 'mcp__session-manager__session_task'
 const FULL_MANAGE = 'mcp__session-manager__session_manage'
-const NEEDED = new Map([[TASK, 'contact'], [MANAGE, 'manage']])
+const FULL_WS = 'mcp__session-manager__session_workspaces'
+const NEEDED = new Map([[TASK, 'contact'], [MANAGE, 'manage'], [WS, 'contact']])
 const LEVEL_RANK = { none: 0, contact: 1, manage: 2 }
 const ACTIVE = new Set(['queued', 'anchored', 'accepted'])
 const TERMINAL = new Set(['completed', 'stopped', 'failed', 'delivered'])
@@ -188,7 +190,7 @@ function parseRequest(text) {
 }
 
 const taskDescription = '向另一个主会话（DSH 或 Claude Code，可跨工作区）发一条具体请求或告知。to 用稳定 ID 或唯一标题；结果模糊会返回 candidates 且不发送。expect_reply 默认 true：接受后不用轮询、不重发，宿主会在目标完成这一轮后自动给发起会话投递一次可见回执。收到 accepted 后请先结束本轮，等回执作为下一条消息送达再继续，不要在同一回合 sleep 等。expect_reply=false 只投递，不等待答复。'
-const manageDescription = '管理已授权给你的主会话（DSH 或 Claude Code）；一次只做一个 action。list/list_workspaces/status/grant/revoke/list_access 可跨宿主（list_workspaces 按 DSH 注册工作区分组，含空工作区与未归属会话，一次返回全部）；create/stop/resume/archive/unarchive 也可对任一宿主执行，路由由宿主插件自动处理；release 只操作由 Claude 管理进程持有的 Claude 会话。create 省略 runtime 就在当前宿主创建，runtime 可指定 dsh 或 claude；可设 workspace、title、model、reasoning_effort，并可附首条 message。还可选 access=none|contact|manage（默认 none）：新会话建好后由你转授，不能高于自己的档位；没授权它不会自动拿到工具。Claude 没有与 DSH 同义的 mode/provider，目标为 Claude 时传了会返回 unsupported。create 的默认执行权限与上限由用户的插件设置「管理会话创建的会话的默认权限」决定，默认完全权限（DSH danger-full-access / Claude bypassPermissions），也可设为工作区可写（workspace-write / acceptEdits）或只读（read-only / plan）。不比较管理者自己的权限，也不再向另一 agent 询问审批。省略 permission 用设置值；显式 permission 可更低或等同该设置上限，超过会 needs_user 并提示用户去设置调整；权限模式沿用保守上限映射，不会默默越级。Claude 的 create 使用 Claude Code 官方后台主会话（cli 来源）：新目录会自动创建并写入该目录的 Workspace trust，新会话会出现在普通 /resume，可被用户直接查看。stop 对 SDK 持有的会话只停当前轮，对上述后台主会话则停止该后台进程但保留对话（可 resume）；两者都不碰外部活终端；release 只对由本插件持有且当前不忙、没有待办请求的 Claude 会话生效：停止/关闭它并交还，磁盘记录、UUID 与授权保留，之后终端可以 resume；resume 对后台主会话用同一 UUID 恢复，其他情况只在无其他活进程（含普通 Claude 终端的活动索引）时恢复；archive/unarchive 是目标宿主官方可逆归档；delete 永久删除目标会话（不可恢复），会先停住活动轮次、释放内存 Agent、移出工作区并删会话记录/缓存，不能删除自己。grant 不能超过自己且不能给自己；revoke 只动自己发出的授权；不能改已有会话设置。'
+const manageDescription = '管理已授权给你的主会话（DSH 或 Claude Code）；一次只做一个 action。list/list_workspaces/search/rename/status/grant/revoke/list_access 可跨宿主（list_workspaces 按 DSH 注册工作区 + Claude cwd 分组，含空工作区与未归属会话，一次返回全部；list 支持 limit/offset 分页并带 last_activity_at；search 的 DSH 为全文/无索引扫描，Claude 只匹配 title/aliases；rename 改已有会话标题并保留档位前缀）；create/stop/resume/archive/unarchive 也可对任一宿主执行，路由由宿主插件自动处理；release 只操作由 Claude 管理进程持有的 Claude 会话。create 省略 runtime 就在当前宿主创建，runtime 可指定 dsh 或 claude；可设 workspace、title、model、reasoning_effort，并可附首条 message。还可选 access=none|contact|manage（默认 none）：新会话建好后由你转授，不能高于自己的档位；没授权它不会自动拿到工具。Claude 没有与 DSH 同义的 mode/provider，目标为 Claude 时传了会返回 unsupported。create 的默认执行权限与上限由用户的插件设置「管理会话创建的会话的默认权限」决定，默认完全权限（DSH danger-full-access / Claude bypassPermissions），也可设为工作区可写（workspace-write / acceptEdits）或只读（read-only / plan）。不比较管理者自己的权限，也不再向另一 agent 询问审批。省略 permission 用设置值；显式 permission 可更低或等同该设置上限，超过会 needs_user 并提示用户去设置调整；权限模式沿用保守上限映射，不会默默越级。Claude 的 create 使用 Claude Code 官方后台主会话（cli 来源）：新目录会自动创建并写入该目录的 Workspace trust，新会话会出现在普通 /resume，可被用户直接查看。stop 对 SDK 持有的会话只停当前轮，对上述后台主会话则停止该后台进程但保留对话（可 resume）；两者都不碰外部活终端；release 只对由本插件持有且当前不忙、没有待办请求的 Claude 会话生效：停止/关闭它并交还，磁盘记录、UUID 与授权保留，之后终端可以 resume；resume 对后台主会话用同一 UUID 恢复，其他情况只在无其他活进程（含普通 Claude 终端的活动索引）时恢复；archive/unarchive 是目标宿主官方可逆归档；delete 永久删除目标会话（不可恢复），会先停住活动轮次、释放内存 Agent、移出工作区并删会话记录/缓存，不能删除自己。grant 不能超过自己且不能给自己；revoke 只动自己发出的授权；不能改已有会话设置。'
 
 const taskSchema = {
   type: 'object',
@@ -205,12 +207,15 @@ const taskSchema = {
 const manageSchema = {
   type: 'object',
   properties: {
-    action: { type: 'string', enum: ['list', 'list_workspaces', 'status', 'create', 'stop', 'release', 'resume', 'archive', 'unarchive', 'delete', 'grant', 'revoke', 'list_access'] },
+    action: { type: 'string', enum: ['list', 'list_workspaces', 'search', 'status', 'create', 'rename', 'stop', 'release', 'resume', 'archive', 'unarchive', 'delete', 'grant', 'revoke', 'list_access'] },
     to: { type: 'string', description: '目标主会话的稳定 ID 或唯一标题（大多数 action 必填）。' },
     workspace: { type: 'string', description: '工作区名或目录：按标题匹配目标时限定；list 时筛选；create 时指定新会话所在位置。create DSH 时，给一个已存在但未注册的绝对目录路径会先新建并注册该 DSH 工作区。' },
     query: { type: 'string', description: 'list：按标题、ID 或工作区筛选的子串。' },
     runtime: { type: 'string', description: 'list/create：dsh 或 claude；create 省略时在当前宿主创建。' },
     include_archived: { type: 'boolean', description: 'list：是否也列出已归档会话。' },
+    limit: { type: 'integer', minimum: 1, maximum: 200, description: 'list：每页条数，默认 50，最大 200。' },
+    offset: { type: 'integer', minimum: 0, description: 'list：分页偏移；用 next_offset 翻页。' },
+    cursor: { type: 'string', description: 'search：DSH 全文搜索的上一页 next_cursor。' },
     title: { type: 'string', description: 'create：新会话标题。' },
     mode: { type: 'string', description: 'create：该宿主的模式/agent preset。' },
     permission: { type: 'string', description: 'create：DSH permission preset 名或 Claude permissionMode。省略时用用户在插件设置中选择的默认创建权限（默认 full：danger-full-access / bypassPermissions；workspace→workspace-write/acceptEdits，readonly→read-only/plan）。显式值可低于或等同该设置上限，超过会 needs_user；只看设置上限，不比较管理者自己的权限。' },
@@ -225,6 +230,9 @@ const manageSchema = {
   required: ['action'],
   additionalProperties: false,
 }
+
+const workspacesDescription = '只读目录（联络档即可）：一次列出 DSH 注册工作区（含空工作区）与 Claude Code cwd 分组，及各区的全部主会话（标题、workspace_id、在线/运行/归档/access）。等价于 session_manage action=list_workspaces；不需要 manage。'
+const workspacesSchema = { type: 'object', properties: {}, additionalProperties: false }
 
 const TASK_FIELDS = new Set(['to', 'message', 'expect_reply', 'workspace'])
 const MANAGE_FIELDS = new Set(Object.keys(manageSchema.properties))
@@ -269,6 +277,7 @@ export function register(on) {
       workspace: rec.cwd ? basename(rec.cwd) : '', workspace_path: rec.workspacePath || rec.cwd || '',
       live: rec.live !== false, running: Boolean(rec.running), archived: Boolean(rec.archived),
       managed_by_plugin: Boolean(rec.managed_by_plugin), access: level,
+      ...(typeof rec.lastModified === 'number' ? { last_activity_at: rec.lastModified } : {}),
       ...(Array.isArray(rec.occupied_by) && rec.occupied_by.length ? { occupied_by: rec.occupied_by } : {}) }
   }
 
@@ -660,7 +669,7 @@ export function register(on) {
     if (typeof action !== 'string') return fail('缺少 action。')
     const auth = await authz('manage')
     if (!auth) return fail('当前 Claude 会话没有「管理」授权。')
-    if (action === 'list_workspaces') return await manageOnDsh(e, auth)
+    if (action === 'list_workspaces' || action === 'rename' || action === 'search') return await manageOnDsh(e, auth)
     if (action === 'list') {
       let rows = await readAll()
       if (e.runtime !== undefined) {
@@ -670,9 +679,14 @@ export function register(on) {
       if (e.include_archived !== true) rows = rows.filter(r => !r.archived)
       if (e.workspace !== undefined) rows = rows.filter(r => workspaceMatches(r, e.workspace))
       if (e.query !== undefined) { const q = norm(e.query); rows = rows.filter(r => [r.id, r.title, r.cwd, r.workspacePath, r.runtime].some(v => norm(v).includes(q))) }
+      const limit = e.limit === undefined ? 50 : e.limit
+      const offset = e.offset === undefined ? 0 : e.offset
+      if (!Number.isSafeInteger(limit) || limit < 1 || limit > 200) return fail('limit 必须是 1–200 的整数。')
+      if (!Number.isSafeInteger(offset) || offset < 0) return fail('offset 必须是非负整数。')
       const levels = await ledger.levels()
-      const sessions = rows.slice(0, 50).map(r => publicSession(r, levels.get(r.id) || 'none'))
-      return { status: 'completed', your_access: auth.level, sessions, total: rows.length, ...(rows.length > 50 ? { truncated: true } : {}) }
+      const sessions = rows.slice(offset, offset + limit).map(r => publicSession(r, levels.get(r.id) || 'none'))
+      const next = offset + sessions.length
+      return { status: 'completed', your_access: auth.level, sessions, total: rows.length, offset, limit, ...(next < rows.length ? { truncated: true, next_offset: next } : {}) }
     }
     if (action === 'status' || action === 'grant' || action === 'revoke' || action === 'list_access') {
       if (action === 'list_access' && e.to === undefined) {
@@ -728,6 +742,7 @@ export function register(on) {
         registered = true
         await $.tool.register({ name: TASK, description: taskDescription, inputSchema: taskSchema, isDeferred: false })
         await $.tool.register({ name: MANAGE, description: manageDescription, inputSchema: manageSchema, isDeferred: false })
+        await $.tool.register({ name: WS, description: workspacesDescription, inputSchema: workspacesSchema, isDeferred: false })
       }
     } catch (err) { lastTickError = errorText(err) }
     // A resumed session may reuse the previously sent tool list. Ask the engine
@@ -747,7 +762,7 @@ export function register(on) {
   // The plugin registers early enough to conditionally offer the tools. The
   // grant ledger is the only switch: no separate "enabled" flag can drift.
   on('tool.offer', async ($, e, next) => {
-    const leaf = e.tool === FULL_TASK ? TASK : e.tool === FULL_MANAGE ? MANAGE : null
+    const leaf = e.tool === FULL_TASK ? TASK : e.tool === FULL_MANAGE ? MANAGE : e.tool === FULL_WS ? WS : null
     if (!leaf) return next(e)
     let offered = false
     try {
@@ -774,6 +789,14 @@ export function register(on) {
 
   on('tool.call', { tool: FULL_MANAGE }, async ($, e) => {
     try { return ok(await manageHandler(e)) } catch (err) { return ok(fail(errorText(err))) }
+  })
+
+  on('tool.call', { tool: FULL_WS }, async ($, e) => {
+    try {
+      const auth = await authz('contact')
+      if (!auth) return ok(fail('当前 Claude 会话没有「联络」或「管理」授权。'))
+      return ok(await manageOnDsh({ action: 'list_workspaces' }, auth))
+    } catch (err) { return ok(fail(errorText(err))) }
   })
 
   on('session.receive', async ($, e, next) => {

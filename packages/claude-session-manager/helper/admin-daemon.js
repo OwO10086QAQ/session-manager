@@ -210,7 +210,7 @@ async function list() {
     out.push({
       rawId: sid, id: keyOf(sid), title: (st && st.initSeen ? st.title : '') || titleOf(info),
       cwd, runtime: 'claude', workspace: cwd ? path.basename(cwd) : '', workspacePath: cwd,
-      live: live.has(sid), running: Boolean(st?.busy), archived: Boolean(info.archived),
+      live: live.has(sid), running: Boolean(st?.busy), archived: Boolean(info.archived), lastModified: info.lastModified,
       managed_by_plugin: Boolean(st),
       ...(owners.length ? { occupied_by: ownerInfo(owners) } : {}),
       ...(aliases.length > 1 ? { title_aliases: aliases } : {}),

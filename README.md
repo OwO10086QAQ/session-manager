@@ -3,7 +3,7 @@
 > 状态：0.1.0 本地开发版，2026-12-24 在 DSH 0.3.0-rc.5、Claude Code 2.1.358 上验证。
 > 设计基线见 `../docs/superpowers/specs/session-manager/README.md`；实现差异、真机证据与未兑现项以 `docs/IMPLEMENTATION.md` 为准。
 
-让 DSH 与 Claude Code 的主会话使用同一套工具互相派活：`session_task` 发请求，`session_manage` 管理已授权的主会话。权限跟着具体会话走，默认全无；没有档位的会话不向模型提供这两个工具，也没有本插件的常驻提示词。DSH 用户可以在模型菜单改档、看授权来源、收回；设置页只列已授权会话并可解除授权。Claude Code 会话内可用 `/sess` 设置自己的档位；本机 CLI 保留用于脚本和排查。
+让 DSH 与 Claude Code 的主会话使用同一套工具互相派活：`session_task` 发请求，`session_manage` 管理已授权的主会话。权限跟着具体会话走，默认全无；没有档位的会话不向模型提供这些工具，也没有本插件的常驻提示词。DSH 用户可以在模型菜单改档、看授权来源、收回；设置页只列已授权会话并可解除授权。Claude Code 会话内可用 `/sess` 设置自己的档位；本机 CLI 保留用于脚本和排查。
 
 ## 包里有什么
 
@@ -21,7 +21,8 @@ DSH 与 Claude 两个插件共用 `~/.dsh/session-manager/ledger.json`（可用 
 | 能力 | DSH 管理者 | Claude 管理者 |
 |---|---|---|
 | `session_task` 找会话并发请求/消息；唯一标题才发送，重名返回 candidates | 支持，目标可见任务、发起方可收到自动回执 | 支持 |
-| `session_manage` 的 `list` / `list_workspaces` / `status` / grant / revoke / list_access | 支持；`list_workspaces` 一次按 DSH 注册工作区 + Claude cwd 分组（含空 DSH 工作区、`unassigned_sessions`、归档标记、`workspace_id`、计数；sessions 按最近活动新→旧，但 DSH 未给绝对时间；Claude 无注册工作区 API，只能按会话 cwd 枚举、空目录不可见） | 支持（manage）；Claude 管理者的 `list_workspaces` 经 relay 转发给 DSH 读工作区数据。contact 档仍看不到 `session_manage`（用 `/sess m` 升 manage） |
+| `session_manage` 的 `list` / `list_workspaces` / `search` / `status` / `rename` / grant / revoke / list_access | 支持；`list` 支持 `limit/offset` 分页（默认 50、最大 200）并带 `last_activity_at`；`search` 搜索会话内容（DSH 全文，索引不可用时扫描消息；Claude 只做 metadata）；`rename(to,title)` 保留档位前缀；`list_workspaces` 按 DSH 注册工作区 + Claude cwd 分组（含空 DSH 工作区、`unassigned_sessions`、归档标记、`workspace_id`、计数） | 支持（manage）；Claude 管理者的 `list_workspaces` / `search` / `rename` 经 relay 转 DSH；contact 仍看不到 `session_manage`（用 `/sess m` 升 manage），但可用只读 `session_workspaces` |
+| `session_workspaces` 只读目录 | 联络/管理档均可见；一次返回 DSH 注册工作区 + Claude cwd 分组和全部主会话（同 `list_workspaces`） | 联络/管理档均可见；经 relay 调 DSH 的 `list_workspaces`（只读） |
 | `create` 一次设工作区、标题、模型、推理等级等；执行权限省略时用用户的「管理会话创建的会话的默认权限」，显式只可等于或更低；可选 `access`（`none` / `contact` / `manage`，默认 `none`，不得高于自己），可附首条请求 | 对 DSH、Claude 均可（Claude 无同义 mode/provider 时明确 `unsupported`；DSH 给一个已存在但未注册的绝对目录时会自动新建工作区） | 对 DSH、Claude 均可；Claude 新建是普通 `/resume` 可见的用户级后台主会话（cli 来源）；与 DSH 管理者读同一份用户设置 |
 | `fork`（仅 DSH） | 支持：`action=fork, to, at_seq?, title?`——分叉一个 DSH 会话；默认切在最近已完成轮次，`at_seq` 可指定含边界的源事件 seq。子会话附到源 workspace；省略 `title` 时按 DSH 客户端规则递增源标题（如 `标题 (1)`→`(2)`）；Claude 目标明确拒绝 | 不支持（`session_manage` 的 Claude 管理者没有这个 action；Claude Code 自身分叉不由此插件提供） |
 | `stop` / `release` / `resume` / `archive` / `unarchive` | 对 DSH、Claude 目标均接入；DSH→Claude 的完整生命周期已真机验过；`release` 仅对 Claude 会话有效，DSH 目标 `unsupported` | 对 DSH、Claude 目标均接入；对 DSH 真机验过 stop/archive/unarchive，resume 仅自动化测试，未做正向真机 |
@@ -33,7 +34,7 @@ DSH 与 Claude 两个插件共用 `~/.dsh/session-manager/ledger.json`（可用 
 | `delete` | **支持**：先停活动轮/待办 → 用创建时捕获的 `AgentHandle.dispose()` 释放活 Agent → 从 workspace `detachSession` → 删 session 存储目录与 projcache → 立即删 DSH presence、撤销该目标全部授权；返回 `deleted:true, session_dirs, detached_workspaces, revoked_grants`。不能删自己；插件重载前已在内存的旧活 Agent 没有 dispose handle 时返回 `needs_user`，不假删 | **支持**：`admin.delete`（官方 SDK `deleteSession`）：停活动轮/关闭持有进程 → 删记录 → 清 held/bgKnown/presence → `listSessions` 复核。不能删自己；仍被外部终端占用的返回 `needs_user` |
 | 用户入口：DSH 模型菜单「会话管理：无 / 联络 / 管理」；设置页只列已授权会话并解除授权；标题前有档位标记（`M · …` / `C · …`） | 已实现并真机验证 | Claude Code 内用 `/sess [n|c|m]`（`n` 无 / `c` 联络 / `m` 管理，无参数看当前档位）；不是左右键交互选择器 |
 
-授权档位只有 `contact`（联络，只见 `session_task`）与 `manage`（管理，两工具都可见）。管理档可在不超过自己档位的范围内转授，不能改自己、不能撤用户或别的来源给的授权；来源断链后其转授失效。授权变更后，下一次真正执行还会实时重验账本，不靠模型「看见没看见」。
+授权档位只有 `contact`（联络，见 `session_task` 和只读 `session_workspaces`）与 `manage`（管理，三个工具都可见）。管理档可在不超过自己档位的范围内转授，不能改自己、不能撤用户或别的来源给的授权；来源断链后其转授失效。授权变更后，下一次真正执行还会实时重验账本，不靠模型「看见没看见」。
 
 **新建会话的执行权限：用户设置是默认值，也是上限**
 
@@ -74,7 +75,7 @@ node packages/dsh-session-manager/lib/access-cli.js revoke dsh:<sessionId>
 cd "/Volumes/1T/AI 空间/session-manager"
 npm install
 npm run build          # 生成 DSH 的 lib、Claude 的 hooks 和 DSH 浏览器 bundle
-npm run test:all       # Node 52 条 + Claude mods 10 条
+npm run test:all       # Node 56 条 + Claude mods 10 条
 node packages/claude-session-manager/scripts/install-short-command.js   # 给当前用户安装 `/sess` 快捷命令
 npm run test:claude    # 需要 PATH 中有支持 mods 的 claude 2.1.287+
 claude plugin validate packages/claude-session-manager
@@ -95,7 +96,7 @@ claude plugin install session-manager@session-manager-local --scope user
 
 `claude plugin list` 应显示 `session-manager@session-manager-local`、`Scope: user`、`Status: enabled`；`claude plugin update session-manager@session-manager-local` 会提示从本仓库目录读取，源码改动在下一次会话启动或 `/reload-plugins` 生效。**已经开着的 Claude 进程不会热加载，退出后重新打开（或让会话重启）才会带上插件。**
 
-插件用用户级安装后会对之后启动/恢复的所有 Claude Code 会话加载；未授权会话仍由 `tool.offer` 逐次判定为不提供这两个工具，所以「加载了插件」不等于「拿到了权限」。用户级安装解决的是：普通 `claude --resume <uuid>` 不会继承创建会话时的临时 `--plugin-dir`，插件会因此从工具清单里消失。仍可用开发方式 `claude --plugin-dir ".../packages/claude-session-manager"`（只对那次进程生效）。
+插件用用户级安装后会对之后启动/恢复的所有 Claude Code 会话加载；未授权会话仍由 `tool.offer` 逐次判定为不提供这些工具，所以「加载了插件」不等于「拿到了权限」。用户级安装解决的是：普通 `claude --resume <uuid>` 不会继承创建会话时的临时 `--plugin-dir`，插件会因此从工具清单里消失。仍可用开发方式 `claude --plugin-dir ".../packages/claude-session-manager"`（只对那次进程生效）。
 
 `npm run build` 会另外生成 `packages/claude-session-manager/helper-dist/{rpc,admin-daemon,session-access}.js` 三个自包含 bundle：Claude Code 会把插件目录拷贝进自己的缓存，脱离本仓库的 node_modules 后，`helper/` 里的相对导入（core、agent SDK）会失效；`hooks/register.js` 因此调用 `helper-dist/rpc.js`。`admin-daemon` 恢复会话时把本机 `claude` 可执行文件传给 SDK 的 `pathToClaudeCodeExecutable`，避免打包后找不到 SDK 的可选原生二进制。测试 `installed-helper.test.js` 会模拟只拷贝插件目录来验证自包含。
 

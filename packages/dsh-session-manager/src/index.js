@@ -18,8 +18,8 @@ const SANDBOX_RANK = { 'read-only': 0, 'workspace-write': 1, 'danger-full-access
 const APPROVAL_RANK = { ask: 0, never: 1 }
 const ACTIVE_REQUEST = new Set(['queued', 'anchored', 'accepted'])
 const DONE_REQUEST = new Set(['completed', 'delivered', 'stopped', 'failed', 'unreachable', 'needs_user', 'unsupported'])
-const TASK_NAMES = ['session_task']
-const MANAGE_NAMES = ['session_task', 'session_manage']
+const TASK_NAMES = ['session_task', 'session_workspaces']
+const MANAGE_NAMES = ['session_task', 'session_manage', 'session_workspaces']
 const MAX_REPLY = 12000
 const DEFAULT_WAIT_MS = 120000
 const CLAUDE_HELPER = fileURLToPath(new URL('../../claude-session-manager/helper/rpc.js', import.meta.url))
@@ -710,6 +710,17 @@ export function apply(ctx) {
       .trim()
   }
 
+  function eventSearchText(event) {
+    const data = event?.data
+    const a = textBlocks(data?.message)
+    if (a) return a
+    const b = textBlocks(data)
+    if (b) return b
+    if (typeof data?.text === 'string') return data.text
+    if (typeof data === 'string') return data
+    return ''
+  }
+
   async function onSessionEvent(session, event) {
     if (disposed) return
     const sid = String(session.id)
@@ -898,11 +909,12 @@ export function apply(ctx) {
     if (typeof env.callId !== 'string' || !String(env.fromId || '').startsWith('claude:')) {
       return fail('跨宿主管理请求缺少有效的发起会话或调用 ID。')
     }
-    if (await ledger.levelOf(env.fromId) !== 'manage') {
-      return { status: 'failed', reason: '发起会话已没有有效的「管理」授权；未执行这个跨宿主管理请求。' }
-    }
+    const level = await ledger.levelOf(env.fromId)
     if (!isPlainObject(env.args) || typeof env.args.action !== 'string') return fail('跨宿主管理请求的参数无效。')
     const action = env.args.action
+    if (level !== 'manage' && !(action === 'list_workspaces' && level === 'contact')) {
+      return { status: 'failed', reason: '发起会话已没有有效的「管理」授权；未执行这个跨宿主管理请求。' }
+    }
     if (action === 'create') {
       const wanted = env.args.runtime === undefined ? 'dsh' : String(env.args.runtime).toLowerCase()
       if (wanted !== 'dsh') return { status: 'unsupported', reason: 'Claude 管理者请 DSH 宿主创建的 runtime 必须是 dsh；没有执行。' }
@@ -1072,6 +1084,124 @@ export function apply(ctx) {
     return await deliverRequest({ agent: auth.agent, target, message: args.message, expectReply: args.expect_reply !== false, signal: exec.signal })
   }
 
+  async function lastActivityAt(record) {
+    try {
+      if (record.runtime === 'claude') {
+        const t = Number(record.lastModified)
+        return Number.isFinite(t) && t > 0 ? t : null
+      }
+      const agent = ctx.agents.get(record.rawId)
+      if (agent?.session) {
+        try {
+          const meta = ctx.sessionQuery.getListMetadata?.(agent.session)
+          if (meta) return meta.lastPromptAt ?? null
+        } catch {}
+      }
+      const obs = await ctx.sessionQuery.observeSession?.(record.rawId, { projectionMode: 'all' })
+      if (!obs) return null
+      try { return obs.projections?.values?.sessionListMetadata?.lastPromptAt ?? null }
+      finally { try { obs[Symbol.dispose]?.() } catch {} }
+    } catch { return null }
+  }
+
+  async function manageSearch(args, auth) {
+    if (typeof args.query !== 'string' || !args.query.trim()) return fail('缺少 query：搜索内容不能为空。')
+    const q = args.query.trim()
+    const runtime = args.runtime === undefined ? '' : norm(args.runtime)
+    if (runtime && runtime !== 'dsh' && runtime !== 'claude' && runtime !== 'all') return fail('runtime 只能是 dsh、claude 或 all。')
+    const limit = args.limit === undefined ? 20 : args.limit
+    if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100) return fail('limit 必须是 1–100 的整数。')
+    if (args.cursor !== undefined && typeof args.cursor !== 'string') return fail('cursor 必须是字符串。')
+    const records = await getMainRecords()
+    const byId = new Map(records.map(record => [record.id, record]))
+    const levels = await ledger.levels()
+    const results = []
+    let nextCursor = null
+    let usedFallback = false
+    if (runtime !== 'claude') {
+      let page
+      try {
+        page = await ctx.sessionQuery.searchSessions({
+          query: q, limit,
+          ...(args.cursor ? { cursor: args.cursor } : {}),
+        })
+      } catch (error) {
+        // Some deployments disable the SQLite search index (openAt: never).
+        // Fall back to replaying the logical logs and scanning message text.
+        if (!/session search is disabled/i.test(errorText(error))) return fail('搜索失败：' + errorText(error))
+        usedFallback = true
+        for (const record of records) {
+          if (record.runtime !== 'dsh') continue
+          if (args.workspace !== undefined && !workspaceMatches(record, args.workspace)) continue
+          let snapshot
+          try { snapshot = await ctx.sessionQuery.readSession(record.rawId) } catch { continue }
+          const events = Array.isArray(snapshot?.events) ? snapshot.events : []
+          const needle = norm(q)
+          let hit = null
+          let hitText = ''
+          for (let index = events.length - 1; index >= 0; index--) {
+            const event = events[index]
+            const text = eventSearchText(event)
+            if (text && norm(text).includes(needle)) { hit = event; hitText = text; break }
+          }
+          if (!hit) continue
+          const at = norm(hitText).indexOf(needle)
+          const start = Math.max(0, at - 60)
+          const end = Math.min(hitText.length, at + q.length + 140)
+          results.push({
+            ...publicSession(record, levels.get(record.id)),
+            snippet: (start > 0 ? '…' : '') + hitText.slice(start, end) + (end < hitText.length ? '…' : ''),
+            match_type: 'content',
+            match_time: hit.time ?? null,
+            match_seq: hit.seq ?? null,
+          })
+          if (results.length >= limit) break
+        }
+      }
+      if (!usedFallback) {
+        nextCursor = page?.nextCursor ?? null
+        for (const hit of page?.items || []) {
+          const id = sessionKey(String(hit.header?.id || ''))
+          const record = byId.get(id)
+          if (!record) continue
+          if (args.workspace !== undefined && !workspaceMatches(record, args.workspace)) continue
+          if (runtime === 'dsh' && record.runtime !== 'dsh') continue
+          results.push({
+            ...publicSession(record, levels.get(record.id)),
+            snippet: String(hit.bestMatch?.snippet || ''),
+            match_type: 'content',
+            match_time: hit.bestMatch?.time ?? null,
+            match_seq: hit.bestMatch?.seq ?? null,
+          })
+        }
+      }
+    }
+    if (runtime !== 'dsh') {
+      const needle = norm(q)
+      for (const record of records) {
+        if (record.runtime !== 'claude') continue
+        if (args.workspace !== undefined && !workspaceMatches(record, args.workspace)) continue
+        const hay = [record.title, ...(Array.isArray(record.title_aliases) ? record.title_aliases : [])].filter(Boolean)
+        if (!hay.some(value => norm(value).includes(needle))) continue
+        if (results.some(result => result.id === record.id)) continue
+        results.push({
+          ...publicSession(record, levels.get(record.id)),
+          snippet: hay.join(' · ').slice(0, 240),
+          match_type: 'metadata',
+        })
+      }
+    }
+    return {
+      status: 'completed', query: q,
+      results: results.slice(0, limit),
+      next_cursor: nextCursor,
+      search_mode: usedFallback ? 'scan' : 'index',
+      note: usedFallback
+        ? '当前部署的 session-query 全文索引未启用（openAt:never）；DSH 结果改为逐会话扫描 user/assistant 消息并取最近匹配，next_cursor 不适用。Claude 仍只用 title/aliases/firstPrompt 做 metadata 匹配。'
+        : 'DSH 结果为全文搜索（snippet）；Claude Code 无官方全文搜索 API，只用 title/aliases/firstPrompt 做 metadata 匹配。',
+    }
+  }
+
   async function manageList(args, auth) {
     let runtime = args.runtime === undefined ? '' : norm(args.runtime)
     if (runtime && runtime !== 'dsh' && runtime !== 'claude' && runtime !== 'all') {
@@ -1085,13 +1215,24 @@ export function apply(ctx) {
       const q = norm(args.query)
       records = records.filter(record => [record.id, record.title, record.workspace, record.workspacePath, record.cwd].some(value => norm(value).includes(q)))
     }
+    const limit = args.limit === undefined ? 50 : args.limit
+    const offset = args.offset === undefined ? 0 : args.offset
+    if (!Number.isSafeInteger(limit) || limit < 1 || limit > 200) return fail('limit 必须是 1–200 的整数。')
+    if (!Number.isSafeInteger(offset) || offset < 0) return fail('offset 必须是非负整数。')
     const levels = await ledger.levels()
     const total = records.length
-    const shown = records.slice(0, 50).map(record => publicSession(record, levels.get(record.id)))
+    const page = records.slice(offset, offset + limit)
+    const shown = []
+    for (const record of page) {
+      const out = publicSession(record, levels.get(record.id))
+      out.last_activity_at = await lastActivityAt(record)
+      shown.push(out)
+    }
+    const next = offset + shown.length
     return {
       status: 'completed', your_access: auth.level,
-      sessions: shown, total,
-      ...(total > shown.length ? { truncated: true, hint: '只显示前 50 条，请加 query 或 workspace 缩小范围。' } : {}),
+      sessions: shown, total, offset, limit,
+      ...(next < total ? { truncated: true, next_offset: next, hint: '还有 ' + (total - next) + ' 条；用 offset=' + next + ' 继续（每页最多 200），或加 query / workspace 缩小范围。' } : {}),
     }
   }
 
@@ -1115,7 +1256,13 @@ export function apply(ctx) {
         : unassigned
       bucket.push(record)
     }
-    const pub = record => publicSession(record, levels.get(record.id))
+    const activity = new Map()
+    for (const record of records) activity.set(record.id, await lastActivityAt(record))
+    const pub = record => {
+      const out = publicSession(record, levels.get(record.id))
+      out.last_activity_at = activity.get(record.id) ?? null
+      return out
+    }
     return {
       status: 'completed', your_access: auth.level,
       workspaces: workspaces.map(workspace => {
@@ -1165,9 +1312,11 @@ export function apply(ctx) {
       return item
     })
     const level = await ledger.levelOf(record.id)
+    const session = publicSession(record, level)
+    session.last_activity_at = await lastActivityAt(record)
     return {
       status: 'completed',
-      session: publicSession(record, level),
+      session,
       pending_requests: pending,
       ...(record.archived ? { note: '目标已归档，不接新任务；可 unarchive 后再用。' } : {}),
     }
@@ -1468,6 +1617,31 @@ export function apply(ctx) {
     return { status: 'completed', from: target.id, session_id: id, to: id, title: actualTitle || null, ...(atSeq === undefined ? {} : { at_seq: atSeq }) }
   }
 
+  async function manageRename(args) {
+    if (typeof args.to !== 'string' || !args.to.trim()) return fail('缺少 to。')
+    if (typeof args.title !== 'string' || !args.title.trim()) return fail('缺少 title：新标题不能为空。')
+    const title = args.title.trim()
+    if (title.length > 200) return fail('title 最长 200 字符。')
+    const resolved = await resolveTarget({ to: args.to, workspace: args.workspace })
+    if (!resolved.ok) return resolved.out
+    const target = resolved.record
+    const level = await ledger.levelOf(target.id)
+    const wanted = titleWithAccessMark(stripAccessTitleMark(title), level)
+    let finalTitle
+    try {
+      if (target.runtime === 'dsh') {
+        const renamed = await ctx.sessionController.rename({ sessionId: target.rawId, title: wanted })
+        finalTitle = renamed?.title ?? wanted
+      } else if (target.runtime === 'claude') {
+        const renamed = await callClaudeHelper('admin.renameTitle', { sessionId: target.rawId, title: wanted })
+        claudeRowsAt = 0
+        finalTitle = renamed?.title ?? wanted
+      } else return fail('不支持的目标 runtime。')
+    } catch (error) { return fail('重命名失败：' + errorText(error)) }
+    await syncAll()
+    return { status: 'completed', to: target.id, title: finalTitle, previous_title: target.title || '' }
+  }
+
   async function manageStop(args) {
     if (typeof args.to !== 'string' || !args.to.trim()) return fail('缺少 to。')
     const resolved = await resolveTarget({ to: args.to, workspace: args.workspace })
@@ -1712,15 +1886,17 @@ export function apply(ctx) {
   }
 
   async function manageHandler(args, exec) {
-    const auth = await authorized(exec, 'manage')
-    if (auth.error) return auth.error
     if (!isPlainObject(args)) return fail('参数必须是对象。')
     if (typeof args.action !== 'string') return fail('缺少 action。')
     const action = args.action
+    const auth = await authorized(exec, action === 'list_workspaces' ? 'contact' : 'manage')
+    if (auth.error) return auth.error
     const allowedByAction = {
-      list: ['action', 'query', 'workspace', 'runtime', 'include_archived'],
+      list: ['action', 'query', 'workspace', 'runtime', 'include_archived', 'limit', 'offset'],
+      search: ['action', 'query', 'workspace', 'runtime', 'limit', 'cursor'],
       status: ['action', 'to', 'workspace'],
       fork: ['action', 'to', 'workspace', 'title', 'at_seq'],
+      rename: ['action', 'to', 'workspace', 'title'],
       list_workspaces: ['action'],
       create: ['action', 'runtime', 'workspace', 'title', 'mode', 'permission', 'model', 'provider', 'reasoning_effort', 'message', 'expect_reply', 'access'],
       stop: ['action', 'to', 'workspace'],
@@ -1741,7 +1917,9 @@ export function apply(ctx) {
       case 'list': return await manageList(args, auth)
       case 'status': return await manageStatus(args)
       case 'fork': return await manageFork(args)
+      case 'rename': return await manageRename(args)
       case 'list_workspaces': return await manageListWorkspaces(args, auth)
+      case 'search': return await manageSearch(args, auth)
       case 'create': return await manageCreate(args, auth, exec)
       case 'stop': return await manageStop(args)
       case 'release': return await manageRelease(args)
@@ -1783,17 +1961,20 @@ export function apply(ctx) {
 
   const sessionManage = {
     name: 'session_manage',
-    description: '管理已授权给你的主会话（DSH 或已接入的 Claude Code）；一次只做一个 action。list 可按 query/workspace/runtime 查主会话（include_archived 可含归档）；list_workspaces 按 DSH 注册工作区 + Claude cwd 分组（含空 DSH 工作区、未归属会话；每区 sessions 按最近活动新→旧、含 archived 标记）；status(to)；fork(to, at_seq?, title?) 分叉一个 DSH 会话：默认切在最近已完成轮次，at_seq 可指定源事件 seq（含边界）；省略 title 时按源标题 (1) 递增；create 的 runtime 可为 dsh 或 claude（默认 dsh），一次给 workspace、title、mode、permission、model、provider、reasoning_effort，并可在同一调用里附 message 发首条请求。create 还可选 access=none|contact|manage（默认 none）：会话建好后由你转授，不能高于自己；新建本身不会自动获得工具。create 的默认执行权限与上限由用户的插件设置「管理会话创建的会话的默认权限」决定（默认 full：DSH 完全权限 / Claude bypassPermissions；也可设为工作区可写或只读）；不比较管理者自己的权限。省略 permission 用该设置；显式 permission 可更低或等同上限，超过会 needs_user 并提示用户去设置调整。mode/provider 在 Claude 无同义能力时返回 unsupported。stop/resume/archive/unarchive/delete 已接入两宿主；Claude 的 create 使用 Claude Code 官方后台主会话（cli 来源），新目录会自动创建并接受该目录的 Workspace trust，新会话会出现在普通 /resume；DSH 的 create 给未注册绝对路径会先 mkdir 再建工作区。stop 对 SDK 持有的会话只停当前轮，对上述后台主会话停止该后台进程但保留对话（可 resume），都不碰外部活终端；release 仅对由 Claude 管理进程持有且不忙、没有待办请求的 Claude 会话生效（停止/关闭它并交还，记录、UUID、授权保留，之后终端可 resume），DSH 会话不支持 release；resume 对后台主会话用同一 UUID 恢复，其他情况只在无其他活进程（含普通 Claude 终端的活动索引）时单主恢复；delete 永久删除目标会话（不可恢复）：先停住活动轮次，再释放活 Agent、移出工作区、删会话存储/投影缓存并撤销测试授权；不能删除自己，正在外部终端占用的 Claude 会话会和退。grant(to,level=contact|manage)、revoke(to) 只动自己发出的授权，list_access 可跨宿主。不能改已有会话的设置。',
+    description: '管理已授权给你的主会话（DSH 或已接入的 Claude Code）；一次只做一个 action。list 可按 query/workspace/runtime 查主会话（include_archived 可含归档；limit/offset 分页，带 last_activity_at）；search 按 query 搜会话内容（DSH 全文搜索；索引不可用时扫描 user/assistant 消息，返回 snippet；Claude 只匹配 title/aliases metadata）；list_workspaces 按 DSH 注册工作区 + Claude cwd 分组（含空 DSH 工作区、未归属会话；每区 sessions 按最近活动新→旧、含 archived 标记）；status(to)；rename(to, title) 改已有会话标题（保留当前访问档位前缀）；fork(to, at_seq?, title?) 分叉一个 DSH 会话：默认切在最近已完成轮次，at_seq 可指定源事件 seq（含边界）；省略 title 时按源标题 (1) 递增；create 的 runtime 可为 dsh 或 claude（默认 dsh），一次给 workspace、title、mode、permission、model、provider、reasoning_effort，并可在同一调用里附 message 发首条请求。create 还可选 access=none|contact|manage（默认 none）：会话建好后由你转授，不能高于自己；新建本身不会自动获得工具。create 的默认执行权限与上限由用户的插件设置「管理会话创建的会话的默认权限」决定（默认 full：DSH 完全权限 / Claude bypassPermissions；也可设为工作区可写或只读）；不比较管理者自己的权限。省略 permission 用该设置；显式 permission 可更低或等同上限，超过会 needs_user 并提示用户去设置调整。mode/provider 在 Claude 无同义能力时返回 unsupported。stop/resume/archive/unarchive/delete 已接入两宿主；Claude 的 create 使用 Claude Code 官方后台主会话（cli 来源），新目录会自动创建并接受该目录的 Workspace trust，新会话会出现在普通 /resume；DSH 的 create 给未注册绝对路径会先 mkdir 再建工作区。stop 对 SDK 持有的会话只停当前轮，对上述后台主会话停止该后台进程但保留对话（可 resume），都不碰外部活终端；release 仅对由 Claude 管理进程持有且不忙、没有待办请求的 Claude 会话生效（停止/关闭它并交还，记录、UUID、授权保留，之后终端可 resume），DSH 会话不支持 release；resume 对后台主会话用同一 UUID 恢复，其他情况只在无其他活进程（含普通 Claude 终端的活动索引）时单主恢复；delete 永久删除目标会话（不可恢复）：先停住活动轮次，再释放活 Agent、移出工作区、删会话存储/投影缓存并撤销测试授权；不能删除自己，正在外部终端占用的 Claude 会话会和退。grant(to,level=contact|manage)、revoke(to) 只动自己发出的授权，list_access 可跨宿主。不能改已有会话的设置。；联络档也可用 session_workspaces 只读目录。',
     parameters: {
       type: 'object',
       properties: {
-        action: { type: 'string', enum: ['list', 'list_workspaces', 'status', 'create', 'fork', 'stop', 'release', 'resume', 'archive', 'unarchive', 'delete', 'grant', 'revoke', 'list_access'] },
+        action: { type: 'string', enum: ['list', 'list_workspaces', 'search', 'status', 'create', 'fork', 'rename', 'stop', 'release', 'resume', 'archive', 'unarchive', 'delete', 'grant', 'revoke', 'list_access'] },
         to: { type: 'string', description: '目标主会话的稳定 ID 或唯一标题（大多数 action 必填）。' },
         workspace: { type: 'string', description: '工作区名或路径：按标题匹配目标时作限定；list 时作筛选；create 时指定新会话所在工作区。create DSH 时，给一个已存在但未注册的绝对目录路径会先新建并注册该 DSH 工作区。' },
         query: { type: 'string', description: 'list：按标题、ID 或工作区筛选的子串。' },
         runtime: { type: 'string', description: 'list：dsh、claude 或 all；create：dsh 或 claude（省略用本宿主）。' },
         include_archived: { type: 'boolean', description: 'list：是否也列出已归档会话。' },
-        title: { type: 'string', description: 'create/fork：新会话标题；fork 省略时自动按源标题递增（如「标题 (1)」）。' },
+        limit: { type: 'integer', minimum: 1, maximum: 200, description: 'list：每页条数，默认 50，最大 200。' },
+        offset: { type: 'integer', minimum: 0, description: 'list：分页偏移，默认 0；用返回的 next_offset 翻页。' },
+        cursor: { type: 'string', description: 'search：DSH 全文搜索的上一页 next_cursor。' },
+        title: { type: 'string', description: 'create/fork/rename：会话标题（rename 必填，长度≤200）；fork 省略时按源标题 (1) 递增。' },
         at_seq: { type: 'integer', minimum: 0, description: 'fork：可选，源会话某个事件的 seq（含边界）。省略时取最近已完成轮次；分叉可含正在进行的轮次（宿主会补 closers）。' },
         mode: { type: 'string', description: 'create：DSH 的 agent preset / 模式 id；Claude 无独立同义 mode。' },
         permission: { type: 'string', description: 'create：执行权限（DSH preset 名或 Claude permissionMode）。省略时使用用户在插件设置中选择的默认创建权限（默认 full：DSH danger-full-access / Claude bypassPermissions；workspace→workspace-write/acceptEdits，readonly→read-only/plan）。显式值可低于或同于这类设置的保守上限，超过会 needs_user；只看该设置上限，不比较管理者自己的权限。' },
@@ -1814,8 +1995,23 @@ export function apply(ctx) {
     },
   }
 
+  const sessionWorkspaces = {
+    name: 'session_workspaces',
+    description: '只读目录（联络档即可）：一次列出 DSH 注册工作区（含空工作区）和 Claude Code cwd 分组，以及各区的全部主会话（标题、workspace_id、在线/运行/归档/access）。等价于 session_manage action=list_workspaces。',
+    parameters: { type: 'object', properties: {}, additionalProperties: false },
+    output: outputShape,
+    execute: async (args, exec) => {
+      try {
+        const auth = await authorized(exec, 'contact')
+        if (auth.error) return lossless(auth.error)
+        return lossless(await manageListWorkspaces(args, auth))
+      } catch (error) { logWarn('session-manager: session_workspaces 失败', error); return lossless(fail(errorText(error))) }
+    },
+  }
+
   toolMap.set(sessionTask.name, sessionTask)
   toolMap.set(sessionManage.name, sessionManage)
+  toolMap.set(sessionWorkspaces.name, sessionWorkspaces)
 
   const registry = {
     get(toolNameArg, scope) {

@@ -855,8 +855,8 @@ var inject = [
 var SANDBOX_RANK = { "read-only": 0, "workspace-write": 1, "danger-full-access": 2 };
 var APPROVAL_RANK = { ask: 0, never: 1 };
 var ACTIVE_REQUEST = /* @__PURE__ */ new Set(["queued", "anchored", "accepted"]);
-var TASK_NAMES = ["session_task"];
-var MANAGE_NAMES = ["session_task", "session_manage"];
+var TASK_NAMES = ["session_task", "session_workspaces"];
+var MANAGE_NAMES = ["session_task", "session_manage", "session_workspaces"];
 var MAX_REPLY = 12e3;
 var DEFAULT_WAIT_MS = 12e4;
 var CLAUDE_HELPER = fileURLToPath(new URL("../../claude-session-manager/helper/rpc.js", import.meta.url));
@@ -1494,6 +1494,16 @@ function apply(ctx) {
     const blocks = Array.isArray(message?.content) ? message.content : [];
     return blocks.filter((block) => block && block.type === "text" && typeof block.text === "string").map((block) => block.text).join("\n").trim();
   }
+  function eventSearchText(event) {
+    const data = event?.data;
+    const a = textBlocks(data?.message);
+    if (a) return a;
+    const b = textBlocks(data);
+    if (b) return b;
+    if (typeof data?.text === "string") return data.text;
+    if (typeof data === "string") return data;
+    return "";
+  }
   async function onSessionEvent(session, event) {
     if (disposed) return;
     const sid = String(session.id);
@@ -1688,11 +1698,12 @@ function apply(ctx) {
     if (typeof env.callId !== "string" || !String(env.fromId || "").startsWith("claude:")) {
       return fail("\u8DE8\u5BBF\u4E3B\u7BA1\u7406\u8BF7\u6C42\u7F3A\u5C11\u6709\u6548\u7684\u53D1\u8D77\u4F1A\u8BDD\u6216\u8C03\u7528 ID\u3002");
     }
-    if (await ledger.levelOf(env.fromId) !== "manage") {
-      return { status: "failed", reason: "\u53D1\u8D77\u4F1A\u8BDD\u5DF2\u6CA1\u6709\u6709\u6548\u7684\u300C\u7BA1\u7406\u300D\u6388\u6743\uFF1B\u672A\u6267\u884C\u8FD9\u4E2A\u8DE8\u5BBF\u4E3B\u7BA1\u7406\u8BF7\u6C42\u3002" };
-    }
+    const level = await ledger.levelOf(env.fromId);
     if (!isPlainObject2(env.args) || typeof env.args.action !== "string") return fail("\u8DE8\u5BBF\u4E3B\u7BA1\u7406\u8BF7\u6C42\u7684\u53C2\u6570\u65E0\u6548\u3002");
     const action = env.args.action;
+    if (level !== "manage" && !(action === "list_workspaces" && level === "contact")) {
+      return { status: "failed", reason: "\u53D1\u8D77\u4F1A\u8BDD\u5DF2\u6CA1\u6709\u6709\u6548\u7684\u300C\u7BA1\u7406\u300D\u6388\u6743\uFF1B\u672A\u6267\u884C\u8FD9\u4E2A\u8DE8\u5BBF\u4E3B\u7BA1\u7406\u8BF7\u6C42\u3002" };
+    }
     if (action === "create") {
       const wanted = env.args.runtime === void 0 ? "dsh" : String(env.args.runtime).toLowerCase();
       if (wanted !== "dsh") return { status: "unsupported", reason: "Claude \u7BA1\u7406\u8005\u8BF7 DSH \u5BBF\u4E3B\u521B\u5EFA\u7684 runtime \u5FC5\u987B\u662F dsh\uFF1B\u6CA1\u6709\u6267\u884C\u3002" };
@@ -1914,6 +1925,137 @@ function apply(ctx) {
     }
     return await deliverRequest({ agent: auth.agent, target, message: args.message, expectReply: args.expect_reply !== false, signal: exec.signal });
   }
+  async function lastActivityAt(record) {
+    try {
+      if (record.runtime === "claude") {
+        const t = Number(record.lastModified);
+        return Number.isFinite(t) && t > 0 ? t : null;
+      }
+      const agent = ctx.agents.get(record.rawId);
+      if (agent?.session) {
+        try {
+          const meta = ctx.sessionQuery.getListMetadata?.(agent.session);
+          if (meta) return meta.lastPromptAt ?? null;
+        } catch {
+        }
+      }
+      const obs = await ctx.sessionQuery.observeSession?.(record.rawId, { projectionMode: "all" });
+      if (!obs) return null;
+      try {
+        return obs.projections?.values?.sessionListMetadata?.lastPromptAt ?? null;
+      } finally {
+        try {
+          obs[Symbol.dispose]?.();
+        } catch {
+        }
+      }
+    } catch {
+      return null;
+    }
+  }
+  async function manageSearch(args, auth) {
+    if (typeof args.query !== "string" || !args.query.trim()) return fail("\u7F3A\u5C11 query\uFF1A\u641C\u7D22\u5185\u5BB9\u4E0D\u80FD\u4E3A\u7A7A\u3002");
+    const q = args.query.trim();
+    const runtime = args.runtime === void 0 ? "" : norm(args.runtime);
+    if (runtime && runtime !== "dsh" && runtime !== "claude" && runtime !== "all") return fail("runtime \u53EA\u80FD\u662F dsh\u3001claude \u6216 all\u3002");
+    const limit = args.limit === void 0 ? 20 : args.limit;
+    if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100) return fail("limit \u5FC5\u987B\u662F 1\u2013100 \u7684\u6574\u6570\u3002");
+    if (args.cursor !== void 0 && typeof args.cursor !== "string") return fail("cursor \u5FC5\u987B\u662F\u5B57\u7B26\u4E32\u3002");
+    const records = await getMainRecords();
+    const byId = new Map(records.map((record) => [record.id, record]));
+    const levels = await ledger.levels();
+    const results = [];
+    let nextCursor = null;
+    let usedFallback = false;
+    if (runtime !== "claude") {
+      let page;
+      try {
+        page = await ctx.sessionQuery.searchSessions({
+          query: q,
+          limit,
+          ...args.cursor ? { cursor: args.cursor } : {}
+        });
+      } catch (error) {
+        if (!/session search is disabled/i.test(errorText(error))) return fail("\u641C\u7D22\u5931\u8D25\uFF1A" + errorText(error));
+        usedFallback = true;
+        for (const record of records) {
+          if (record.runtime !== "dsh") continue;
+          if (args.workspace !== void 0 && !workspaceMatches(record, args.workspace)) continue;
+          let snapshot;
+          try {
+            snapshot = await ctx.sessionQuery.readSession(record.rawId);
+          } catch {
+            continue;
+          }
+          const events = Array.isArray(snapshot?.events) ? snapshot.events : [];
+          const needle = norm(q);
+          let hit = null;
+          let hitText = "";
+          for (let index = events.length - 1; index >= 0; index--) {
+            const event = events[index];
+            const text = eventSearchText(event);
+            if (text && norm(text).includes(needle)) {
+              hit = event;
+              hitText = text;
+              break;
+            }
+          }
+          if (!hit) continue;
+          const at = norm(hitText).indexOf(needle);
+          const start = Math.max(0, at - 60);
+          const end = Math.min(hitText.length, at + q.length + 140);
+          results.push({
+            ...publicSession(record, levels.get(record.id)),
+            snippet: (start > 0 ? "\u2026" : "") + hitText.slice(start, end) + (end < hitText.length ? "\u2026" : ""),
+            match_type: "content",
+            match_time: hit.time ?? null,
+            match_seq: hit.seq ?? null
+          });
+          if (results.length >= limit) break;
+        }
+      }
+      if (!usedFallback) {
+        nextCursor = page?.nextCursor ?? null;
+        for (const hit of page?.items || []) {
+          const id = sessionKey(String(hit.header?.id || ""));
+          const record = byId.get(id);
+          if (!record) continue;
+          if (args.workspace !== void 0 && !workspaceMatches(record, args.workspace)) continue;
+          if (runtime === "dsh" && record.runtime !== "dsh") continue;
+          results.push({
+            ...publicSession(record, levels.get(record.id)),
+            snippet: String(hit.bestMatch?.snippet || ""),
+            match_type: "content",
+            match_time: hit.bestMatch?.time ?? null,
+            match_seq: hit.bestMatch?.seq ?? null
+          });
+        }
+      }
+    }
+    if (runtime !== "dsh") {
+      const needle = norm(q);
+      for (const record of records) {
+        if (record.runtime !== "claude") continue;
+        if (args.workspace !== void 0 && !workspaceMatches(record, args.workspace)) continue;
+        const hay = [record.title, ...Array.isArray(record.title_aliases) ? record.title_aliases : []].filter(Boolean);
+        if (!hay.some((value) => norm(value).includes(needle))) continue;
+        if (results.some((result) => result.id === record.id)) continue;
+        results.push({
+          ...publicSession(record, levels.get(record.id)),
+          snippet: hay.join(" \xB7 ").slice(0, 240),
+          match_type: "metadata"
+        });
+      }
+    }
+    return {
+      status: "completed",
+      query: q,
+      results: results.slice(0, limit),
+      next_cursor: nextCursor,
+      search_mode: usedFallback ? "scan" : "index",
+      note: usedFallback ? "\u5F53\u524D\u90E8\u7F72\u7684 session-query \u5168\u6587\u7D22\u5F15\u672A\u542F\u7528\uFF08openAt:never\uFF09\uFF1BDSH \u7ED3\u679C\u6539\u4E3A\u9010\u4F1A\u8BDD\u626B\u63CF user/assistant \u6D88\u606F\u5E76\u53D6\u6700\u8FD1\u5339\u914D\uFF0Cnext_cursor \u4E0D\u9002\u7528\u3002Claude \u4ECD\u53EA\u7528 title/aliases/firstPrompt \u505A metadata \u5339\u914D\u3002" : "DSH \u7ED3\u679C\u4E3A\u5168\u6587\u641C\u7D22\uFF08snippet\uFF09\uFF1BClaude Code \u65E0\u5B98\u65B9\u5168\u6587\u641C\u7D22 API\uFF0C\u53EA\u7528 title/aliases/firstPrompt \u505A metadata \u5339\u914D\u3002"
+    };
+  }
   async function manageList(args, auth) {
     let runtime = args.runtime === void 0 ? "" : norm(args.runtime);
     if (runtime && runtime !== "dsh" && runtime !== "claude" && runtime !== "all") {
@@ -1927,15 +2069,28 @@ function apply(ctx) {
       const q = norm(args.query);
       records = records.filter((record) => [record.id, record.title, record.workspace, record.workspacePath, record.cwd].some((value) => norm(value).includes(q)));
     }
+    const limit = args.limit === void 0 ? 50 : args.limit;
+    const offset = args.offset === void 0 ? 0 : args.offset;
+    if (!Number.isSafeInteger(limit) || limit < 1 || limit > 200) return fail("limit \u5FC5\u987B\u662F 1\u2013200 \u7684\u6574\u6570\u3002");
+    if (!Number.isSafeInteger(offset) || offset < 0) return fail("offset \u5FC5\u987B\u662F\u975E\u8D1F\u6574\u6570\u3002");
     const levels = await ledger.levels();
     const total = records.length;
-    const shown = records.slice(0, 50).map((record) => publicSession(record, levels.get(record.id)));
+    const page = records.slice(offset, offset + limit);
+    const shown = [];
+    for (const record of page) {
+      const out = publicSession(record, levels.get(record.id));
+      out.last_activity_at = await lastActivityAt(record);
+      shown.push(out);
+    }
+    const next = offset + shown.length;
     return {
       status: "completed",
       your_access: auth.level,
       sessions: shown,
       total,
-      ...total > shown.length ? { truncated: true, hint: "\u53EA\u663E\u793A\u524D 50 \u6761\uFF0C\u8BF7\u52A0 query \u6216 workspace \u7F29\u5C0F\u8303\u56F4\u3002" } : {}
+      offset,
+      limit,
+      ...next < total ? { truncated: true, next_offset: next, hint: "\u8FD8\u6709 " + (total - next) + " \u6761\uFF1B\u7528 offset=" + next + " \u7EE7\u7EED\uFF08\u6BCF\u9875\u6700\u591A 200\uFF09\uFF0C\u6216\u52A0 query / workspace \u7F29\u5C0F\u8303\u56F4\u3002" } : {}
     };
   }
   async function manageListWorkspaces(args, auth) {
@@ -1956,7 +2111,13 @@ function apply(ctx) {
       const bucket = record.workspaceId && byWorkspace.has(String(record.workspaceId)) ? byWorkspace.get(String(record.workspaceId)) : unassigned;
       bucket.push(record);
     }
-    const pub = (record) => publicSession(record, levels.get(record.id));
+    const activity = /* @__PURE__ */ new Map();
+    for (const record of records) activity.set(record.id, await lastActivityAt(record));
+    const pub = (record) => {
+      const out = publicSession(record, levels.get(record.id));
+      out.last_activity_at = activity.get(record.id) ?? null;
+      return out;
+    };
     return {
       status: "completed",
       your_access: auth.level,
@@ -2006,9 +2167,11 @@ function apply(ctx) {
       return item;
     });
     const level = await ledger.levelOf(record.id);
+    const session = publicSession(record, level);
+    session.last_activity_at = await lastActivityAt(record);
     return {
       status: "completed",
-      session: publicSession(record, level),
+      session,
       pending_requests: pending,
       ...record.archived ? { note: "\u76EE\u6807\u5DF2\u5F52\u6863\uFF0C\u4E0D\u63A5\u65B0\u4EFB\u52A1\uFF1B\u53EF unarchive \u540E\u518D\u7528\u3002" } : {}
     };
@@ -2338,6 +2501,32 @@ function apply(ctx) {
     await syncAll();
     return { status: "completed", from: target.id, session_id: id, to: id, title: actualTitle || null, ...atSeq === void 0 ? {} : { at_seq: atSeq } };
   }
+  async function manageRename(args) {
+    if (typeof args.to !== "string" || !args.to.trim()) return fail("\u7F3A\u5C11 to\u3002");
+    if (typeof args.title !== "string" || !args.title.trim()) return fail("\u7F3A\u5C11 title\uFF1A\u65B0\u6807\u9898\u4E0D\u80FD\u4E3A\u7A7A\u3002");
+    const title = args.title.trim();
+    if (title.length > 200) return fail("title \u6700\u957F 200 \u5B57\u7B26\u3002");
+    const resolved = await resolveTarget({ to: args.to, workspace: args.workspace });
+    if (!resolved.ok) return resolved.out;
+    const target = resolved.record;
+    const level = await ledger.levelOf(target.id);
+    const wanted = titleWithAccessMark(stripAccessTitleMark(title), level);
+    let finalTitle;
+    try {
+      if (target.runtime === "dsh") {
+        const renamed = await ctx.sessionController.rename({ sessionId: target.rawId, title: wanted });
+        finalTitle = renamed?.title ?? wanted;
+      } else if (target.runtime === "claude") {
+        const renamed = await callClaudeHelper("admin.renameTitle", { sessionId: target.rawId, title: wanted });
+        claudeRowsAt = 0;
+        finalTitle = renamed?.title ?? wanted;
+      } else return fail("\u4E0D\u652F\u6301\u7684\u76EE\u6807 runtime\u3002");
+    } catch (error) {
+      return fail("\u91CD\u547D\u540D\u5931\u8D25\uFF1A" + errorText(error));
+    }
+    await syncAll();
+    return { status: "completed", to: target.id, title: finalTitle, previous_title: target.title || "" };
+  }
   async function manageStop(args) {
     if (typeof args.to !== "string" || !args.to.trim()) return fail("\u7F3A\u5C11 to\u3002");
     const resolved = await resolveTarget({ to: args.to, workspace: args.workspace });
@@ -2637,15 +2826,17 @@ function apply(ctx) {
     return { status: "completed", grants, effective_levels: Object.fromEntries(levels) };
   }
   async function manageHandler(args, exec) {
-    const auth = await authorized(exec, "manage");
-    if (auth.error) return auth.error;
     if (!isPlainObject2(args)) return fail("\u53C2\u6570\u5FC5\u987B\u662F\u5BF9\u8C61\u3002");
     if (typeof args.action !== "string") return fail("\u7F3A\u5C11 action\u3002");
     const action = args.action;
+    const auth = await authorized(exec, action === "list_workspaces" ? "contact" : "manage");
+    if (auth.error) return auth.error;
     const allowedByAction = {
-      list: ["action", "query", "workspace", "runtime", "include_archived"],
+      list: ["action", "query", "workspace", "runtime", "include_archived", "limit", "offset"],
+      search: ["action", "query", "workspace", "runtime", "limit", "cursor"],
       status: ["action", "to", "workspace"],
       fork: ["action", "to", "workspace", "title", "at_seq"],
+      rename: ["action", "to", "workspace", "title"],
       list_workspaces: ["action"],
       create: ["action", "runtime", "workspace", "title", "mode", "permission", "model", "provider", "reasoning_effort", "message", "expect_reply", "access"],
       stop: ["action", "to", "workspace"],
@@ -2669,8 +2860,12 @@ function apply(ctx) {
         return await manageStatus(args);
       case "fork":
         return await manageFork(args);
+      case "rename":
+        return await manageRename(args);
       case "list_workspaces":
         return await manageListWorkspaces(args, auth);
+      case "search":
+        return await manageSearch(args, auth);
       case "create":
         return await manageCreate(args, auth, exec);
       case "stop":
@@ -2727,17 +2922,20 @@ function apply(ctx) {
   };
   const sessionManage = {
     name: "session_manage",
-    description: "\u7BA1\u7406\u5DF2\u6388\u6743\u7ED9\u4F60\u7684\u4E3B\u4F1A\u8BDD\uFF08DSH \u6216\u5DF2\u63A5\u5165\u7684 Claude Code\uFF09\uFF1B\u4E00\u6B21\u53EA\u505A\u4E00\u4E2A action\u3002list \u53EF\u6309 query/workspace/runtime \u67E5\u4E3B\u4F1A\u8BDD\uFF08include_archived \u53EF\u542B\u5F52\u6863\uFF09\uFF1Blist_workspaces \u6309 DSH \u6CE8\u518C\u5DE5\u4F5C\u533A + Claude cwd \u5206\u7EC4\uFF08\u542B\u7A7A DSH \u5DE5\u4F5C\u533A\u3001\u672A\u5F52\u5C5E\u4F1A\u8BDD\uFF1B\u6BCF\u533A sessions \u6309\u6700\u8FD1\u6D3B\u52A8\u65B0\u2192\u65E7\u3001\u542B archived \u6807\u8BB0\uFF09\uFF1Bstatus(to)\uFF1Bfork(to, at_seq?, title?) \u5206\u53C9\u4E00\u4E2A DSH \u4F1A\u8BDD\uFF1A\u9ED8\u8BA4\u5207\u5728\u6700\u8FD1\u5DF2\u5B8C\u6210\u8F6E\u6B21\uFF0Cat_seq \u53EF\u6307\u5B9A\u6E90\u4E8B\u4EF6 seq\uFF08\u542B\u8FB9\u754C\uFF09\uFF1B\u7701\u7565 title \u65F6\u6309\u6E90\u6807\u9898 (1) \u9012\u589E\uFF1Bcreate \u7684 runtime \u53EF\u4E3A dsh \u6216 claude\uFF08\u9ED8\u8BA4 dsh\uFF09\uFF0C\u4E00\u6B21\u7ED9 workspace\u3001title\u3001mode\u3001permission\u3001model\u3001provider\u3001reasoning_effort\uFF0C\u5E76\u53EF\u5728\u540C\u4E00\u8C03\u7528\u91CC\u9644 message \u53D1\u9996\u6761\u8BF7\u6C42\u3002create \u8FD8\u53EF\u9009 access=none|contact|manage\uFF08\u9ED8\u8BA4 none\uFF09\uFF1A\u4F1A\u8BDD\u5EFA\u597D\u540E\u7531\u4F60\u8F6C\u6388\uFF0C\u4E0D\u80FD\u9AD8\u4E8E\u81EA\u5DF1\uFF1B\u65B0\u5EFA\u672C\u8EAB\u4E0D\u4F1A\u81EA\u52A8\u83B7\u5F97\u5DE5\u5177\u3002create \u7684\u9ED8\u8BA4\u6267\u884C\u6743\u9650\u4E0E\u4E0A\u9650\u7531\u7528\u6237\u7684\u63D2\u4EF6\u8BBE\u7F6E\u300C\u7BA1\u7406\u4F1A\u8BDD\u521B\u5EFA\u7684\u4F1A\u8BDD\u7684\u9ED8\u8BA4\u6743\u9650\u300D\u51B3\u5B9A\uFF08\u9ED8\u8BA4 full\uFF1ADSH \u5B8C\u5168\u6743\u9650 / Claude bypassPermissions\uFF1B\u4E5F\u53EF\u8BBE\u4E3A\u5DE5\u4F5C\u533A\u53EF\u5199\u6216\u53EA\u8BFB\uFF09\uFF1B\u4E0D\u6BD4\u8F83\u7BA1\u7406\u8005\u81EA\u5DF1\u7684\u6743\u9650\u3002\u7701\u7565 permission \u7528\u8BE5\u8BBE\u7F6E\uFF1B\u663E\u5F0F permission \u53EF\u66F4\u4F4E\u6216\u7B49\u540C\u4E0A\u9650\uFF0C\u8D85\u8FC7\u4F1A needs_user \u5E76\u63D0\u793A\u7528\u6237\u53BB\u8BBE\u7F6E\u8C03\u6574\u3002mode/provider \u5728 Claude \u65E0\u540C\u4E49\u80FD\u529B\u65F6\u8FD4\u56DE unsupported\u3002stop/resume/archive/unarchive/delete \u5DF2\u63A5\u5165\u4E24\u5BBF\u4E3B\uFF1BClaude \u7684 create \u4F7F\u7528 Claude Code \u5B98\u65B9\u540E\u53F0\u4E3B\u4F1A\u8BDD\uFF08cli \u6765\u6E90\uFF09\uFF0C\u65B0\u76EE\u5F55\u4F1A\u81EA\u52A8\u521B\u5EFA\u5E76\u63A5\u53D7\u8BE5\u76EE\u5F55\u7684 Workspace trust\uFF0C\u65B0\u4F1A\u8BDD\u4F1A\u51FA\u73B0\u5728\u666E\u901A /resume\uFF1BDSH \u7684 create \u7ED9\u672A\u6CE8\u518C\u7EDD\u5BF9\u8DEF\u5F84\u4F1A\u5148 mkdir \u518D\u5EFA\u5DE5\u4F5C\u533A\u3002stop \u5BF9 SDK \u6301\u6709\u7684\u4F1A\u8BDD\u53EA\u505C\u5F53\u524D\u8F6E\uFF0C\u5BF9\u4E0A\u8FF0\u540E\u53F0\u4E3B\u4F1A\u8BDD\u505C\u6B62\u8BE5\u540E\u53F0\u8FDB\u7A0B\u4F46\u4FDD\u7559\u5BF9\u8BDD\uFF08\u53EF resume\uFF09\uFF0C\u90FD\u4E0D\u78B0\u5916\u90E8\u6D3B\u7EC8\u7AEF\uFF1Brelease \u4EC5\u5BF9\u7531 Claude \u7BA1\u7406\u8FDB\u7A0B\u6301\u6709\u4E14\u4E0D\u5FD9\u3001\u6CA1\u6709\u5F85\u529E\u8BF7\u6C42\u7684 Claude \u4F1A\u8BDD\u751F\u6548\uFF08\u505C\u6B62/\u5173\u95ED\u5B83\u5E76\u4EA4\u8FD8\uFF0C\u8BB0\u5F55\u3001UUID\u3001\u6388\u6743\u4FDD\u7559\uFF0C\u4E4B\u540E\u7EC8\u7AEF\u53EF resume\uFF09\uFF0CDSH \u4F1A\u8BDD\u4E0D\u652F\u6301 release\uFF1Bresume \u5BF9\u540E\u53F0\u4E3B\u4F1A\u8BDD\u7528\u540C\u4E00 UUID \u6062\u590D\uFF0C\u5176\u4ED6\u60C5\u51B5\u53EA\u5728\u65E0\u5176\u4ED6\u6D3B\u8FDB\u7A0B\uFF08\u542B\u666E\u901A Claude \u7EC8\u7AEF\u7684\u6D3B\u52A8\u7D22\u5F15\uFF09\u65F6\u5355\u4E3B\u6062\u590D\uFF1Bdelete \u6C38\u4E45\u5220\u9664\u76EE\u6807\u4F1A\u8BDD\uFF08\u4E0D\u53EF\u6062\u590D\uFF09\uFF1A\u5148\u505C\u4F4F\u6D3B\u52A8\u8F6E\u6B21\uFF0C\u518D\u91CA\u653E\u6D3B Agent\u3001\u79FB\u51FA\u5DE5\u4F5C\u533A\u3001\u5220\u4F1A\u8BDD\u5B58\u50A8/\u6295\u5F71\u7F13\u5B58\u5E76\u64A4\u9500\u6D4B\u8BD5\u6388\u6743\uFF1B\u4E0D\u80FD\u5220\u9664\u81EA\u5DF1\uFF0C\u6B63\u5728\u5916\u90E8\u7EC8\u7AEF\u5360\u7528\u7684 Claude \u4F1A\u8BDD\u4F1A\u548C\u9000\u3002grant(to,level=contact|manage)\u3001revoke(to) \u53EA\u52A8\u81EA\u5DF1\u53D1\u51FA\u7684\u6388\u6743\uFF0Clist_access \u53EF\u8DE8\u5BBF\u4E3B\u3002\u4E0D\u80FD\u6539\u5DF2\u6709\u4F1A\u8BDD\u7684\u8BBE\u7F6E\u3002",
+    description: "\u7BA1\u7406\u5DF2\u6388\u6743\u7ED9\u4F60\u7684\u4E3B\u4F1A\u8BDD\uFF08DSH \u6216\u5DF2\u63A5\u5165\u7684 Claude Code\uFF09\uFF1B\u4E00\u6B21\u53EA\u505A\u4E00\u4E2A action\u3002list \u53EF\u6309 query/workspace/runtime \u67E5\u4E3B\u4F1A\u8BDD\uFF08include_archived \u53EF\u542B\u5F52\u6863\uFF1Blimit/offset \u5206\u9875\uFF0C\u5E26 last_activity_at\uFF09\uFF1Bsearch \u6309 query \u641C\u4F1A\u8BDD\u5185\u5BB9\uFF08DSH \u5168\u6587\u641C\u7D22\uFF1B\u7D22\u5F15\u4E0D\u53EF\u7528\u65F6\u626B\u63CF user/assistant \u6D88\u606F\uFF0C\u8FD4\u56DE snippet\uFF1BClaude \u53EA\u5339\u914D title/aliases metadata\uFF09\uFF1Blist_workspaces \u6309 DSH \u6CE8\u518C\u5DE5\u4F5C\u533A + Claude cwd \u5206\u7EC4\uFF08\u542B\u7A7A DSH \u5DE5\u4F5C\u533A\u3001\u672A\u5F52\u5C5E\u4F1A\u8BDD\uFF1B\u6BCF\u533A sessions \u6309\u6700\u8FD1\u6D3B\u52A8\u65B0\u2192\u65E7\u3001\u542B archived \u6807\u8BB0\uFF09\uFF1Bstatus(to)\uFF1Brename(to, title) \u6539\u5DF2\u6709\u4F1A\u8BDD\u6807\u9898\uFF08\u4FDD\u7559\u5F53\u524D\u8BBF\u95EE\u6863\u4F4D\u524D\u7F00\uFF09\uFF1Bfork(to, at_seq?, title?) \u5206\u53C9\u4E00\u4E2A DSH \u4F1A\u8BDD\uFF1A\u9ED8\u8BA4\u5207\u5728\u6700\u8FD1\u5DF2\u5B8C\u6210\u8F6E\u6B21\uFF0Cat_seq \u53EF\u6307\u5B9A\u6E90\u4E8B\u4EF6 seq\uFF08\u542B\u8FB9\u754C\uFF09\uFF1B\u7701\u7565 title \u65F6\u6309\u6E90\u6807\u9898 (1) \u9012\u589E\uFF1Bcreate \u7684 runtime \u53EF\u4E3A dsh \u6216 claude\uFF08\u9ED8\u8BA4 dsh\uFF09\uFF0C\u4E00\u6B21\u7ED9 workspace\u3001title\u3001mode\u3001permission\u3001model\u3001provider\u3001reasoning_effort\uFF0C\u5E76\u53EF\u5728\u540C\u4E00\u8C03\u7528\u91CC\u9644 message \u53D1\u9996\u6761\u8BF7\u6C42\u3002create \u8FD8\u53EF\u9009 access=none|contact|manage\uFF08\u9ED8\u8BA4 none\uFF09\uFF1A\u4F1A\u8BDD\u5EFA\u597D\u540E\u7531\u4F60\u8F6C\u6388\uFF0C\u4E0D\u80FD\u9AD8\u4E8E\u81EA\u5DF1\uFF1B\u65B0\u5EFA\u672C\u8EAB\u4E0D\u4F1A\u81EA\u52A8\u83B7\u5F97\u5DE5\u5177\u3002create \u7684\u9ED8\u8BA4\u6267\u884C\u6743\u9650\u4E0E\u4E0A\u9650\u7531\u7528\u6237\u7684\u63D2\u4EF6\u8BBE\u7F6E\u300C\u7BA1\u7406\u4F1A\u8BDD\u521B\u5EFA\u7684\u4F1A\u8BDD\u7684\u9ED8\u8BA4\u6743\u9650\u300D\u51B3\u5B9A\uFF08\u9ED8\u8BA4 full\uFF1ADSH \u5B8C\u5168\u6743\u9650 / Claude bypassPermissions\uFF1B\u4E5F\u53EF\u8BBE\u4E3A\u5DE5\u4F5C\u533A\u53EF\u5199\u6216\u53EA\u8BFB\uFF09\uFF1B\u4E0D\u6BD4\u8F83\u7BA1\u7406\u8005\u81EA\u5DF1\u7684\u6743\u9650\u3002\u7701\u7565 permission \u7528\u8BE5\u8BBE\u7F6E\uFF1B\u663E\u5F0F permission \u53EF\u66F4\u4F4E\u6216\u7B49\u540C\u4E0A\u9650\uFF0C\u8D85\u8FC7\u4F1A needs_user \u5E76\u63D0\u793A\u7528\u6237\u53BB\u8BBE\u7F6E\u8C03\u6574\u3002mode/provider \u5728 Claude \u65E0\u540C\u4E49\u80FD\u529B\u65F6\u8FD4\u56DE unsupported\u3002stop/resume/archive/unarchive/delete \u5DF2\u63A5\u5165\u4E24\u5BBF\u4E3B\uFF1BClaude \u7684 create \u4F7F\u7528 Claude Code \u5B98\u65B9\u540E\u53F0\u4E3B\u4F1A\u8BDD\uFF08cli \u6765\u6E90\uFF09\uFF0C\u65B0\u76EE\u5F55\u4F1A\u81EA\u52A8\u521B\u5EFA\u5E76\u63A5\u53D7\u8BE5\u76EE\u5F55\u7684 Workspace trust\uFF0C\u65B0\u4F1A\u8BDD\u4F1A\u51FA\u73B0\u5728\u666E\u901A /resume\uFF1BDSH \u7684 create \u7ED9\u672A\u6CE8\u518C\u7EDD\u5BF9\u8DEF\u5F84\u4F1A\u5148 mkdir \u518D\u5EFA\u5DE5\u4F5C\u533A\u3002stop \u5BF9 SDK \u6301\u6709\u7684\u4F1A\u8BDD\u53EA\u505C\u5F53\u524D\u8F6E\uFF0C\u5BF9\u4E0A\u8FF0\u540E\u53F0\u4E3B\u4F1A\u8BDD\u505C\u6B62\u8BE5\u540E\u53F0\u8FDB\u7A0B\u4F46\u4FDD\u7559\u5BF9\u8BDD\uFF08\u53EF resume\uFF09\uFF0C\u90FD\u4E0D\u78B0\u5916\u90E8\u6D3B\u7EC8\u7AEF\uFF1Brelease \u4EC5\u5BF9\u7531 Claude \u7BA1\u7406\u8FDB\u7A0B\u6301\u6709\u4E14\u4E0D\u5FD9\u3001\u6CA1\u6709\u5F85\u529E\u8BF7\u6C42\u7684 Claude \u4F1A\u8BDD\u751F\u6548\uFF08\u505C\u6B62/\u5173\u95ED\u5B83\u5E76\u4EA4\u8FD8\uFF0C\u8BB0\u5F55\u3001UUID\u3001\u6388\u6743\u4FDD\u7559\uFF0C\u4E4B\u540E\u7EC8\u7AEF\u53EF resume\uFF09\uFF0CDSH \u4F1A\u8BDD\u4E0D\u652F\u6301 release\uFF1Bresume \u5BF9\u540E\u53F0\u4E3B\u4F1A\u8BDD\u7528\u540C\u4E00 UUID \u6062\u590D\uFF0C\u5176\u4ED6\u60C5\u51B5\u53EA\u5728\u65E0\u5176\u4ED6\u6D3B\u8FDB\u7A0B\uFF08\u542B\u666E\u901A Claude \u7EC8\u7AEF\u7684\u6D3B\u52A8\u7D22\u5F15\uFF09\u65F6\u5355\u4E3B\u6062\u590D\uFF1Bdelete \u6C38\u4E45\u5220\u9664\u76EE\u6807\u4F1A\u8BDD\uFF08\u4E0D\u53EF\u6062\u590D\uFF09\uFF1A\u5148\u505C\u4F4F\u6D3B\u52A8\u8F6E\u6B21\uFF0C\u518D\u91CA\u653E\u6D3B Agent\u3001\u79FB\u51FA\u5DE5\u4F5C\u533A\u3001\u5220\u4F1A\u8BDD\u5B58\u50A8/\u6295\u5F71\u7F13\u5B58\u5E76\u64A4\u9500\u6D4B\u8BD5\u6388\u6743\uFF1B\u4E0D\u80FD\u5220\u9664\u81EA\u5DF1\uFF0C\u6B63\u5728\u5916\u90E8\u7EC8\u7AEF\u5360\u7528\u7684 Claude \u4F1A\u8BDD\u4F1A\u548C\u9000\u3002grant(to,level=contact|manage)\u3001revoke(to) \u53EA\u52A8\u81EA\u5DF1\u53D1\u51FA\u7684\u6388\u6743\uFF0Clist_access \u53EF\u8DE8\u5BBF\u4E3B\u3002\u4E0D\u80FD\u6539\u5DF2\u6709\u4F1A\u8BDD\u7684\u8BBE\u7F6E\u3002\uFF1B\u8054\u7EDC\u6863\u4E5F\u53EF\u7528 session_workspaces \u53EA\u8BFB\u76EE\u5F55\u3002",
     parameters: {
       type: "object",
       properties: {
-        action: { type: "string", enum: ["list", "list_workspaces", "status", "create", "fork", "stop", "release", "resume", "archive", "unarchive", "delete", "grant", "revoke", "list_access"] },
+        action: { type: "string", enum: ["list", "list_workspaces", "search", "status", "create", "fork", "rename", "stop", "release", "resume", "archive", "unarchive", "delete", "grant", "revoke", "list_access"] },
         to: { type: "string", description: "\u76EE\u6807\u4E3B\u4F1A\u8BDD\u7684\u7A33\u5B9A ID \u6216\u552F\u4E00\u6807\u9898\uFF08\u5927\u591A\u6570 action \u5FC5\u586B\uFF09\u3002" },
         workspace: { type: "string", description: "\u5DE5\u4F5C\u533A\u540D\u6216\u8DEF\u5F84\uFF1A\u6309\u6807\u9898\u5339\u914D\u76EE\u6807\u65F6\u4F5C\u9650\u5B9A\uFF1Blist \u65F6\u4F5C\u7B5B\u9009\uFF1Bcreate \u65F6\u6307\u5B9A\u65B0\u4F1A\u8BDD\u6240\u5728\u5DE5\u4F5C\u533A\u3002create DSH \u65F6\uFF0C\u7ED9\u4E00\u4E2A\u5DF2\u5B58\u5728\u4F46\u672A\u6CE8\u518C\u7684\u7EDD\u5BF9\u76EE\u5F55\u8DEF\u5F84\u4F1A\u5148\u65B0\u5EFA\u5E76\u6CE8\u518C\u8BE5 DSH \u5DE5\u4F5C\u533A\u3002" },
         query: { type: "string", description: "list\uFF1A\u6309\u6807\u9898\u3001ID \u6216\u5DE5\u4F5C\u533A\u7B5B\u9009\u7684\u5B50\u4E32\u3002" },
         runtime: { type: "string", description: "list\uFF1Adsh\u3001claude \u6216 all\uFF1Bcreate\uFF1Adsh \u6216 claude\uFF08\u7701\u7565\u7528\u672C\u5BBF\u4E3B\uFF09\u3002" },
         include_archived: { type: "boolean", description: "list\uFF1A\u662F\u5426\u4E5F\u5217\u51FA\u5DF2\u5F52\u6863\u4F1A\u8BDD\u3002" },
-        title: { type: "string", description: "create/fork\uFF1A\u65B0\u4F1A\u8BDD\u6807\u9898\uFF1Bfork \u7701\u7565\u65F6\u81EA\u52A8\u6309\u6E90\u6807\u9898\u9012\u589E\uFF08\u5982\u300C\u6807\u9898 (1)\u300D\uFF09\u3002" },
+        limit: { type: "integer", minimum: 1, maximum: 200, description: "list\uFF1A\u6BCF\u9875\u6761\u6570\uFF0C\u9ED8\u8BA4 50\uFF0C\u6700\u5927 200\u3002" },
+        offset: { type: "integer", minimum: 0, description: "list\uFF1A\u5206\u9875\u504F\u79FB\uFF0C\u9ED8\u8BA4 0\uFF1B\u7528\u8FD4\u56DE\u7684 next_offset \u7FFB\u9875\u3002" },
+        cursor: { type: "string", description: "search\uFF1ADSH \u5168\u6587\u641C\u7D22\u7684\u4E0A\u4E00\u9875 next_cursor\u3002" },
+        title: { type: "string", description: "create/fork/rename\uFF1A\u4F1A\u8BDD\u6807\u9898\uFF08rename \u5FC5\u586B\uFF0C\u957F\u5EA6\u2264200\uFF09\uFF1Bfork \u7701\u7565\u65F6\u6309\u6E90\u6807\u9898 (1) \u9012\u589E\u3002" },
         at_seq: { type: "integer", minimum: 0, description: "fork\uFF1A\u53EF\u9009\uFF0C\u6E90\u4F1A\u8BDD\u67D0\u4E2A\u4E8B\u4EF6\u7684 seq\uFF08\u542B\u8FB9\u754C\uFF09\u3002\u7701\u7565\u65F6\u53D6\u6700\u8FD1\u5DF2\u5B8C\u6210\u8F6E\u6B21\uFF1B\u5206\u53C9\u53EF\u542B\u6B63\u5728\u8FDB\u884C\u7684\u8F6E\u6B21\uFF08\u5BBF\u4E3B\u4F1A\u8865 closers\uFF09\u3002" },
         mode: { type: "string", description: "create\uFF1ADSH \u7684 agent preset / \u6A21\u5F0F id\uFF1BClaude \u65E0\u72EC\u7ACB\u540C\u4E49 mode\u3002" },
         permission: { type: "string", description: "create\uFF1A\u6267\u884C\u6743\u9650\uFF08DSH preset \u540D\u6216 Claude permissionMode\uFF09\u3002\u7701\u7565\u65F6\u4F7F\u7528\u7528\u6237\u5728\u63D2\u4EF6\u8BBE\u7F6E\u4E2D\u9009\u62E9\u7684\u9ED8\u8BA4\u521B\u5EFA\u6743\u9650\uFF08\u9ED8\u8BA4 full\uFF1ADSH danger-full-access / Claude bypassPermissions\uFF1Bworkspace\u2192workspace-write/acceptEdits\uFF0Creadonly\u2192read-only/plan\uFF09\u3002\u663E\u5F0F\u503C\u53EF\u4F4E\u4E8E\u6216\u540C\u4E8E\u8FD9\u7C7B\u8BBE\u7F6E\u7684\u4FDD\u5B88\u4E0A\u9650\uFF0C\u8D85\u8FC7\u4F1A needs_user\uFF1B\u53EA\u770B\u8BE5\u8BBE\u7F6E\u4E0A\u9650\uFF0C\u4E0D\u6BD4\u8F83\u7BA1\u7406\u8005\u81EA\u5DF1\u7684\u6743\u9650\u3002" },
@@ -2762,8 +2960,25 @@ function apply(ctx) {
       }
     }
   };
+  const sessionWorkspaces = {
+    name: "session_workspaces",
+    description: "\u53EA\u8BFB\u76EE\u5F55\uFF08\u8054\u7EDC\u6863\u5373\u53EF\uFF09\uFF1A\u4E00\u6B21\u5217\u51FA DSH \u6CE8\u518C\u5DE5\u4F5C\u533A\uFF08\u542B\u7A7A\u5DE5\u4F5C\u533A\uFF09\u548C Claude Code cwd \u5206\u7EC4\uFF0C\u4EE5\u53CA\u5404\u533A\u7684\u5168\u90E8\u4E3B\u4F1A\u8BDD\uFF08\u6807\u9898\u3001workspace_id\u3001\u5728\u7EBF/\u8FD0\u884C/\u5F52\u6863/access\uFF09\u3002\u7B49\u4EF7\u4E8E session_manage action=list_workspaces\u3002",
+    parameters: { type: "object", properties: {}, additionalProperties: false },
+    output: outputShape,
+    execute: async (args, exec) => {
+      try {
+        const auth = await authorized(exec, "contact");
+        if (auth.error) return lossless(auth.error);
+        return lossless(await manageListWorkspaces(args, auth));
+      } catch (error) {
+        logWarn("session-manager: session_workspaces \u5931\u8D25", error);
+        return lossless(fail(errorText(error)));
+      }
+    }
+  };
   toolMap.set(sessionTask.name, sessionTask);
   toolMap.set(sessionManage.name, sessionManage);
+  toolMap.set(sessionWorkspaces.name, sessionWorkspaces);
   const registry = {
     get(toolNameArg, scope) {
       if (scope === void 0) return toolMap.get(toolNameArg);

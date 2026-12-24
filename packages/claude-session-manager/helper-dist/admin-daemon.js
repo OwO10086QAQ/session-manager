@@ -37196,6 +37196,7 @@ async function list() {
       live: live.has(sid),
       running: Boolean(st2?.busy),
       archived: Boolean(info.archived),
+      lastModified: info.lastModified,
       managed_by_plugin: Boolean(st2),
       ...owners.length ? { occupied_by: ownerInfo(owners) } : {},
       ...aliases.length > 1 ? { title_aliases: aliases } : {}

@@ -257,10 +257,15 @@ test('默认零工具；用户授予联络/管理后热显形，撤回后立即�
   await h.ledger.grantByUser('dsh:a', 'contact')
   await until(() => !!h.tool(h.a, 'session_task'), '联络工具出现')
   assert.equal(h.tool(h.a, 'session_manage'), undefined)
+  assert.equal(h.tool(h.a, 'session_workspaces') !== undefined, true, 'contact 也可见只读目录')
+  const contactDir = await h.invoke(h.a, 'session_workspaces', {})
+  assert.equal(contactDir.status, 'completed')
+  assert.ok(Array.isArray(contactDir.workspaces))
+  assert.deepEqual(h.registry.getAll(h.a).map(x => x.name).sort(), ['session_task', 'session_workspaces'])
   assert.deepEqual(h.registry.getAll(h.b), [])
   await h.ledger.grantByUser('dsh:a', 'manage')
   await until(() => !!h.tool(h.a, 'session_manage'), '管理工具出现')
-  assert.deepEqual(h.registry.getAll(h.a).map(x => x.name).sort(), ['session_manage', 'session_task'])
+  assert.deepEqual(h.registry.getAll(h.a).map(x => x.name).sort(), ['session_manage', 'session_task', 'session_workspaces'])
   await h.ledger.revokeByUser({ target: 'dsh:a' })
   // 不等 1 秒同步：旧工具定义直接调用也必须在入口被拒。
   const stale = h.registry.get('session_task', h.a)
@@ -352,7 +357,7 @@ test('expect_reply=false 投递即 delivered；管理动作可转授、按来源
   const revoked = await h.invoke(h.a, 'session_manage', { action: 'revoke', to: 'dsh:d' })
   assert.equal(revoked.status, 'completed')
   await until(() => h.registry.getAll(d).length === 0, '丁的工具被隐藏')
-  await until(() => h.registry.getAll(h.b).length === 2, '乙仍有自己的管理授权')
+  await until(() => h.registry.getAll(h.b).length === 3, '乙仍有自己的管理授权')
 
   // 超时后停掉目标当前轮：状态 stopped，并给 A 一次回执。
   process.env.DSH_SESSION_MANAGER_WAIT_MS = '20'
@@ -979,4 +984,108 @@ test('list_workspaces：按注册工作区分组且含空工作区；未归属�
   assert.equal(out.unassigned_sessions[0].workspace_id, '')
   const normal = await h.invoke(h.a, 'session_manage', { action: 'list' })
   assert.equal(normal.sessions.find(s => s.id === 'dsh:a').workspace_id, 'ws-a')
+})
+
+test('session_manage rename：改 DSH 标题并保留当前档位前缀，参数校验', async t => {
+  const h = await harness()
+  t.after(() => h.cleanup())
+  await h.ledger.grantByUser('dsh:a', 'manage')
+  await until(() => !!h.tool(h.a, 'session_manage'), '管理工具')
+  const r = await h.invoke(h.a, 'session_manage', { action: 'rename', to: 'dsh:b', title: ' 新名字 ' })
+  assert.equal(r.status, 'completed')
+  assert.equal(r.title, '新名字')
+  assert.equal(h.titles.get('b'), '新名字')
+  await h.ledger.grantByUser('dsh:b', 'contact')
+  await until(() => String(h.titles.get('b') || '').startsWith('C · '), 'b 档位标题前缀', 4000)
+  const r2 = await h.invoke(h.a, 'session_manage', { action: 'rename', to: 'dsh:b', title: 'C · 新名字2' })
+  assert.equal(r2.status, 'completed')
+  assert.equal(r2.title, 'C · 新名字2')
+  assert.equal(h.titles.get('b'), 'C · 新名字2')
+  const miss = await h.invoke(h.a, 'session_manage', { action: 'rename', to: 'dsh:b' })
+  assert.equal(miss.status, 'failed')
+  const long = await h.invoke(h.a, 'session_manage', { action: 'rename', to: 'dsh:b', title: 'x'.repeat(201) })
+  assert.equal(long.status, 'failed')
+})
+
+test('list 分页与 last_activity_at：limit/offset/next_offset，DSH prompt time 映射', async t => {
+  const h = await harness()
+  t.after(() => h.cleanup())
+  await h.ledger.grantByUser('dsh:a', 'manage')
+  await until(() => !!h.tool(h.a, 'session_manage'), '管理工具')
+  h.addAgent('c', { title: '丙', cwd: '/work/a' })
+  h.addAgent('d', { title: '丁', cwd: '/work/a' })
+  h.sessionQuery.getListMetadata = session => ({ blank: false, lastPromptAt: session.id === 'a' ? 111 : 222 })
+  const p1 = await h.invoke(h.a, 'session_manage', { action: 'list', limit: 2 })
+  assert.equal(p1.sessions.length, 2)
+  assert.equal(p1.total, 4)
+  assert.equal(p1.limit, 2)
+  assert.equal(p1.offset, 0)
+  assert.equal(p1.next_offset, 2)
+  assert.equal(p1.truncated, true)
+  assert.equal(p1.sessions[0].id, 'dsh:a')
+  assert.equal(p1.sessions[0].last_activity_at, 111)
+  const p2 = await h.invoke(h.a, 'session_manage', { action: 'list', limit: 2, offset: 2 })
+  assert.equal(p2.sessions.length, 2)
+  assert.equal(p2.next_offset, undefined)
+  assert.equal(p2.truncated, undefined)
+  const bad = await h.invoke(h.a, 'session_manage', { action: 'list', limit: 0 })
+  assert.equal(bad.status, 'failed')
+  const st = await h.invoke(h.a, 'session_manage', { action: 'status', to: 'dsh:b' })
+  assert.equal(st.session.last_activity_at, 222)
+})
+
+test('session_manage search：DSH 全文 snippet/cursor + Claude metadata fallback，空 query 拒绝', async t => {
+  const h = await harness()
+  t.after(() => h.cleanup())
+  await h.ledger.grantByUser('dsh:a', 'manage')
+  await until(() => !!h.tool(h.a, 'session_manage'), '管理工具')
+  await publishPresence({ runtime: 'claude', id: 'claude:cs1', rawId: 'cs1', title: '关于话题甲', cwd: '/work/cs', live: true }, process.env)
+  let got
+  h.sessionQuery.searchSessions = async req => {
+    got = req
+    return { items: [{ header: { id: 'b' }, bestMatch: { snippet: '这是关于 话题甲 的片段', time: 1234, seq: 9 } }], nextCursor: 'cur-2' }
+  }
+  const out = await h.invoke(h.a, 'session_manage', { action: 'search', query: '话题甲', limit: 5 })
+  assert.equal(out.status, 'completed')
+  assert.equal(got.query, '话题甲')
+  assert.equal(got.limit, 5)
+  assert.equal(out.next_cursor, 'cur-2')
+  const dsh = out.results.find(r => r.id === 'dsh:b')
+  assert.ok(dsh)
+  assert.equal(dsh.match_type, 'content')
+  assert.match(dsh.snippet, /话题甲/)
+  assert.equal(dsh.match_time, 1234)
+  assert.equal(dsh.match_seq, 9)
+  const claude = out.results.find(r => r.id === 'claude:cs1')
+  assert.ok(claude)
+  assert.equal(claude.match_type, 'metadata')
+  assert.ok(claude.snippet.includes('话题甲'))
+  const onlyDsh = await h.invoke(h.a, 'session_manage', { action: 'search', query: '话题甲', runtime: 'dsh' })
+  assert.equal(onlyDsh.results.some(r => r.runtime === 'claude'), false)
+  const empty = await h.invoke(h.a, 'session_manage', { action: 'search', query: '   ' })
+  assert.equal(empty.status, 'failed')
+})
+
+test('search fallback：session-query 索引被禁用时扫描 readSession 事件，带 snippet/time/seq', async t => {
+  const h = await harness()
+  t.after(() => h.cleanup())
+  await h.ledger.grantByUser('dsh:a', 'manage')
+  await until(() => !!h.tool(h.a, 'session_manage'), '管理工具')
+  h.sessionQuery.searchSessions = async () => { throw new Error('session search is disabled: this deployment configures the session-query index with openAt "never"') }
+  h.sessionQuery.readSession = async id => id === 'b'
+    ? { events: [
+        { type: 'user/message', seq: 2, time: 100, data: { message: { content: [{ type: 'text', text: '无关的话' }] } } },
+        { type: 'assistant/message', seq: 3, time: 999, data: { message: { content: [{ type: 'text', text: '这是 话题乙 的回答' }] } } },
+      ] }
+    : { events: [] }
+  const out = await h.invoke(h.a, 'session_manage', { action: 'search', query: '话题乙' })
+  assert.equal(out.status, 'completed')
+  assert.equal(out.search_mode, 'scan')
+  assert.equal(out.next_cursor, null)
+  const hit = out.results.find(r => r.id === 'dsh:b')
+  assert.ok(hit)
+  assert.equal(hit.match_type, 'content')
+  assert.equal(hit.match_seq, 3)
+  assert.equal(hit.match_time, 999)
+  assert.ok(hit.snippet.includes('话题乙'))
 })

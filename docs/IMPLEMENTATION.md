@@ -12,13 +12,13 @@
 
 ## 自动化回归
 
-最后运行：`npm run build`（5 个 bundle + 3 个 Claude helper bundle）→ `npm test`（**52 条通过**）→ `npm run test:claude`（**10 条通过**）→ `claude plugin validate packages/claude-session-manager`（通过，仅缺可选 icon 警告）→ `git diff --check`。
+最后运行：`npm run build`（5 个 bundle + 3 个 Claude helper bundle）→ `npm test`（**56 条通过**）→ `npm run test:claude`（**10 条通过**）→ `claude plugin validate packages/claude-session-manager`（通过，仅缺可选 icon 警告）→ `git diff --check`。
 
 | 文件 | 覆盖 |
 |---|---|
 | `packages/core/test/ledger.test.js` | 10 条：默认无权限、升级/重复授权、转授上限、自授拒绝、断链、用户逐条/全部/按来源收回、账本无聊天正文 |
 | `packages/dsh-session-manager/test/client.test.js` | 2 条：浏览器模块加载、双语文案/插槽注册和字典 key 完整性 |
-| `packages/dsh-session-manager/test/plugin.test.js` | 17 条：默认零工具→热显形→撤回；重名不发送；超时 accepted + 一次回执；expect_reply=false；DSH 创建选项与停止/归档；跨宿主邮箱；Claude 管理者经邮箱路由 DSH 管理（实时重验、用户设置上限、access 不越级、首条请求回执、收回后拒绝）；同源用户 access API；用户默认创建权限设置接口（默认 full、切换三档、校验非法值）；授权快照只查授权来源标题、改档校验不枚举全部会话；给未注册的绝对目录自动新建 DSH 工作区并建会话，未知名字不误建；回执 receiptSentAt 去重与同轮多请求合并；stale live 以真实 agent registry 为准、清理孤儿 presence 后无需重启即可 delete；session_manage fork 的分叉、标题递增、at_seq、Claude 拒绝；settleStoppedRequests 的 stop 后残余请求结算；list_workspaces 的空工作区/未归属/归档/workspace_id 分组 |
+| `packages/dsh-session-manager/test/plugin.test.js` | 20 条：默认零工具→热显形→撤回；重名不发送；超时 accepted + 一次回执；expect_reply=false；DSH 创建选项与停止/归档；跨宿主邮箱；Claude 管理者经邮箱路由 DSH 管理（实时重验、用户设置上限、access 不越级、首条请求回执、收回后拒绝）；同源用户 access API；用户默认创建权限设置接口（默认 full、切换三档、校验非法值）；授权快照只查授权来源标题、改档校验不枚举全部会话；给未注册的绝对目录自动新建 DSH 工作区并建会话，未知名字不误建；回执 receiptSentAt 去重与同轮多请求合并；stale live 以真实 agent registry 为准、清理孤儿 presence 后无需重启即可 delete；session_manage fork 的分叉、标题递增、at_seq、Claude 拒绝；settleStoppedRequests 的 stop 后残余请求结算；list_workspaces 的空工作区/未归属/归档/workspace_id 分组；rename 标题（保留档位前缀）；list 分页+last_activity_at；search（DSH 全文 + 禁用索引时 readSession 扫描 + Claude metadata）；contact 只读 session_workspaces 在现有可见性用例断言 |
 | `packages/core/test/access-marks.test.js` | 2 条：管理/联络标题前缀可加、可换档、可剥掉且不重复；只剥开头，不动名字里的同字 |
 | `packages/dsh-team-autonomy/test/team-autonomy.test.js` | 3 条：根可自决、子不可见不可调、省略 enabled 只读状态 |
 | `packages/claude-session-manager/tests/manager.test.ts` | 10 条（新增 fromTitle 用真实 Claude 标题而非 /reload-plugins 命令文本）：offer 按授权；恢复后首次提供带 `breakPromptCache`；同宿主 send 与自发 `prompt.submit`；Claude 管理者 list/create 与首条回执；Claude/DSH 生命周期路由且不透传宿主附加字段；默认权限来自插件设置、显式不得高于用户上限、access 默认 none 且不越级；delete 调 admin.delete 后撤授权且不能删自己；同轮多个 Claude 请求合并一条回执且 receiptSentAt 已有则跳过 |
@@ -152,7 +152,7 @@
 
 **验证**：
 
-- `npm run build` 生成 5 个原有 bundle + `helper-dist/{rpc,admin-daemon,session-access}.js` → `npm test` **52 条通过** → `npm run test:claude` **10 条通过** → `claude plugin validate packages/claude-session-manager` 通过（仅缺可选 icon 警告）→ `git diff --check`。
+- `npm run build` 生成 5 个原有 bundle + `helper-dist/{rpc,admin-daemon,session-access}.js` → `npm test` **56 条通过** → `npm run test:claude` **10 条通过** → `claude plugin validate packages/claude-session-manager` 通过（仅缺可选 icon 警告）→ `git diff --check`。
 - 真机：装好用户级插件后用 `claude -p --no-session-persistence --debug-file …` 在临时账本下运行；debug 明确 `hooks module session-manager@session-manager-local loaded (worker, tier user)`，并在临时 `presence/claude/` 写出心跳。额外加 `--plugin-dir` 时宿主提示 “Plugin session-manager from --plugin-dir overrides installed version”，不会重复加载。
 - 真机：临时账本 `admin.create` 创建 `sm-bundle-audit`，stop → release → 把插件目录拷贝到 `/tmp`（不带 `node_modules`）后调用 bundled `admin.resume`：修复前报 `Native CLI binary for darwin-arm64 not found`；加 `pathToClaudeCodeExecutable` 后返回 `resumed:true`。验证完成已 `admin.delete` 该临时会话、杀掉临时 daemon 并删除临时目录；未动 9989 会话与其他用户现场。
 - 边界：用户级安装只对新启动/恢复的 Claude 进程生效，不能热挂到已开的终端；`/sess` 心跳判断是 90 秒窗口，极少数插件被卡住但尚未退出的会话可能仍报未加载（只是提示，不改变授权）；`pathToClaudeCodeExecutable` 通过 `which claude` 查找（POSIX），Windows 未验证；bundle 体积随 SDK 增大。
@@ -162,14 +162,14 @@
 - 用户反馈测试消息“好像在排队，要不把排队改成插话”。按 DSH `dsh-agent` README：`followup()` 排 next-turn；`steer()` 提交 next-step input 并唤醒。Claude Code `prompt.submit` 类型：`wait` 缺省或 true 是等空闲，`wait:false` 会 “enters the running turn … at next step”。
 - 改法：DSH `deliverRequest` 与 `drainDshMailbox` 的请求投递由 `targetAgent.followup(relay)` 改 `targetAgent.steer(relay)`（2 处）；Claude 插件 `processMailbox` 的 request/self `host.promptSubmit({ text, asUser:true })` 加 `wait:false`。**回执路径（DSH deliverReceiptEntries / drain receipt 与 Claude 的 receipt promptSubmit）保持 followup/默认 wait，没有改。**
 - 边界：Claude→Claude 走官方 `host.send`（`SessionSendArgs` 只有 to/text），没有 wait/steer 参数，仍排队；DSH→Claude 的 self 路径和 DSH→DSH 请求都已是插话。steer 不会强杀正在进行的工具调用，只在下一个 step 合入。
-- 测试（Node 52 / Claude 10）：harness agent 加 `steer()` 记 `steered` 并同步进 `followups`；‘唯一标题’用例断言请求 `h.b.steered.length===1`、回执 `h.a.steered.length===0`；Claude 自投递用例断言 `submitted[0].wait === false`。原有测试全部通过。
+- 测试（Node 56 / Claude 10）：harness agent 加 `steer()` 记 `steered` 并同步进 `followups`；‘唯一标题’用例断言请求 `h.b.steered.length===1`、回执 `h.a.steered.length===0`；Claude 自投递用例断言 `submitted[0].wait === false`。原有测试全部通过。
 
 ### Claude 后台主会话 stop 后请求卡 accepted（2026-12-24 巡检，已修）
 
 - 巡检：`session_manage create runtime=claude` 新建临时 Claude，发 sleep30 请求；`status.running` 后 `session_manage stop` → `stopped:true, settled:true`，1s 后 running false，但 ledger 请求仍 accepted；随后 resume 该会话仍 accepted，永不结算。
 - 根因：DSH `manageStop` 的 Claude 分支在 `admin.stop` 后只 4s 轮询等待，不处理 leftover active 请求。Claude 后台主会话 stop 会杀进程，Claude 插件没机会跑 `settleTurn`（aborted→stopped），所以 pending 请求永不写 stopped。
 - 修：抽出可导出的 `settleStoppedRequests(targetId, requests, { ledger, waiters, deliverReceiptEntries })`；DSH 分支原逻辑改用它；Claude 分支在等待后把 leftover active 请求结算 stopped（写 finishedAt/reason；host waiter 则写 receiptSentAt 并 resolve；否则发 stopped 回执），返回加 `stopped_requests`。
-- 验证：reload DSH 后在仍 accepted 的临时 Claude 再 stop → `stopped_requests:1`；ledger `req-1a82d92a…` accepted→stopped（reason 目标当前轮被停止，receiptSentAt 写入），`pending_requests:0`、running false；delete 成功（revoked_grants 0）。Node 52（新增 settleStoppedRequests 单测）/ Claude 10 全过。
+- 验证：reload DSH 后在仍 accepted 的临时 Claude 再 stop → `stopped_requests:1`；ledger `req-1a82d92a…` accepted→stopped（reason 目标当前轮被停止，receiptSentAt 写入），`pending_requests:0`、running false；delete 成功（revoked_grants 0）。Node 56（新增 settleStoppedRequests 单测）/ Claude 10 全过。
 
 ### `session_manage list_workspaces`（2026-12-24 用户反馈）
 
@@ -178,8 +178,17 @@
 - `publicSession` 增 `workspace_id`（普通 list 也可见）。每区 sessions 按 `sessionQuery.listSessions()` 的最近优先顺序（DSH 未暴露绝对活动时间，返回 ordering 明示）；含 archived 会话并带 archived 标记，不做 50 条截断。
 - Claude 侧 `manageSchema.action` 加 `list_workspaces`，`manageHandler` 见该 action 直接 `manageOnDsh(e)` → `relay.manage` → DSH 的 manageHandler（同一条 manage 权限校验），所以 Claude 管理者的 list_workspaces 用的也是同一份 DSH 工作区+Claude cwd 数据。
 - 已知限制：contact 档只有 `session_task`，仍看不到 session_manage / list_workspaces（可用 `/sess m` 升 manage；如要 contact 只读入口需另加工具/权限面）。
-- 测试（Node 52 / Claude 10）：新增 `list_workspaces` 端到端用例，新建空工作区、游离 cwd 会话、归档一个会话，断言 3 个 DSH 工作区、空区仍在、unassigned 单列、workspace_id/archived/access 正确；并加一条 Claude presence 会话断言 claude_workspaces 按 cwd 分组、total_claude_workspaces/total_sessions 正确。
+- 测试（Node 56 / Claude 10）：新增 `list_workspaces` 端到端用例，新建空工作区、游离 cwd 会话、归档一个会话，断言 3 个 DSH 工作区、空区仍在、unassigned 单列、workspace_id/archived/access 正确；并加一条 Claude presence 会话断言 claude_workspaces 按 cwd 分组、total_claude_workspaces/total_sessions 正确。
 - **实测**：写完并 `npm run build` 后曾遇到 `plugin_manager set_plugin` 失败（`HMR transactions cannot be nested`，旧插件仍 active；本会话/subagent/另一个 DSH 会话都试过，仍失败）；稍后再次 `set_plugin enable` 成功（`application: applied`），真机 `list_workspaces` 返回 `total_workspaces=4, total_claude_workspaces=15, total_sessions=80, unassigned_sessions=11`；DSH 四区为 AI 空间/DeepSeek/Obsidian Plugins/iSunshine（会话数 10/10/8/9，共 37），Claude 15 个 cwd 分组共 32 个会话，11 个 DSH 会话不在注册工作区。一次调用即可拿到 DSH 工作区 + Claude cwd 分组的全量（主会话）。
+
+### 常用功能补齐：rename / contact 只读目录 / 分页+活动时间 / 搜索（2026-12-25）
+
+- **rename**：DSH `session_manage action=rename {to, workspace?, title}`（manage）。resolve 目标后用 `titleWithAccessMark(stripAccessTitleMark(title), 目标当前档位)` 保留 `M · / C · ` 前缀，再调 DSH `sessionController.rename` 或 Claude `admin.renameTitle`；返回 completed/to/title/previous_title。title 长度 ≤200，缺 title 返回 failed。Claude 的 `manageSchema` enum 加 rename，`manageHandler` 直接 `manageOnDsh`，走 DSH 同一实现。
+- **contact 只读目录**：DSH 新工具 `session_workspaces`（无参数，contact/manage 都可见），`authorized(exec,'contact')` 后调用 `manageListWorkspaces`；仍返回 `your_access`。`manageHandler` 按 action 选等级：`list_workspaces` 允许 contact，其它 action 仍要 manage；`handleRemoteManagerAction` 对 remote 的 contact 也只放行 `list_workspaces`。Claude 注册 `session_workspaces`（NEEDED=contact），tool.call 用 `manageOnDsh({action:'list_workspaces'}, auth)` → relay.manage → DSH。test 断言 contact 可见并成功调用（DSH）及 Claude offer/relay。
+- **分页 + last_activity_at**：DSH `list` 接受 `limit`（1–200，默认 50）/`offset`（默认 0），返回 `offset/limit/next_offset`，`truncated` 当还有下一页；`total` 为过滤后的总数。`manageList` 对当前页、`manageListWorkspaces` 对全部会话、`status.session` 计算 `last_activity_at`：DSH 用 `sessionQuery.getListMetadata(agent.session).lastPromptAt`（live），cold 用 `observeSession(..., {projectionMode:'all'}).projections.values.sessionListMetadata.lastPromptAt`；Claude 用 SDK listSessions 的 `lastModified`（`admin-daemon.list` 字段 → `getMainRecords` 的 `...row` 透传）。值可为 null（空会话）。Claude `session_manage list` 同步支持 limit/offset。
+- **search**：DSH `session_manage action=search {query, runtime?, workspace?, limit?, cursor?}`（默认 limit 20，1–100）。优先 `sessionQuery.searchSessions({query, limit, cursor})`，按 `hit.header.id` 找 main record，返回 `snippet / match_type:'content' / match_time / match_seq / next_cursor`；若错误含 `session search is disabled`（本机部署 session-query 索引 `openAt:"never"`）则 fallback：对 DSH main record 逐个 `sessionQuery.readSession(rawId).events` 反向扫描 user/assistant 文本（`eventSearchText`），返回 snippet/seq/time，`search_mode:'scan'`、`next_cursor:null`（约 3.7s/80 sessions）。Claude 无官方全文 API，用 title/title_aliases 做 metadata 匹配（`match_type:'metadata'`），note 说明。Claude 管理者 search 经 relay 到 DSH。
+- 真机：reload 后 `session_workspaces` 返回 4/15/80；`list limit:3` 返回 3 条/next_offset 3，`last_activity_at` 存在；`search "工作区"` 在索引禁用下 fallback 成功（3.66s，snippet+seq）。admin-daemon 复用了旧进程；当时 managed_by_plugin=0，SIGTERM 安全重启后 Claude 的 `last_activity_at`（lastModified）出现。
+- 测试：Node **56**（新增 rename、list 分页+活动时间、search 索引 mock、search disabled fallback；contact session_workspaces 断言加在现有 visibility 用例）/ Claude **10**；`claude plugin validate` 通过（仅可选 icon 警告）、`git diff --check` 通过。
 
 ## 与 v0.3 设计相比的边界 / 未兑现
 

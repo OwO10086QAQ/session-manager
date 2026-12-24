@@ -2,6 +2,7 @@ import { expect, mock, test } from 'claude-code/testing'
 
 const TASK_FULL = 'mcp__session-manager__session_task'
 const MANAGE_FULL = 'mcp__session-manager__session_manage'
+const WORKSPACES_FULL = 'mcp__session-manager__session_workspaces'
 
 // claude plugin test turns test files into hooks modules: no Node imports.
 // This in-memory double answers the helper's JSON-RPC calls so the tests can
@@ -179,9 +180,14 @@ test('授权前两个工具都不向主会话提供，用户授予联络后才�
   const clock = await startHost($, on, { backend })
   expect(await $.tool.offer({ tool: TASK_FULL, for: 'list' })).toEqual({ isOffered: false, breakPromptCache: true })
   expect(await $.tool.offer({ tool: MANAGE_FULL, for: 'list' })).toEqual({ isOffered: false, breakPromptCache: true })
+  expect(await $.tool.offer({ tool: WORKSPACES_FULL, for: 'list' })).toEqual({ isOffered: false, breakPromptCache: true })
   backend.grantUser('claude:c1', 'contact')
   expect(await $.tool.offer({ tool: TASK_FULL, for: 'list' })).toMatchObject({ isOffered: true })
   expect(await $.tool.offer({ tool: MANAGE_FULL, for: 'list' })).toMatchObject({ isOffered: false })
+  expect(await $.tool.offer({ tool: WORKSPACES_FULL, for: 'list' })).toMatchObject({ isOffered: true })
+  const dir = JSON.parse((await $.tool.call({ tool: WORKSPACES_FULL })).result)
+  expect(dir.status).toBe('completed')
+  expect(backend.relayCalls.at(-1)?.args?.action).toBe('list_workspaces')
   await clock.advance(1200)
 })
 
@@ -271,6 +277,15 @@ test('Claude 管理者：list 合并离线官方索引；create 遵循共享权�
   const listed = JSON.parse((await $.tool.call({ tool: MANAGE_FULL, action: 'list', runtime: 'claude' })).result)
   expect(listed.status).toBe('completed')
   if (!listed.sessions.some(s => s.id === 'claude:old' && s.live === false)) throw new Error('LIST_DEBUG ' + JSON.stringify(listed).slice(0, 3000))
+
+  const page1 = JSON.parse((await $.tool.call({ tool: MANAGE_FULL, action: 'list', runtime: 'claude', limit: 1 })).result)
+  expect(page1.sessions.length).toBe(1)
+  expect(page1.total).toBe(listed.total)
+  expect(page1.limit).toBe(1)
+  expect(page1.offset).toBe(0)
+  if (listed.total > 1) expect(page1.next_offset).toBe(1)
+  const pageBad = JSON.parse((await $.tool.call({ tool: MANAGE_FULL, action: 'list', limit: 0 })).result)
+  expect(pageBad.status).toBe('failed')
 
   // 默认设置是 full：省略 permission 就用设置，不需要 agent 间追问或比较谁当前权限更高。
   const defaultFull = JSON.parse((await $.tool.call({ tool: MANAGE_FULL, action: 'create', workspace: '/work/c1',
