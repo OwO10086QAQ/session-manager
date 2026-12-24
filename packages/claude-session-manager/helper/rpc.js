@@ -104,6 +104,7 @@ async function dispatch(method, a) {
     case 'ledger.updateRequest': return { value: await ledger.updateRequest(a.id, a.patch, a.options || {}) }
     case 'ledger.grantBySession': return { value: await ledger.grantBySession(a.input) }
     case 'ledger.revokeBySession': return { value: await ledger.revokeBySession(a.input) }
+    case 'ledger.revokeAllByUser': return { value: await ledger.revokeAllByUser({ target: a.target }) }
     case 'ledger.grantByUser': return { value: await ledger.grantByUser(a.target, a.level) }
     case 'ledger.revokeByUser': return { value: await ledger.revokeByUser(a.options || {}) }
     case 'presence.publish': return { value: await publishPresence(a.record) }

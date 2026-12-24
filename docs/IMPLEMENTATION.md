@@ -12,16 +12,16 @@
 
 ## 自动化回归
 
-最后运行：`npm run build`（5 个 bundle）→ `npm test`（**37 条通过**）→ `npm run test:claude`（**7 条通过**）→ `claude plugin validate packages/claude-session-manager`（通过，仅缺可选 icon 警告）→ `git diff --check`。
+最后运行：`npm run build`（5 个 bundle）→ `npm test`（**38 条通过**）→ `npm run test:claude`（**8 条通过**）→ `claude plugin validate packages/claude-session-manager`（通过，仅缺可选 icon 警告）→ `git diff --check`。
 
 | 文件 | 覆盖 |
 |---|---|
 | `packages/core/test/ledger.test.js` | 10 条：默认无权限、升级/重复授权、转授上限、自授拒绝、断链、用户逐条/全部/按来源收回、账本无聊天正文 |
 | `packages/dsh-session-manager/test/client.test.js` | 2 条：浏览器模块加载、双语文案/插槽注册和字典 key 完整性 |
-| `packages/dsh-session-manager/test/plugin.test.js` | 11 条：默认零工具→热显形→撤回；重名不发送；超时 accepted + 一次回执；expect_reply=false；DSH 创建选项与停止/归档；跨宿主邮箱；Claude 管理者经邮箱路由 DSH 管理（实时重验、用户设置上限、access 不越级、首条请求回执、收回后拒绝）；同源用户 access API；用户默认创建权限设置接口（默认 full、切换三档、校验非法值）；授权快照只查授权来源标题、改档校验不枚举全部会话；给未注册的绝对目录自动新建 DSH 工作区并建会话，未知名字不误建 |
+| `packages/dsh-session-manager/test/plugin.test.js` | 12 条：默认零工具→热显形→撤回；重名不发送；超时 accepted + 一次回执；expect_reply=false；DSH 创建选项与停止/归档；跨宿主邮箱；Claude 管理者经邮箱路由 DSH 管理（实时重验、用户设置上限、access 不越级、首条请求回执、收回后拒绝）；同源用户 access API；用户默认创建权限设置接口（默认 full、切换三档、校验非法值）；授权快照只查授权来源标题、改档校验不枚举全部会话；给未注册的绝对目录自动新建 DSH 工作区并建会话，未知名字不误建 |
 | `packages/core/test/access-marks.test.js` | 2 条：管理/联络标题前缀可加、可换档、可剥掉且不重复；只剥开头，不动名字里的同字 |
 | `packages/dsh-team-autonomy/test/team-autonomy.test.js` | 3 条：根可自决、子不可见不可调、省略 enabled 只读状态 |
-| `packages/claude-session-manager/tests/manager.test.ts` | 7 条：offer 按授权；恢复后首次提供带 `breakPromptCache`；同宿主 send 与自发 `prompt.submit`；Claude 管理者 list/create 与首条回执；Claude/DSH 生命周期路由且不透传宿主附加字段；默认权限来自插件设置、显式不得高于用户上限、access 默认 none 且不越级 |
+| `packages/claude-session-manager/tests/manager.test.ts` | 8 条：offer 按授权；恢复后首次提供带 `breakPromptCache`；同宿主 send 与自发 `prompt.submit`；Claude 管理者 list/create 与首条回执；Claude/DSH 生命周期路由且不透传宿主附加字段；默认权限来自插件设置、显式不得高于用户上限、access 默认 none 且不越级；delete 调 admin.delete 后撤授权且不能删自己 |
 | `packages/claude-session-manager/test/claude-sdk-resume.test.js` | 3 条：仅生成 resume 调用/拒绝新会话参数；`sdk-ts` 只进子 claude 环境、argv 为 `--resume`；非法参数在启动前退出 2 |
 | `packages/claude-session-manager/test/session-activity.test.js` | 3 条：Claude 活动索引只认同 sessionId 且 PID 活的记录，孤儿/坏文件不影响；目录不存在返回空、本进程 PID 认作存活；条目读不了时抛错，不能当作无占用放行 |
 | `packages/claude-session-manager/test/background-cli.test.js` | 3 条：后台主会话参数带 --bg/--name/--plugin-dir 与 per-session --settings `{"crossSessionInbound":"accept"}`、不带 --session-id；default 不再传 CLI 不识别的 mode；解析 --bg short id、只认 background 行、busy=working/busy |
@@ -85,7 +85,7 @@
 - **`stop` / `release` / `resume`**：对后台主会话 `stop` 调 `claude stop <short>`，同一 UUID/transcript 保留，live=false；`resume` 用不带 flags 的 `claude --bg --resume <uuid>`，Claude 会沿用该后台会话保存的插件/权限选项并恢复同一 UUID（带 flags 会起副本，已验证并避开）；`release` 停止该后台进程并从 held 移除，之后普通 `/resume` 可接手。已记住的后台 session id 落盘在 `~/.dsh/session-manager/claude-background-sessions.json`，admin daemon 重启后仍走后台恢复（隔离实测：create 后 SIGTERM daemon → 新 daemon `list` 恢复 `managed_by_plugin:true`；等初始化轮结束 `running:false` 后 `release:true`）。SDK 持有会话的旧 stop/release/resume 逻辑保持不动。
 - **真机 E2E（2026-12-24）**：用当前 DSH 会话的 `session_manage create`（workspace `/Volumes/1T/AI 空间`，title 用户级主会话验证，permission bypassPermissions）实际新建 `claude:b775d5f0-ea57-4895-afbb-7eedbd615630`，首条请求 `req-2da15d4e-5f9b-4261-bd1a-8e3564be75d3` completed，回复 `USER_LEVEL_MAIN_OK`，transcript entrypoint 仅 `cli`。随后普通 `claude --resume`（非 wrapper）选择器直接出现 `1. 用户级主会话验证 — … · bg · HEAD · 208.7KB`。`session_manage stop` → live=false/managed=true；`session_manage resume` → resumed=true（同 UUID）；`session_task` 再发一条 → completed、回复 `USER_LEVEL_RESUME_OK`；`session_manage release` → released=true，普通 `/resume` 仍可见（219.5KB）。
 - **顺手修**：`admin.list` 增加 `occupied_by`（来自 Claude `sessions/<pid>.json` 且 PID 活）但不把无插件心跳的普通终端标为 live/可投递；`title_aliases` 保留 customTitle/summary/firstPrompt，DSH/Claude 的 `resolveTarget` 都按其匹配。真机：用户终端里的「你好」显示 `live:false` 且 `occupied_by:[{pid:21064,entrypoint:'cli',...}]`；摘要被跨会话请求改写后，`session_manage status to:'你好'` 仍唯一命中 `claude:9989b0a1-…`（标题字段仍显示当前摘要，原始 firstPrompt 可搜）。Workspace 未信任错误映射成 `needs_user`，提示用户先接受 Claude Code trust。
-- **仍要记住的边界**：`claude --bg` 当前是 Claude Code 2.1.x 的官方后台会话入口，但 UI 的 `bg` 标记/agents JSON 字段可能随升级变；首条初始化句会出现在 transcript（让 plugin 加载所需）；要求已有 Workspace trust；`--bg --resume` 若带 flags 会产生副本（我们只对已知 bg 会话发不带 flags 的恢复）；本次没有开放 delete。
+- **仍要记住的边界**：`claude --bg` 当前是 Claude Code 2.1.x 的官方后台会话入口，但 UI 的 `bg` 标记/agents JSON 字段可能随升级变；首条初始化句会出现在 transcript（让 plugin 加载所需）；要求已有 Workspace trust；`--bg --resume` 若带 flags 会产生副本（我们只对已知 bg 会话发不带 flags 的恢复）。
 ### 标题前缀、`/sess` 与设置页精简（2026-12-24 追加）
 
 - **标题标记**：`packages/core/src/access-marks.js` 是唯一纯函数（`titleWithAccessMark`/`stripAccessTitleMark`）：管理前缀 `M · `、联络前缀 `C · `（无 emoji，和 DSH 蓝色界面不冲突，也不再用“护盾”暗示安全）；可换档、剥掉、不重复叠加。旧 emoji 前缀（`🛡️ 管理｜` / `💬 联络｜`）也会在同步时剥掉迁移，避免双重标记；只是显示，不参与授权判断。DSH 的 `syncAll` 对比上次 `ledger.levels()`：档位变化只对该 target 读一个标题并改名（DSH 走 `ctx.sessionController.rename`，Claude 走 admin 的官方 `renameSession`）；首次加载与每 15 秒做全量复查（可重加被手动清掉的前缀）。真机：重载后当前标题从旧 emoji 迁成 `M · 测试能力与跨会话安排工作`；临时 Claude 会话 `/sess c` → `C · /sess c`，`/sess m` → `M · /sess c`，`/sess n` → 无前缀。
@@ -103,15 +103,26 @@
 - **踩坑 3（未改）**：Claude mod 的 fromTitle 来自本会话第一条非跨会话 user 文本，T 的 fromTitle 显示成启动引导语，9989 显示“你好”，不是当前标题；影响提示文案，不影响路由。
 - **清理与边界**：撤销 9989/T1/T 全部授权；T release 后删除 T 与两次 trust 探针的 Claude 会话、`/Volumes/1T/T`、T Claude 项目缓存与 bgKnown 条目；通过 DSH UI 删除 T1 工作区注册（workspace.json 中 id/session 引用消失），删除 T1 的 session 目录、projcache、presence、synapse 快照、read receipt 与 `/Volumes/1T/T1`；9989 已 release 回 live:false/managed:false/access:none。**DSH 没有删除会话的官方 API**：sessionController 无 delete，ctx.agents.get/list 只返回没有 dispose 的裸 Agent；T1 的磁盘数据已删，但当前 DSH 进程的内存里仍暂时有该 live agent（session_manage list/status 可查，presence 重现），需重启 DSH 后才从内存消失（本回合不能中断当前会话去重启验证）。
 
+### D / D1 第二轮：自建目录、自动信任、会话删除与反馈闭环（2026-12-24）
+
+- **不预建目录**：第一次用 `create runtime=claude workspace=/Volumes/1T/D` 被 DSH 的 `resolveClaudeCreateCwd` 的 `stat` 提前拦为「workspace 目录不存在」。现改为只拒绝已存在但不是目录的路径，`ENOENT` 放行给 Claude admin；admin 会 `mkdir -p`、写 `~/.claude.json` 的 `projects[/Volumes/1T/D].hasTrustDialogAccepted=true`，再用 `--bg` 创建 D（`claude:ac45c218…`，access manage，bypassPermissions）。D 目录自动出现、trust 为 true。
+- **crossSessionInbound 第二轮**：D→9989 的第一条 `session_task` 被 9989 的入站策略 held 5 分钟过期——上一轮只给 D 自己加了 `--settings accept`，只保护 D 收信。修复：① `admin.resume` 的 SDK `startup options.settings` 加 `crossSessionInbound: accept`；② 用户级 settings 设为 `accept` 并保留（用户要求不要为安全牺牲便利）。之后重试几秒完成。
+- **Phase A 结果**：D resume 9989（原离线/access none），聊天后 grant contact（9989 标题 `C · …`），9989 发来问候并送达本会话。
+- **Phase B 结果**：D 用 `session_manage create runtime=dsh workspace=/Volumes/1T/D1 title=D1` 自动 mkdir 并建 DSH 工作区/会话（`dsh:session-d533a562…`）。首次 session_task 报 unreachable，马上 list 已 live，重试成功；根因是 tickBridge 每秒才写 DSH presence、create 返回时还没写。修：create/resume 返回前立即 publishPresence（E-smoke 烟测：create 返回文件即存在，delete 返回即消失）。D1 答“1+1 等于 2。”；grant contact（标题 `C · D1`），D1 问候送达。
+- **反馈**：D 给 10 条（主要状态/文案）；D1 答“无，很顺畅”；9989 答“无，唯一小插曲是最早两次发送曾暂扣过期，后来都成功”。根据 D 反馈已改：create/resume 立即 presence；unreachable 加 `retryable:true` + `hint`；grant 回执附“对方现在可用 session_task…” note；`status` 的 accepted 超 60 秒标 `stale:true` + hint；delete 返回前立即 `removePresence('dsh', id)`（此前 Claude 侧 list 会 ghost 一秒）。D 称 `requested` 没有 permission，实际返回里已含 `requested.permission/permission_source`（不改）。未做/未改：resume 带首条 message、标题别名/长标题、回执来源标题美化、被 hold 后立即自动更新状态（只能等过期通知）。
+- **删除真机**：D 用 `session_manage delete` 删除 D1，返回 `status:completed, deleted:true, detached_workspaces:1, revoked_grants:1, session_dirs:1, projcache:true`；随后用 DSH UI「删除工作区」移除 D1 注册（detach≠删工作区）。用同一工具从本会话 delete Claude D，返回 `deleted:true, revoked_grants:1`。最后撤销 9989、release 回 `live:false/managed:false/access:none`，删 /Volumes/1T/D、/Volumes/1T/D1、D 的 Claude 项目缓存和 .claude.json D 条目。
+- **仍存在的边界**：第一轮旧 T1（`dsh:session-62127d7e…`）的磁盘当时已删，但它的活 Agent 在插件重载后丢了 dispose handle；本轮结束时它仍可能在 session_manage list 中显示 `live:true`，新 delete 只能返回 `needs_user`，需重启 DSH 才彻底消失。本轮 D/D1 都已真正删除。
+- **测试**：Node 38 条 + Claude 8 条通过；claude plugin validate 通过。
+
 ## 与 v0.3 设计相比的边界 / 未兑现
 
-1. **删除未开放**：DSH 没有确认可用的官方删除入口；Claude SDK 虽有 `deleteSession`，但不可逆且必须先让用户在宿主确认。两边 `delete` 都明确 `unsupported`，没有删除任何会话 JSONL/索引冒充。归档用官方可逆接口，不再用插件软归档。
+1. **删除已开放**（见 D/D1 轮）：Claude 用 SDK `deleteSession`，DSH 用捕获的 AgentHandle.dispose + detachSession + 删 JSONL/projcache + 立即删 presence。插件加载前就存在的旧活 DSH Agent（未捕获 handle）仍返回 `needs_user`；归档仍用官方可逆接口。
 2. **Claude 侧尚未 user-scope 安装**：只在受控会话以 `claude --plugin-dir ...` 验证（`-p` 也仅作可控测试）。正常启动的 Claude 会话要在启动时加载本插件才会参与标准收发；未加载的普通会话仍可使用 Claude 原生 SendMessage，但不能冒充本插件的标准会话。
 3. **Claude 独立图形入口未做**：有会话内 `/sess [n|c|m]` 用户命令，但没有左右选档的独立图形页；DSH 的模型菜单可改当前会话档位，设置页只剩已授权列表 + 解除授权，不再授权。
 4. **`resume` / 部分 Claude→Claude 生命周期以自动化测试为准**：没有全部做成与 DSH→Claude 等同的真机证据。创建权限采用用户设置作为默认值/上限与保守映射，不是 Claude 模式与 DSH 权限的完全等价（见 README 权限边界）。
 5. **运行状态含义有限**：DSH 目标用真实 agent 状态；Claude 检查官方 SDK 索引/本插件 daemon/后台会话；管理创建的后台主会话 `running` 由 `claude agents --json` 刷新，外部普通终端会话体现为 `occupied_by` 且无插件心跳时 `live:false`，不能派任务。`resume` / `archive` 另查 Claude 活动索引并校验 PID，发现活的外部 owner 就拒绝；检测依赖 Claude Code 当前内部索引，不是跨进程锁，检查与启动间存在极短竞态窗口。
 6. **Claude 工具可见性**：未授权会话由 tool.offer 隐藏，无提示词/工具可见；授权后出现、恢复后首刷、撤销后下一调用拒均有测试/实测。宿主界面里旧工具文字何时消失由 Claude 缓存决定，不能承诺字面即时，也不作为权限边界。
-7. **Claude admin helper** 是本机 Node 子进程 + 本机会话 socket；Claude 进程需要 `node`。它不改用户的全局 Claude 设置；Claude 的 `create` 改用官方后台主会话后，工作区 Workspace trust 由用户先在 Claude Code 接受（未信任返回 `needs_user`），插件不再替用户接受；其它工具审批仍按所选 `permissionMode` 和 Claude 规则执行。
+7. **Claude admin helper** 是本机 Node 子进程 + 本机会话 socket；Claude 进程需要 `node`。对不存在的新目录 create 会自动 mkdir 并写该目录的 `hasTrustDialogAccepted=true`（用户口头授权 manager 开新项目）；其它工具审批仍按所选 `permissionMode` 和 Claude 规则执行。
 
 ## 主要文件
 

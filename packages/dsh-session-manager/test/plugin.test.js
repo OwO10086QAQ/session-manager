@@ -1,8 +1,8 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtemp, rm } from 'node:fs/promises'
+import { mkdir, mkdtemp, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { apply } from '../src/index.js'
 import { Ledger } from '../../core/src/ledger.js'
 import { publishPresence, enqueue, listEnvelopes, readPresence } from '../../core/src/mailbox.js'
@@ -65,13 +65,16 @@ async function harness({ waitMs = 1200, callerPermission = 'workspace-write', de
   process.env.DSH_SESSION_MANAGER_DISABLE_CLAUDE = '1'
   const ledger = new Ledger({ path: ledgerPath })
   const h = {
-    ledger, ledgerPath, agents: new Map(), sessions: new Map(), titles: new Map(),
+    dir, ledger, ledgerPath, agents: new Map(), sessions: new Map(), titles: new Map(),
     sessionMode: new Map(), sessionPermission: new Map(), archived: new Set(),
     workspaces: [{ id: 'ws-a', title: '工作区甲', path: '/work/a', sessionIds: [] }, { id: 'ws-b', title: '工作区乙', path: '/work/b', sessionIds: [] }],
     handlers: new Map(), cleanups: [], registry: null, createCalls: 0, nextId: 1,
     routes: new Map(),
     sessionController: {}, permissionPresets: {}, agentPresets: {}, workspaceRegistry: {}, sessionQuery: {}, agentsService: {},
+    agentLoop: { ownership: { liveAgents: new Set() } },
+    sessionPersistence: { config: { root: join(dir, 'sessions') } },
   }
+  for (const w of h.workspaces || []) w.detachSession = async id => { w.sessionIds = w.sessionIds.filter(x => x !== String(id)) }
   h.webServer = {
     register(route) {
       h.routes.set(route.path, route)
@@ -120,6 +123,7 @@ async function harness({ waitMs = 1200, callerPermission = 'workspace-write', de
       const existing = h.workspaces.find(w => w.path === inputPath)
       if (existing) return existing
       const ws = { id: 'ws-new-' + (h.workspaces.length + 1), title: title || inputPath.split('/').filter(Boolean).pop(), path: inputPath, sessionIds: [] }
+      ws.detachSession = async id => { ws.sessionIds = ws.sessionIds.filter(x => x !== String(id)) }
       h.workspaces.push(ws)
       return ws
     },
@@ -166,6 +170,8 @@ async function harness({ waitMs = 1200, callerPermission = 'workspace-write', de
 
   const ctx = {
     agents: h.agentsService,
+    agentLoop: h.agentLoop,
+    sessionPersistence: h.sessionPersistence,
     tools: { include(registry) { h.registry = registry; return () => {} } },
     sessionQuery: h.sessionQuery,
     sessionController: h.sessionController,
@@ -355,8 +361,6 @@ test('expect_reply=false 投递即 delivered；管理动作可转授、按来源
   assert.equal(restored.status, 'completed')
   assert.ok(!h.archived.has('b'))
 
-  const unsupported = await h.invoke(h.a, 'session_manage', { action: 'delete', to: 'dsh:b' })
-  assert.equal(unsupported.status, 'unsupported')
   const releaseDsh = await h.invoke(h.a, 'session_manage', { action: 'release', to: 'dsh:b' })
   assert.equal(releaseDsh.status, 'unsupported')
   assert.equal(releaseDsh.released, false)
@@ -435,14 +439,19 @@ test('create 可以给未注册的绝对目录新建 DSH 工作区并立刻在�
   t.after(() => h.cleanup())
   await h.ledger.grantByUser('dsh:a', 'manage')
   await until(() => !!h.tool(h.a, 'session_manage'), '管理工具出现')
-  const out = await h.invoke(h.a, 'session_manage', { action: 'create', workspace: '/work/新工作区', title: '新工作区的首会话' })
+  const tempRoot = await mkdtemp(join(tmpdir(), 'dsm-new-ws-'))
+  t.after(() => rm(tempRoot, { recursive: true, force: true }))
+  const newPath = join(tempRoot, '新工作区')
+  await assert.rejects(stat(newPath), '测试前目录应不存在')
+  const out = await h.invoke(h.a, 'session_manage', { action: 'create', workspace: newPath, title: '新工作区的首会话' })
   assert.equal(out.status, 'completed')
   assert.match(out.session_id, /^dsh:new-/)
-  const ws = h.workspaces.find(w => w.path === '/work/新工作区')
+  assert.equal((await stat(newPath)).isDirectory(), true, '绝对目录应由 create 创建')
+  const ws = h.workspaces.find(w => w.path === newPath)
   assert.ok(ws, '绝对目录应被注册成 DSH 工作区')
   assert.equal(ws.title, '新工作区')
   assert.deepEqual(ws.sessionIds, [out.session_id.slice(4)])
-  assert.equal(h.agents.get(out.session_id.slice(4)).session.header.cwd, '/work/新工作区')
+  assert.equal(h.agents.get(out.session_id.slice(4)).session.header.cwd, newPath)
   assert.equal(h.createCalls, 1)
   const countBefore = h.workspaces.length
   const missing = await h.invoke(h.a, 'session_manage', { action: 'create', workspace: '不存在的名字' })
@@ -763,4 +772,43 @@ test('授权快照只查授权来源标题，改档校验也不枚举全部会�
   await until(() => h.titles.get('b') === ACCESS_TITLE_MARKS.manage + '乙目标', '改档后目标标题加上管理标记')
   assert.equal(workspaceLists, 0, '目标标记同步仍然不能枚举全部会话')
   assert.ok(titleReads.every(id => id === 'a' || id === 'b'))
+})
+test('delete：DSH 活会话释放 handle、移出工作区、删存储并撤授权；没有 handle 不假删，不能自删', async t => {
+  const h = await harness()
+  t.after(() => h.cleanup())
+  await h.ledger.grantByUser('dsh:a', 'manage')
+  await h.ledger.grantByUser('dsh:b', 'contact')
+  await until(() => !!h.tool(h.a, 'session_manage'), '管理工具出现')
+  const blocked = await h.invoke(h.a, 'session_manage', { action: 'delete', to: 'dsh:b' })
+  assert.equal(blocked.status, 'needs_user')
+  assert.equal(blocked.deleted, false)
+  assert.ok(h.agents.has('b'))
+  assert.ok(h.sessions.has('b'))
+  assert.equal(await h.ledger.levelOf('dsh:b'), 'contact')
+  const root = h.sessionPersistence.config.root
+  const sd = join(root, 'proj', 'b')
+  await mkdir(sd, { recursive: true })
+  await writeFile(join(sd, 'session.v4.jsonl.zstd'), 'x')
+  const pc = join(h.dir, 'storages', 'session_projcache', 'sessions', 'b.json')
+  await mkdir(dirname(pc), { recursive: true })
+  await writeFile(pc, '{}')
+  let disposed = false
+  h.agentLoop.ownership.liveAgents.add(async () => {
+    h.agents.delete('b'); h.sessions.delete('b'); disposed = true
+  })
+  for (const handler of h.handlers.get('agent/created') || []) handler({ agent: h.b })
+  const done = await h.invoke(h.a, 'session_manage', { action: 'delete', to: 'dsh:b' })
+  assert.equal(done.status, 'completed')
+  assert.equal(done.deleted, true)
+  assert.equal(disposed, true)
+  assert.ok(!h.agents.has('b'))
+  assert.ok(!h.sessions.has('b'))
+  assert.ok(!h.workspaces.find(w => w.id === 'ws-b').sessionIds.includes('b'))
+  assert.equal(done.session_dirs, 1)
+  assert.equal(await h.ledger.levelOf('dsh:b'), 'none')
+  await assert.rejects(stat(sd))
+  await assert.rejects(stat(pc))
+  const self = await h.invoke(h.a, 'session_manage', { action: 'delete', to: 'dsh:a' })
+  assert.equal(self.status, 'failed')
+  assert.ok(h.agents.has('a'))
 })

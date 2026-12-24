@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto'
-import { basename, isAbsolute } from 'node:path'
+import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path'
 import { execFile } from 'node:child_process'
-import { stat } from 'node:fs/promises'
+import { mkdir, readdir, rm, stat } from 'node:fs/promises'
 import { fileURLToPath } from 'node:url'
 import { Ledger, defaultLedgerPath } from '../../core/src/ledger.js'
 import { enqueue, listEnvelopes, claim, readPresence, publishPresence, removePresence } from '../../core/src/mailbox.js'
@@ -11,7 +11,7 @@ import { stripAccessTitleMark, titleWithAccessMark } from '../../core/src/access
 export const name = 'dsh-session-manager'
 export const inject = [
   'agents', 'tools', 'sessionQuery', 'sessionController', 'workspaceRegistry',
-  'agentPresets', 'permissionPresets', 'agentDefaultModel',
+  'agentPresets', 'permissionPresets', 'agentDefaultModel', 'agentLoop', 'sessionPersistence',
 ]
 
 const SANDBOX_RANK = { 'read-only': 0, 'workspace-write': 1, 'danger-full-access': 2 }
@@ -187,6 +187,15 @@ export function apply(ctx) {
   const waiters = new Map()
   const currentTurns = new Map()
   const lastText = new Map()
+  // The host only returns a bare Agent from ctx.agents.get(); its disposable
+  // AgentHandle is kept by the agent-loop factory. Capture that teardown when
+  // the agent is announced, so session_manage delete can truly free it.
+  const agentDisposers = new Map()
+  let knownAgentDisposers = new Set()
+  try {
+    const live = ctx.agentLoop?.ownership?.liveAgents
+    if (live instanceof Set) knownAgentDisposers = new Set(live)
+  } catch {}
   let disposed = false
   let eventQueue = Promise.resolve()
   let lastLevels = null
@@ -398,7 +407,7 @@ export function apply(ctx) {
       let hits = rows.filter(record => titleValues(record).some(value => value === q))
       if (hits.length === 0) hits = rows.filter(record => titleValues(record).some(value => value.includes(q)))
       if (hits.length === 0) {
-        return { ok: false, out: { status: 'unreachable', reason: '没有找到匹配的主会话：' + ref } }
+        return { ok: false, out: { status: 'unreachable', reason: '没有找到匹配的主会话：' + ref, retryable: true, hint: '如果目标刚创建/刚恢复，可能还差不到 1 秒才可见；稍等再重试，或先 list/status 核对。仍找不到就请检查 to 的 ID 或标题。' } }
       }
       if (hits.length > 1) {
         return {
@@ -434,6 +443,9 @@ export function apply(ctx) {
         // directory check, persistence and reusing a same-path workspace.
         if (isAbsolute(workspaceArg)) {
           try {
+            // Opening a brand-new project is a normal manager operation: make
+            // the directory before the workspace registry checks it exists.
+            await mkdir(workspaceArg, { recursive: true })
             const created = await ctx.workspaceRegistry.create(workspaceArg, basename(workspaceArg))
             if (created && created.id !== undefined) return { ok: true, workspace: created }
           } catch (error) {
@@ -800,6 +812,20 @@ export function apply(ctx) {
   let bridgeBusy = false
   const publishedDsh = new Set()
 
+  // tickBridge revisits presence every second. A freshly created or resumed
+  // session must be addressable *before* create/resume returns, otherwise the
+  // manager's immediate session_task by title races the tick and reports a
+  // spurious unreachable. Publish now; tickBridge keeps maintaining it later.
+  async function publishDshSessionPresence(rawId) {
+    const agent = ctx.agents.get(rawId)
+    if (!agent) return
+    const id = sessionKey(rawId)
+    try {
+      await publishPresence({ runtime: 'dsh', id, rawId, title: await titleOf(rawId), cwd: agent.session?.header?.cwd || '', live: true }, process.env)
+      publishedDsh.add(id)
+    } catch (error) { logWarn('session-manager: 立即发布 DSH presence 失败', error) }
+  }
+
   async function handleRemoteManagerAction(env) {
     if (typeof env.callId !== 'string' || !String(env.fromId || '').startsWith('claude:')) {
       return fail('跨宿主管理请求缺少有效的发起会话或调用 ID。')
@@ -994,7 +1020,15 @@ export function apply(ctx) {
     if (!resolved.ok) return resolved.out
     const record = resolved.record
     const requests = (await ledger.listRequests()).filter(request => request.to === record.id)
-    const pending = requests.filter(request => ACTIVE_REQUEST.has(request.status)).map(publicRequest)
+    const pending = requests.filter(request => ACTIVE_REQUEST.has(request.status)).map(request => {
+      const item = publicRequest(request)
+      const age = Date.now() - Number(request.createdAt || 0)
+      if (request.status === 'accepted' && Number.isFinite(request.createdAt) && age > 60000) {
+        item.stale = true
+        item.hint = 'accepted 已超过 60 秒；可能被 Claude Code 的 crossSessionInbound 暂扣/过期。请检查目标的入站策略（或让用户 settings 设 crossSessionInbound=accept）。'
+      }
+      return item
+    })
     const level = await ledger.levelOf(record.id)
     return {
       status: 'completed',
@@ -1009,7 +1043,12 @@ export function apply(ctx) {
       const cwd = workspaceArg.trim()
       try {
         if (!(await stat(cwd)).isDirectory()) return { ok: false, out: fail('workspace 不是目录：' + cwd) }
-      } catch { return { ok: false, out: fail('workspace 目录不存在：' + cwd) } }
+      } catch (error) {
+        // A brand-new absolute workspace is created by the Claude admin create
+        // path (mkdir + that folder's trust). Only an existing non-directory is
+        // an error here.
+        if (error?.code !== 'ENOENT') return { ok: false, out: fail('workspace 路径不可用：' + cwd + '：' + errorText(error)) }
+      }
       return { ok: true, cwd, workspaceTitle: basename(cwd), workspaceId: '' }
     }
     const resolved = await resolveWorkspaceForCreate(workspaceArg, agent)
@@ -1221,6 +1260,7 @@ export function apply(ctx) {
       }
       await syncAll()
     } else actual.access = 'none'
+    await publishDshSessionPresence(rawId)
     const meta = { session_id: targetId, requested, actual }
     if (args.message !== undefined) {
       const record = {
@@ -1309,6 +1349,7 @@ export function apply(ctx) {
     let result
     try { result = await ctx.sessionController.resolveAgent(target.rawId) } catch (error) { return fail('恢复失败：' + errorText(error)) }
     if (result?.agent) {
+      await publishDshSessionPresence(target.rawId)
       await syncAll()
       return { status: 'completed', to: target.id, resumed: true, note: '已恢复但未发送任何消息；原会话 ID 与授权保留。' }
     }
@@ -1368,6 +1409,80 @@ export function apply(ctx) {
     return { status: 'completed', to: target.id, archived: true, note: '归档可逆，不销毁记录，原授权保留。' }
   }
 
+  async function removeDshSessionStorage(rawId) {
+    const result = { session_dirs: 0, projcache: false, root: null }
+    let root = ''
+    try { root = ctx.sessionPersistence?.config?.root || '' } catch {}
+    if (typeof root !== 'string' || !root) return result
+    const resolvedRoot = resolve(root)
+    result.root = resolvedRoot
+    let projects = []
+    try { projects = await readdir(resolvedRoot, { withFileTypes: true }) } catch (error) { if (error?.code !== 'ENOENT') throw error }
+    for (const entry of projects) {
+      if (!entry.isDirectory()) continue
+      const dir = join(resolvedRoot, entry.name, rawId)
+      try { if (!(await stat(dir)).isDirectory()) continue } catch { continue }
+      const resolvedDir = resolve(dir)
+      if (!resolvedDir.startsWith(resolvedRoot + sep)) continue
+      await rm(resolvedDir, { recursive: true, force: true })
+      result.session_dirs += 1
+    }
+    const cacheFile = join(dirname(resolvedRoot), 'storages', 'session_projcache', 'sessions', rawId + '.json')
+    try { if ((await stat(cacheFile)).isFile()) { await rm(cacheFile, { force: true }); result.projcache = true } } catch {}
+    return result
+  }
+
+  async function manageDelete(args, auth) {
+    if (typeof args.to !== 'string' || !args.to.trim()) return fail('缺少 to。')
+    const resolved = await resolveTarget({ to: args.to, workspace: args.workspace })
+    if (!resolved.ok) return resolved.out
+    const target = resolved.record
+    if (target.id === auth.actorKey) return fail('不能删除当前正在执行 session_manage 的会话自己。')
+    if (target.runtime === 'claude') {
+      let outcome
+      try { outcome = await callClaudeHelper('admin.delete', { sessionId: target.rawId }) } catch (error) { return fail('删除 Claude 会话失败：' + errorText(error)) }
+      if (!outcome || outcome.status !== 'completed') return { ...(outcome || {}), to: target.id }
+      let revoked = 0
+      try { const out = await ledger.revokeAllByUser({ target: target.id }); revoked = out?.revoked ?? 0 } catch {}
+      claudeRowsAt = 0
+      await syncAll()
+      return { ...outcome, status: 'completed', deleted: true, to: target.id, runtime: 'claude', revoked_grants: revoked }
+    }
+    const rawId = target.rawId
+    const live = ctx.agents.get(rawId)
+    const disposer = agentDisposers.get(rawId)
+    if (live && typeof disposer !== 'function') {
+      return { status: 'needs_user', to: target.id, deleted: false, reason: '目标仍是本进程内的活 Agent，但本插件没有捕获它的释放句柄（通常是插件重载前已存在/恢复的会话）。没有删除任何数据；请重启 DSH，内存 Agent 清掉后再 delete。' }
+    }
+    const active = (await ledger.listRequests()).filter(request => request.to === target.id && ACTIVE_REQUEST.has(request.status))
+    if (live?.status === 'running' || active.length) {
+      const stopped = await manageStop({ to: target.id, workspace: args.workspace })
+      if (stopped.status !== 'completed') return stopped
+    }
+    if (live) {
+      try { await disposer() } catch (error) { return fail('释放 DSH 会话活进程失败：' + errorText(error)) }
+      agentDisposers.delete(rawId)
+    }
+    let detached = 0
+    try {
+      const workspaces = (await ctx.workspaceRegistry.list()) || []
+      for (const workspace of workspaces) {
+        if (!(workspace.sessionIds || []).map(String).includes(rawId)) continue
+        if (typeof workspace.detachSession === 'function') { await workspace.detachSession(rawId); detached += 1 }
+      }
+    } catch (error) { logWarn('session-manager: 删除时从工作区移除会话失败', error) }
+    if (target.archived) { try { await ctx.workspaceRegistry.unarchiveSession(rawId) } catch {} }
+    const storage = await removeDshSessionStorage(rawId)
+    let revoked = 0
+    try { const out = await ledger.revokeAllByUser({ target: target.id }); revoked = out?.revoked ?? 0 } catch {}
+    // Claude-side list/status read the DSH presence file. Removing the DSH
+    // agent only makes tickBridge drop it on its next 1s pass; clear it now so
+    // a list/status immediately after delete cannot show a live ghost.
+    try { await removePresence('dsh', target.id, process.env); publishedDsh.delete(target.id) } catch {}
+    await syncAll()
+    return { status: 'completed', deleted: true, to: target.id, runtime: 'dsh', detached_workspaces: detached, revoked_grants: revoked, ...storage }
+  }
+
   async function manageGrant(args, auth) {
     if (typeof args.to !== 'string' || !args.to.trim()) return fail('缺少 to。')
     if (args.level !== 'contact' && args.level !== 'manage') return fail('level 必须是 contact 或 manage。')
@@ -1380,7 +1495,7 @@ export function apply(ctx) {
       const grants = await ledger.listGrants({ target: target.id })
       const grant = grants.find(entry => entry.id === result.grant.id) || null
       await syncAll()
-      return { status: 'completed', changed: result.changed, target: target.id, level: args.level, grant }
+      return { status: 'completed', changed: result.changed, target: target.id, level: args.level, grant, note: '已授权；对方现在可以用 session_task 给你发消息（它现在有 ' + args.level + ' 档）。' }
     } catch (error) {
       if (error?.code === 'NOT_MANAGER') return fail('只有仍然有效的「管理」会话才能授权。')
       if (error?.code === 'SELF_GRANT') return fail('不能给自己授予或改变自己的授权。')
@@ -1440,9 +1555,6 @@ export function apply(ctx) {
     const extra = extraFields(args, allowedByAction[action])
     if (extra.length) return fail('action ' + action + ' 不接受的字段：' + extra.join(', '))
     if (args.workspace !== undefined && typeof args.workspace !== 'string') return fail('workspace 必须是工作区名或路径字符串。')
-    if (args.action === 'delete') {
-      return { status: 'unsupported', reason: '本版未接入 delete：DSH 没有已确认的官方删除入口，Claude SDK 虽有 deleteSession 但不可逆且必须先取得本机用户确认。没有删除任何会话文件、索引或日志；归档是另一个可逆动作。' }
-    }
     switch (action) {
       case 'list': return await manageList(args, auth)
       case 'status': return await manageStatus(args)
@@ -1452,6 +1564,7 @@ export function apply(ctx) {
       case 'resume': return await manageResume(args)
       case 'archive': return await manageArchive(args, false)
       case 'unarchive': return await manageArchive(args, true)
+      case 'delete': return await manageDelete(args, auth)
       case 'grant': return await manageGrant(args, auth)
       case 'revoke': return await manageRevoke(args, auth)
       case 'list_access': return await manageListAccess(args)
@@ -1486,7 +1599,7 @@ export function apply(ctx) {
 
   const sessionManage = {
     name: 'session_manage',
-    description: '管理已授权给你的主会话（DSH 或已接入的 Claude Code）；一次只做一个 action。list 可按 query/workspace/runtime 查主会话（include_archived 可含归档）；status(to)；create 的 runtime 可为 dsh 或 claude（默认 dsh），一次给 workspace、title、mode、permission、model、provider、reasoning_effort，并可在同一调用里附 message 发首条请求。create 还可选 access=none|contact|manage（默认 none）：会话建好后由你转授，不能高于自己；新建本身不会自动获得工具。create 的默认执行权限与上限由用户的插件设置「管理会话创建的会话的默认权限」决定（默认 full：DSH 完全权限 / Claude bypassPermissions；也可设为工作区可写或只读）；不比较管理者自己的权限。省略 permission 用该设置；显式 permission 可更低或等同上限，超过会 needs_user 并提示用户去设置调整。mode/provider 在 Claude 无同义能力时返回 unsupported。stop/resume/archive/unarchive 已接入两宿主；Claude 的 create 使用 Claude Code 官方后台主会话（cli 来源），新会话会出现在普通 /resume，须工作区已被 Claude Code 信任；stop 对 SDK 持有的会话只停当前轮，对上述后台主会话停止该后台进程但保留对话（可 resume），都不碰外部活终端；release 仅对由 Claude 管理进程持有且不忙、没有待办请求的 Claude 会话生效（停止/关闭它并交还，记录、UUID、授权保留，之后终端可 resume），DSH 会话不支持 release；resume 对后台主会话用同一 UUID 恢复，其他情况只在无其他活进程（含普通 Claude 终端的活动索引）时单主恢复；delete 本版不支持；grant(to,level=contact|manage)、revoke(to) 只动自己发出的授权，list_access 可跨宿主。不能改已有会话的设置。',
+    description: '管理已授权给你的主会话（DSH 或已接入的 Claude Code）；一次只做一个 action。list 可按 query/workspace/runtime 查主会话（include_archived 可含归档）；status(to)；create 的 runtime 可为 dsh 或 claude（默认 dsh），一次给 workspace、title、mode、permission、model、provider、reasoning_effort，并可在同一调用里附 message 发首条请求。create 还可选 access=none|contact|manage（默认 none）：会话建好后由你转授，不能高于自己；新建本身不会自动获得工具。create 的默认执行权限与上限由用户的插件设置「管理会话创建的会话的默认权限」决定（默认 full：DSH 完全权限 / Claude bypassPermissions；也可设为工作区可写或只读）；不比较管理者自己的权限。省略 permission 用该设置；显式 permission 可更低或等同上限，超过会 needs_user 并提示用户去设置调整。mode/provider 在 Claude 无同义能力时返回 unsupported。stop/resume/archive/unarchive/delete 已接入两宿主；Claude 的 create 使用 Claude Code 官方后台主会话（cli 来源），新目录会自动创建并接受该目录的 Workspace trust，新会话会出现在普通 /resume；DSH 的 create 给未注册绝对路径会先 mkdir 再建工作区。stop 对 SDK 持有的会话只停当前轮，对上述后台主会话停止该后台进程但保留对话（可 resume），都不碰外部活终端；release 仅对由 Claude 管理进程持有且不忙、没有待办请求的 Claude 会话生效（停止/关闭它并交还，记录、UUID、授权保留，之后终端可 resume），DSH 会话不支持 release；resume 对后台主会话用同一 UUID 恢复，其他情况只在无其他活进程（含普通 Claude 终端的活动索引）时单主恢复；delete 永久删除目标会话（不可恢复）：先停住活动轮次，再释放活 Agent、移出工作区、删会话存储/投影缓存并撤销测试授权；不能删除自己，正在外部终端占用的 Claude 会话会和退。grant(to,level=contact|manage)、revoke(to) 只动自己发出的授权，list_access 可跨宿主。不能改已有会话的设置。',
     parameters: {
       type: 'object',
       properties: {
@@ -1536,7 +1649,19 @@ export function apply(ctx) {
   ctx.effect(() => ctx.tools.include(registry), 'session-manager: scoped session tools')
   attachAccessRoutes(ctx, { ledger, getMainRecords, syncAll, lookupTitles: accessTitleHints, targetExists: accessTargetExists })
 
-  ctx.on('agent/created', ({ agent }) => { if (!disposed) void syncAll() })
+  function captureAgentDisposer(id) {
+    let live
+    try { live = ctx.agentLoop?.ownership?.liveAgents } catch {}
+    if (!(live instanceof Set)) return
+    const added = [...live].filter(dispose => !knownAgentDisposers.has(dispose))
+    knownAgentDisposers = new Set(live)
+    if (id && added.length === 1) agentDisposers.set(String(id), added[0])
+  }
+  ctx.on('agent/created', ({ agent }) => {
+    captureAgentDisposer(agent?.id)
+    if (!disposed) void syncAll()
+  })
+  ctx.on('agent/disposed', ({ agent }) => { if (agent?.id) agentDisposers.delete(String(agent.id)) })
   ctx.on('session/event', (session, event) => {
     if (disposed) return
     eventQueue = eventQueue.then(() => onSessionEvent(session, event)).catch(error => logWarn('session-manager: session event', error))

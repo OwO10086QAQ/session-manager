@@ -62,6 +62,12 @@ function makeBackend() {
           levels.set(input.to, input.level)
           return { changed: true, grant }
         }
+        case 'ledger.revokeAllByUser': {
+          let revoked = 0
+          for (const grant of grants) if (grant.target === a.target && !grant.revokedAt) { grant.revokedAt = Date.now(); grant.valid = false; revoked += 1 }
+          levels.delete(a.target)
+          return { revoked }
+        }
         case 'ledger.listRequests': return [...requests.values()]
         case 'ledger.getRequest': return requests.get(a.id) || null
         case 'ledger.createRequest': {
@@ -125,6 +131,13 @@ function makeBackend() {
         case 'admin.resume': adminCalls.push({ method, args: a }); return { status: 'completed', to: 'claude:' + a.sessionId, resumed: true }
         case 'admin.archive': adminCalls.push({ method, args: a }); return { status: 'completed', to: 'claude:' + a.sessionId, archived: true }
         case 'admin.unarchive': adminCalls.push({ method, args: a }); return { status: 'completed', to: 'claude:' + a.sessionId, archived: false }
+        case 'admin.delete': {
+          adminCalls.push({ method, args: a })
+          const i = adminSessions.findIndex(s => s.rawId === a.sessionId)
+          if (i < 0) return { status: 'unreachable', to: 'claude:' + a.sessionId, deleted: false }
+          adminSessions.splice(i, 1)
+          return { status: 'completed', to: 'claude:' + a.sessionId, deleted: true }
+        }
         default: throw new Error('unknown helper method: ' + method)
       }
     },
@@ -410,5 +423,25 @@ test('Claude 管理者 create：默认权限来自插件设置，显式请求不
   expect(invalid.status).toBe('failed')
   expect(invalid.reason).toContain('access 只能是')
   expect(creates()).toBe(5)
+  await clock.advance(1200)
+})
+test('Claude 管理者 delete：调用 admin.delete，成功后撤授权且不能删自己', async ($, on) => {
+  const backend = makeBackend()
+  const clock = await startHost($, on, { backend })
+  backend.grantUser('claude:c1', 'manage')
+  backend.adminSessions.push({ rawId: 'del', id: 'claude:del', title: '待删会话', cwd: '/work/del',
+    runtime: 'claude', live: true, running: false, archived: false, managed_by_plugin: false,
+    workspace: 'del', workspacePath: '/work/del' })
+  backend.levels.set('claude:del', 'contact')
+  backend.grants.push({ id: 'g-del', target: 'claude:del', level: 'contact', source: { kind: 'session', sessionId: 'claude:c1' }, sourceSession: 'claude:c1', createdAt: 1, revokedAt: null, valid: true })
+  const out = JSON.parse((await $.tool.call({ tool: MANAGE_FULL, action: 'delete', to: 'claude:del' })).result)
+  expect(out.status).toBe('completed')
+  expect(out.deleted).toBe(true)
+  expect(backend.adminCalls.find(c => c.method === 'admin.delete')?.args).toEqual({ sessionId: 'del' })
+  expect(backend.grants.find(g => g.id === 'g-del').revokedAt).toBeTruthy()
+  expect(backend.levels.get('claude:del') || 'none').toBe('none')
+  const self = JSON.parse((await $.tool.call({ tool: MANAGE_FULL, action: 'delete', to: 'claude:c1' })).result)
+  expect(self.status).toBe('failed')
+  expect(backend.adminCalls.filter(c => c.method === 'admin.delete').length).toBe(1)
   await clock.advance(1200)
 })

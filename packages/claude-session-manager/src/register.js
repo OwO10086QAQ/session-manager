@@ -77,6 +77,7 @@ const ledger = {
   updateRequest: (id, patch, options = {}) => rpc('ledger.updateRequest', { id, patch, options }),
   grantBySession: input => rpc('ledger.grantBySession', { input }),
   revokeBySession: input => rpc('ledger.revokeBySession', { input }),
+  revokeAllByUser: input => rpc('ledger.revokeAllByUser', { target: input?.target }),
 }
 async function publishPresence(record) { return rpc('presence.publish', { record }) }
 async function removePresence(runtime, id) { return rpc('presence.remove', { runtime, id }) }
@@ -154,7 +155,7 @@ function parseRequest(text) {
 }
 
 const taskDescription = '向另一个主会话（DSH 或 Claude Code，可跨工作区）发一条具体请求或告知。to 用稳定 ID 或唯一标题；结果模糊会返回 candidates 且不发送。expect_reply 默认 true：接受后不用轮询、不重发，宿主会在目标完成这一轮后自动给发起会话投递一次可见回执。收到 accepted 后请先结束本轮，等回执作为下一条消息送达再继续，不要在同一回合 sleep 等。expect_reply=false 只投递，不等待答复。'
-const manageDescription = '管理已授权给你的主会话（DSH 或 Claude Code）；一次只做一个 action。list/status/grant/revoke/list_access 可跨宿主；create/stop/resume/archive/unarchive 也可对任一宿主执行，路由由宿主插件自动处理；release 只操作由 Claude 管理进程持有的 Claude 会话。create 省略 runtime 就在当前宿主创建，runtime 可指定 dsh 或 claude；可设 workspace、title、model、reasoning_effort，并可附首条 message。还可选 access=none|contact|manage（默认 none）：新会话建好后由你转授，不能高于自己的档位；没授权它不会自动拿到工具。Claude 没有与 DSH 同义的 mode/provider，目标为 Claude 时传了会返回 unsupported。create 的默认执行权限与上限由用户的插件设置「管理会话创建的会话的默认权限」决定，默认完全权限（DSH danger-full-access / Claude bypassPermissions），也可设为工作区可写（workspace-write / acceptEdits）或只读（read-only / plan）。不比较管理者自己的权限，也不再向另一 agent 询问审批。省略 permission 用设置值；显式 permission 可更低或等同该设置上限，超过会 needs_user 并提示用户去设置调整；权限模式沿用保守上限映射，不会默默越级。Claude 的 create 使用 Claude Code 官方后台主会话（cli 来源）：新会话会出现在普通 /resume，可被用户直接查看；该工作区须已被 Claude Code 信任。stop 对 SDK 持有的会话只停当前轮，对上述后台主会话则停止该后台进程但保留对话（可 resume）；两者都不碰外部活终端；release 只对由本插件持有且当前不忙、没有待办请求的 Claude 会话生效：停止/关闭它并交还，磁盘记录、UUID 与授权保留，之后终端可以 resume；resume 对后台主会话用同一 UUID 恢复，其他情况只在无其他活进程（含普通 Claude 终端的活动索引）时恢复；archive/unarchive 是目标宿主官方可逆归档；delete 本版不支持。grant 不能超过自己且不能给自己；revoke 只动自己发出的授权；不能改已有会话设置。'
+const manageDescription = '管理已授权给你的主会话（DSH 或 Claude Code）；一次只做一个 action。list/status/grant/revoke/list_access 可跨宿主；create/stop/resume/archive/unarchive 也可对任一宿主执行，路由由宿主插件自动处理；release 只操作由 Claude 管理进程持有的 Claude 会话。create 省略 runtime 就在当前宿主创建，runtime 可指定 dsh 或 claude；可设 workspace、title、model、reasoning_effort，并可附首条 message。还可选 access=none|contact|manage（默认 none）：新会话建好后由你转授，不能高于自己的档位；没授权它不会自动拿到工具。Claude 没有与 DSH 同义的 mode/provider，目标为 Claude 时传了会返回 unsupported。create 的默认执行权限与上限由用户的插件设置「管理会话创建的会话的默认权限」决定，默认完全权限（DSH danger-full-access / Claude bypassPermissions），也可设为工作区可写（workspace-write / acceptEdits）或只读（read-only / plan）。不比较管理者自己的权限，也不再向另一 agent 询问审批。省略 permission 用设置值；显式 permission 可更低或等同该设置上限，超过会 needs_user 并提示用户去设置调整；权限模式沿用保守上限映射，不会默默越级。Claude 的 create 使用 Claude Code 官方后台主会话（cli 来源）：新目录会自动创建并写入该目录的 Workspace trust，新会话会出现在普通 /resume，可被用户直接查看。stop 对 SDK 持有的会话只停当前轮，对上述后台主会话则停止该后台进程但保留对话（可 resume）；两者都不碰外部活终端；release 只对由本插件持有且当前不忙、没有待办请求的 Claude 会话生效：停止/关闭它并交还，磁盘记录、UUID 与授权保留，之后终端可以 resume；resume 对后台主会话用同一 UUID 恢复，其他情况只在无其他活进程（含普通 Claude 终端的活动索引）时恢复；archive/unarchive 是目标宿主官方可逆归档；delete 永久删除目标会话（不可恢复），会先停住活动轮次、释放内存 Agent、移出工作区并删会话记录/缓存，不能删除自己。grant 不能超过自己且不能给自己；revoke 只动自己发出的授权；不能改已有会话设置。'
 
 const taskSchema = {
   type: 'object',
@@ -282,7 +283,7 @@ export function register(on) {
       const titleValues = record => [record.title, ...(Array.isArray(record.title_aliases) ? record.title_aliases : [])].filter(Boolean).map(norm)
       let hits = rows.filter(r => q && titleValues(r).some(value => value === q))
       if (!hits.length) hits = rows.filter(r => titleValues(r).some(value => value.includes(q)))
-      if (!hits.length) return { ok: false, out: { status: 'unreachable', to: ref, reason: '没有找到匹配的活主会话：' + ref } }
+      if (!hits.length) return { ok: false, out: { status: 'unreachable', to: ref, reason: '没有找到匹配的活主会话：' + ref, retryable: true, hint: '如果目标刚创建/刚恢复，可能还没上到列表；稍候重试或先 list/status 核对。仍找不到就请检查 to 的 ID 或标题。' } }
       if (hits.length > 1) {
         return { ok: false, out: { status: 'needs_user', reason: '目标匹配多个主会话，需要更明确的稳定 ID 或 workspace 限定；没有发送任何消息。', candidates: hits.slice(0, 8).map(r => ({ id: r.id, title: r.title, cwd: r.cwd, runtime: r.runtime, live: true })), total_matches: hits.length } }
       }
@@ -557,12 +558,17 @@ export function register(on) {
     const target = await resolveTarget(e)
     if (!target.ok) return target.out
     const rec = target.record
+    if (action === 'delete' && rec.id === auth.key) return fail('不能删除当前正在执行 session_manage 的会话自己。')
     if (action === 'release' && rec.id === auth.key) return { status: 'needs_user', to: rec.id, released: false, reason: '不能 release 当前正在处理这个调用的会话本身；请从另一个管理会话操作。' }
     if (rec.runtime === 'dsh') return await manageOnDsh({ ...e, to: rec.id }, auth)
     if (rec.runtime !== 'claude') return { status: 'unsupported', to: rec.id, reason: '不支持的 runtime。' }
     try {
       const out = await rpc('admin.' + action, { sessionId: rec.rawId })
       adminRowsAt = 0
+      if (action === 'delete' && out?.status === 'completed') {
+        try { await ledger.revokeAllByUser({ target: rec.id }) } catch {}
+        await invalidateOffers()
+      }
       if (out && typeof out === 'object' && !out.to) out.to = rec.id
       return out
     } catch (err) { return { status: 'failed', to: rec.id, reason: 'Claude ' + action + ' 失败：' + errorText(err) } }
@@ -575,7 +581,6 @@ export function register(on) {
     if (typeof action !== 'string') return fail('缺少 action。')
     const auth = await authz('manage')
     if (!auth) return fail('当前 Claude 会话没有「管理」授权。')
-    if (action === 'delete') return { status: 'unsupported', reason: 'Claude SDK 的 deleteSession 是不可逆删除，必须先取得本机用户明确确认；本版未接入。没有删除会话文件、索引或日志。归档是可逆动作。' }
     if (action === 'list') {
       let rows = await readAll()
       if (e.runtime !== undefined) {
@@ -623,7 +628,7 @@ export function register(on) {
       if (e.runtime === 'dsh') return await manageOnDsh(e, auth)
       return await manageCreateClaude(e, auth)
     }
-    if (['stop', 'release', 'resume', 'archive', 'unarchive'].includes(action)) return await manageLifecycle(e, auth)
+    if (['stop', 'release', 'resume', 'archive', 'unarchive', 'delete'].includes(action)) return await manageLifecycle(e, auth)
     return fail('未知 action。')
   }
 

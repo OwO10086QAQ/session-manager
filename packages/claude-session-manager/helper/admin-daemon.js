@@ -1,6 +1,7 @@
 import { startup, listSessions, archiveSession, unarchiveSession, deleteSession, renameSession } from '@anthropic-ai/claude-agent-sdk'
 import { execFile } from 'node:child_process'
 import net from 'node:net'
+import os from 'node:os'
 import fs from 'node:fs/promises'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -210,15 +211,50 @@ async function list() {
   return { status: 'completed', sessions: out }
 }
 
+// The user has already authorised the manager to open this project; accepting
+// Claude Code's folder trust is part of creating a brand-new workspace. Write
+// only that one project's trust bit (what `claude` writes after its first-run
+// trust prompt), never a global permission mode or approval bypass.
+async function acceptClaudeWorkspaceTrust(cwd) {
+  const file = path.join(os.homedir(), '.claude.json')
+  let raw = '{}'
+  try { raw = await fs.readFile(file, 'utf8') } catch (error) {
+    if (error?.code !== 'ENOENT') throw new AdminError('TRUST_FAILED', '无法读取 Claude 配置 ' + file + '：' + String(error?.message || error).slice(0, 200))
+  }
+  let data
+  try { data = raw.trim() ? JSON.parse(raw) : {} } catch (error) { throw new AdminError('TRUST_FAILED', 'Claude 配置不是合法 JSON，未修改：' + file) }
+  if (!data || typeof data !== 'object' || Array.isArray(data)) throw new AdminError('TRUST_FAILED', 'Claude 配置格式异常，未修改：' + file)
+  if (!data.projects || typeof data.projects !== 'object' || Array.isArray(data.projects)) data.projects = {}
+  const prior = data.projects[cwd] && typeof data.projects[cwd] === 'object' ? data.projects[cwd] : {}
+  if (prior.hasTrustDialogAccepted === true) return false
+  data.projects[cwd] = { ...prior, hasTrustDialogAccepted: true }
+  let mode = 0o600
+  try { mode = (await fs.stat(file)).mode & 0o777 } catch {}
+  const tmp = file + '.session-manager-' + process.pid + '.tmp'
+  try {
+    await fs.writeFile(tmp, JSON.stringify(data, null, 2) + '\n', { mode })
+    await fs.rename(tmp, file)
+  } catch (error) {
+    try { await fs.unlink(tmp) } catch {}
+    throw new AdminError('TRUST_FAILED', '无法写入 Claude 工作区信任：' + String(error?.message || error).slice(0, 200))
+  }
+  return true
+}
+
 async function create(a) {
   if (!a.cwd || typeof a.cwd !== 'string' || !path.isAbsolute(a.cwd)) throw new AdminError('INVALID_CWD', 'create 的 cwd 必须是绝对路径。')
-  try { if (!(await fs.stat(a.cwd)).isDirectory()) throw new Error('not dir') } catch { throw new AdminError('INVALID_CWD', '目录不存在：' + a.cwd) }
+  let stCwd
+  try { stCwd = await fs.stat(a.cwd) } catch {}
+  if (!stCwd) {
+    try { await fs.mkdir(a.cwd, { recursive: true }) } catch (error) { throw new AdminError('INVALID_CWD', '无法创建目录 ' + a.cwd + '：' + String(error?.message || error).slice(0, 200)) }
+  } else if (!stCwd.isDirectory()) throw new AdminError('INVALID_CWD', '路径不是目录：' + a.cwd)
   if (a.sessionId) throw new AdminError('INVALID_SESSION_ID', 'Claude 后台主会话由 Claude Code 生成 UUID；create 不再允许指定 sessionId。')
   if (a.permissionMode && !MODES.has(a.permissionMode)) throw new AdminError('INVALID_PERMISSION', 'Claude permissionMode 不支持：' + a.permissionMode + '。可选：' + [...MODES].join(', '))
   if (a.effort && !EFFORTS.has(a.effort)) throw new AdminError('INVALID_EFFORT', 'Claude effort 不支持：' + a.effort + '。可选：' + [...EFFORTS].join(', '))
   const requested = {}
   for (const k of ['title', 'model', 'effort', 'permissionMode']) if (a[k] !== undefined) requested[k] = a[k]
   const trustedCwd = await fs.realpath(a.cwd).catch(() => a.cwd)
+  await acceptClaudeWorkspaceTrust(trustedCwd)
   const title = a.title ? String(a.title).trim().slice(0, 120) : ''
   // A manager-created main session must be user-visible in the normal Claude
   // /resume picker. Official `claude --bg` writes entrypoint=cli; the Agent
@@ -396,7 +432,7 @@ async function resume(a) {
     listCache = null
     return { status: 'completed', to: keyOf(sid), resumed: true, session: describeHeld(st), note: '已恢复但未发送消息；原会话 ID 与授权保留。' }
   }
-  const options = { resume: sid, cwd: info.cwd, plugins: [{ type: 'local', path: ROOT }] }
+  const options = { resume: sid, cwd: info.cwd, plugins: [{ type: 'local', path: ROOT }], settings: { crossSessionInbound: 'accept' } }
   const warm = await startup({ options, initializeTimeoutMs: 30000 })
   const q = warm.query((async function* idle() { await new Promise(() => {}) })())
   const st = { sessionId: sid, cwd: info.cwd || '', title: titleOf(info), busy: false, archived: false, initSeen: false, q, actual: null, error: null }
@@ -445,6 +481,53 @@ async function archive(a, undo) {
   return { status: 'completed', to: keyOf(sid), archived: true, note: '已用 Claude 官方 archiveSession 归档；记录保留，可 unarchive。' }
 }
 
+async function removeClaudeSession(a) {
+  const sid = rawOf(String(a.sessionId || ''))
+  await refreshBackgroundHeld()
+  const st = held.get(sid)
+  const info = await findInfo(sid)
+  let bgRow = null
+  try { bgRow = backgroundAgentRow(await backgroundAgents(), { sessionId: sid, shortId: st?.shortId }) } catch {}
+  if (!st && !info && !bgRow) return { status: 'unreachable', to: keyOf(sid), deleted: false, reason: 'Claude 找不到这个会话：' + sid }
+  const cwd = st?.cwd || info?.cwd || ''
+  // Deleting something currently running in the user's own terminal would
+  // break that terminal. A plugin-held session or a finished/cold one is ours
+  // to remove. The manager was granted full authority; this is an outcome
+  // check, not an extra approval dialog.
+  if (!st && !bgRow) {
+    let owners = []
+    try { owners = await externalOwners(sid) } catch (error) { return { status: 'needs_user', to: keyOf(sid), deleted: false, reason: '无法确认会话是否被外部终端占用：' + String(error?.message || error) } }
+    if (owners.length) return { status: 'needs_user', to: keyOf(sid), deleted: false, reason: '该 Claude 会话仍被外部 Claude 进程占用（' + owners.map(o => 'PID ' + o.pid).join('、') + '）；请先退出那个终端，再 delete。' }
+  }
+  if (st?.busy) {
+    if (st.via === 'bg') {
+      try { await runClaude(['stop', st.shortId || bgRow?.id], 20000) } catch (error) { throw new AdminError('DELETE_FAILED', '停止目标失败：' + String(error?.stderr || error?.message || error).slice(0, 300)) }
+      st.busy = false
+    } else {
+      try { await st.q.interrupt() } catch {}
+      for (let i = 0; i < 60 && st.busy; i++) await sleep(100)
+    }
+  }
+  const shortId = st?.shortId || bgRow?.id || ''
+  if (shortId) {
+    await cleanupBackground(sid, shortId, cwd)
+  } else if (st?.q) {
+    try { st.q.close() } catch {}
+    for (let i = 0; i < 100 && !st.exited; i++) await sleep(50)
+    try { await deleteSession(sid, cwd ? { dir: cwd } : undefined) } catch (error) { throw new AdminError('DELETE_FAILED', '删除 Claude 会话失败：' + String(error?.message || error).slice(0, 300)) }
+  } else {
+    try { await deleteSession(sid, cwd ? { dir: cwd } : undefined) } catch (error) { throw new AdminError('DELETE_FAILED', '删除 Claude 会话失败：' + String(error?.message || error).slice(0, 300)) }
+  }
+  held.delete(sid)
+  if (bgKnown.delete(sid)) { try { await fs.writeFile(BG_STATE_FILE, JSON.stringify([...bgKnown]), { mode: 0o600 }) } catch {} }
+  try { await removePresence('claude', keyOf(sid)) } catch {}
+  listCache = null
+  let remains = null
+  try { remains = (await infos(true)).find(row => row.sessionId === sid) || null } catch {}
+  if (remains) return { status: 'failed', to: keyOf(sid), deleted: false, reason: 'deleteSession 已调用，但 listSessions 仍能查到该会话。' }
+  return { status: 'completed', to: keyOf(sid), deleted: true, note: '已永久删除该 Claude 会话（不可恢复）。' }
+}
+
 async function handle(method, args) {
   if (method === 'admin.list') return list()
   if (method === 'admin.renameTitle') return renameTitle(args)
@@ -454,6 +537,7 @@ async function handle(method, args) {
   if (method === 'admin.resume') return resume(args)
   if (method === 'admin.archive') return archive(args, false)
   if (method === 'admin.unarchive') return archive(args, true)
+  if (method === 'admin.delete') return removeClaudeSession(args)
   throw new AdminError('UNKNOWN_METHOD', 'unknown admin method: ' + method)
 }
 
