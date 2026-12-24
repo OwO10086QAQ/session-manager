@@ -62,12 +62,30 @@ node packages/dsh-session-manager/lib/access-cli.js revoke dsh:<sessionId>
 cd "/Volumes/1T/AI 空间/session-manager"
 npm install
 npm run build          # 生成 DSH 的 lib、Claude 的 hooks 和 DSH 浏览器 bundle
-npm run test:all       # Node 25 条 + Claude mods 7 条
+npm run test:all       # Node 28 条 + Claude mods 7 条
 npm run test:claude    # 需要 PATH 中有支持 mods 的 claude 2.1.287+
 claude plugin validate packages/claude-session-manager
 ```
 
 DSH 侧两个包已在当前 desktop profile 以本地 link 安装并启用；改代码后先 `npm run build`，再用 DSH 重载。Claude 侧还没有做 user-scope 全局安装；真机是用 `--plugin-dir "...packages/claude-session-manager"` 在受控 Claude 会话中加载。Claude 侧 helper 以本机 `node` 运行，Claude 进程要能找到 `node`。
+
+## Claude Code 原生 `/resume` 的可见性入口（方案 A）
+
+Claude Code 的原生 `/resume` 会按 transcript 的 `entrypoint` 过滤而不显示 `sdk-*` 来源会话；这些会话仍在本地。`claude-sdk-resume` 是独立的用户命令，只在该子进程临时设 `CLAUDE_CODE_ENTRYPOINT=sdk-ts`，再进入 Claude Code 自己的 `/resume`。它不改 `~/.claude` 设置、不改 transcript，也不改变平常的 `claude` 环境。
+
+```sh
+cd "/Volumes/1T/AI 空间"
+claude-sdk-resume                                       # 在 /resume 选择器中显示 sdk-* 会话
+claude-sdk-resume 29e37fac-e288-48ab-8939-e25491a8e51e  # 直接恢复该 UUID
+```
+
+当前机器已把命令链接到 PATH 中的 `~/.local/bin/claude-sdk-resume`（指向仓库的 `bin/claude-sdk-resume.js`）；换机器可 `npm link` 或自行把该脚本放进 PATH。无参数时透传为 `--resume`；单给 UUID 时拼成 `--resume <id>`；`--resume …` 原样透传。其它用途会在启动 Claude 前被拒，防止误用它新建会话。
+
+这是依赖 Claude Code 当前实现行为的**非官方兼容入口**，不是稳定 API；升级后可能失效。它会列出所有 SDK 来源的会话（包括内部会话），也可能影响该次运行的遥测/agent 登记，所以只用于查看选择器/恢复，不要把它当日常启动命令。初始转录内容和全局设置未改；恢复后是否写回由 Claude Code 自己决定。
+
+### 以后 GUI 的接口边界（B 本轮不做）
+
+以后若另做一个“DSH 成为 Claude Code GUI”的独立插件，不需要复用本插件内部缓存或账本：读会话目录/标题用官方 SDK `listSessions()`，阅读历史读 Claude 的原 transcript 文件；要把一个选中的 UUID 交回 Claude 原生终端时，调用 `claude-sdk-resume <uuid>` 即可。这个命令只负责切换这次子进程的来源标记并启动官方 CLI，不提供查看器、列表 API 或额外存储。本轮不实现 B 的查看/续聊界面。
 
 ## 还没做 / 已知边界
 
@@ -81,6 +99,7 @@ DSH 侧两个包已在当前 desktop profile 以本地 link 安装并启用；�
 
 ## 目录
 
+- `bin/`：用户命令 `claude-sdk-resume`（只用于让 Claude 原生 `/resume` 显示 SDK 来源会话）。
 - `packages/`：核心库、三个可独立安装的插件与测试。
 - `docs/IMPLEMENTATION.md`：实现、验证证据、与设计的差距。
 - `scripts/build.mjs`：esbuild 生成产物。

@@ -12,7 +12,7 @@
 
 ## 自动化回归
 
-最后运行：`npm run build`（5 个 bundle）→ `npm test`（**25 条通过**）→ `npm run test:claude`（**7 条通过**）→ `claude plugin validate packages/claude-session-manager`（通过，仅缺可选 icon 警告）→ `git diff --check`。
+最后运行：`npm run build`（5 个 bundle）→ `npm test`（**28 条通过**）→ `npm run test:claude`（**7 条通过**）→ `claude plugin validate packages/claude-session-manager`（通过，仅缺可选 icon 警告）→ `git diff --check`。
 
 | 文件 | 覆盖 |
 |---|---|
@@ -21,6 +21,7 @@
 | `packages/dsh-session-manager/test/plugin.test.js` | 10 条：默认零工具→热显形→撤回；重名不发送；超时 accepted + 一次回执；expect_reply=false；DSH 创建选项与停止/归档；跨宿主邮箱；Claude 管理者经邮箱路由 DSH 管理（实时重验、用户设置上限、access 不越级、首条请求回执、收回后拒绝）；同源用户 access API；用户默认创建权限设置接口（默认 full、切换三档、校验非法值）；授权快照只查授权来源标题、改档校验不枚举全部会话 |
 | `packages/dsh-team-autonomy/test/team-autonomy.test.js` | 3 条：根可自决、子不可见不可调、省略 enabled 只读状态 |
 | `packages/claude-session-manager/tests/manager.test.ts` | 7 条：offer 按授权；恢复后首次提供带 `breakPromptCache`；同宿主 send 与自发 `prompt.submit`；Claude 管理者 list/create 与首条回执；Claude/DSH 生命周期路由且不透传宿主附加字段；默认权限来自插件设置、显式不得高于用户上限、access 默认 none 且不越级 |
+| `packages/claude-session-manager/test/claude-sdk-resume.test.js` | 3 条：仅生成 resume 调用/拒绝新会话参数；`sdk-ts` 只进子 claude 环境、argv 为 `--resume`；非法参数在启动前退出 2 |
 
 ## 真机验证（2026-12-24，DSH 0.3.0-rc.5 desktop；Claude Code 2.1.357）
 
@@ -61,6 +62,12 @@
 4. **create 可选 access**：两侧都校验 `access∈{none,contact,manage}` 且不高于调用者，默认 `none`；创建设置成功后才 `ledger.grantBySession` 转授，返回 requested / actual.access；授予失败返回 `failed` 并保留 `session_id`。之前真机已验证 contact/manage 成功、默认 none、拒绝高于自己；该能力仍保留。`access` 是管理档位，不是执行权限，也不影响 Team。
 5. **本轮现场收尾**：本轮用于设置/权限验收的 Claude 测试会话已官方 archive（可逆，未删历史），当前 DSH 会话的 manage 已 CLI 收回，`access-cli list` 为 `effective_levels: {}` / `grants: []` / `pending_requests: 0`，下个模型步不再有 `session_task`/`session_manage`；自动回执已清掉，未发送的用户草稿保留未动。测试 admin-daemon、socket、presence、`/tmp/sm-default-full.nZS9AQ` 与旧 `/tmp/sm-state-probe.kT3Oki`、`/tmp/sm-perm-e2e.tEuYuu` 均已清理。
 
+### Claude 原生 `/resume` 的可见性入口（A）
+
+- 新增 `bin/claude-sdk-resume.js` 并装到 PATH（`~/.local/bin/claude-sdk-resume` 软链）。它只允许 resume：无参数→`--resume`、单 UUID→`--resume <id>`、`--resume …` 透传；其它参数退出 2，避免变成普通启动。子进程仅临时设置 `CLAUDE_CODE_ENTRYPOINT=sdk-ts`；父进程环境、`~/.claude` 设置和原 transcript 不写。
+- 伪终端真机：cwd `/Volumes/1T/AI 空间`，运行 `claude-sdk-resume --resume --ax-screen-reader`，选择器显示 `1. 继续上一轮只读咨询… — HEAD · 905.1KB` 与 `Select with numbers [1-1]`；确认后立即杀探针，无残留进程。原会话 `29e37fac-e288-48ab-8939-e25491a8e51e` 仍为 926777B / mtime 1798051145，`9989b0a1-eff0-4537-9e07-1a591b4d1153`（你好）为 186946B / mtime 1798089417，调查前后相同。
+- 边界：这是依赖 Claude Code 2.1.358 当前 sdk-* 过滤行为的非官方入口，升级可能失效；它列出的所有 SDK 会话会混入内部会话，且 env 可能影响遥测/agent 登记，所以只用于查看/恢复。B（DSH 内查看器）本轮不做；以后 GUI 可用官方 SDK `listSessions()` 做索引、读 Claude 原 transcript，并把选中 UUID 交给 `claude-sdk-resume <id>`，不依赖内部账本/缓存。
+
 ## 与 v0.3 设计相比的边界 / 未兑现
 
 1. **删除未开放**：DSH 没有确认可用的官方删除入口；Claude SDK 虽有 `deleteSession`，但不可逆且必须先让用户在宿主确认。两边 `delete` 都明确 `unsupported`，没有删除任何会话 JSONL/索引冒充。归档用官方可逆接口，不再用插件软归档。
@@ -79,4 +86,5 @@
 - `packages/dsh-session-manager/src/access-api.js` + `src/client.js`：用户 access API、模型菜单面板与设置页总览。
 - `packages/dsh-session-manager/lib/access-cli.js`：本机用户授权 CLI。
 - `packages/claude-session-manager/src/register.js`：Claude mods；`helper/rpc.js`：本地 helper；`helper/admin-daemon.js`：WarmQuery 管理者。
+- `bin/claude-sdk-resume.js`：Claude 原生 `/resume` 的可见性入口（仅 resume，临时子进程环境）。
 - `packages/dsh-team-autonomy/src/index.js`：独立 `team_mode`。
