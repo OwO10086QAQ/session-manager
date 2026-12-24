@@ -1,4 +1,5 @@
-import { startup, listSessions, archiveSession, unarchiveSession } from '@anthropic-ai/claude-agent-sdk'
+import { startup, listSessions, archiveSession, unarchiveSession, deleteSession } from '@anthropic-ai/claude-agent-sdk'
+import { execFile } from 'node:child_process'
 import net from 'node:net'
 import fs from 'node:fs/promises'
 import path from 'node:path'
@@ -6,7 +7,8 @@ import { fileURLToPath } from 'node:url'
 import { randomUUID } from 'node:crypto'
 import { Ledger, defaultLedgerPath } from '../../core/src/ledger.js'
 import { readPresence, removePresence } from '../../core/src/mailbox.js'
-import { activeSessionOwners } from './session-activity.js'
+import { activeSessionOwners, activeSessionIndex } from './session-activity.js'
+import { buildBackgroundCreateArgs, parseBackgrounded, backgroundAgentRow, isBackgroundBusy } from './background-cli.js'
 
 // A long-lived, small Node helper. Claude mods cannot import Node or the SDK;
 // they talk JSON-lines over a user-only Unix socket to this process. It keeps
@@ -14,6 +16,8 @@ import { activeSessionOwners } from './session-activity.js'
 const ROOT = fileURLToPath(new URL('../', import.meta.url))
 const DIR = path.dirname(defaultLedgerPath(process.env))
 const SOCK = path.join(DIR, 'claude-admin.sock')
+const BG_STATE_FILE = path.join(DIR, 'claude-background-sessions.json')
+const bgKnown = new Set()
 const MODES = new Set(['default', 'acceptEdits', 'bypassPermissions', 'plan', 'dontAsk', 'auto'])
 const EFFORTS = new Set(['low', 'medium', 'high', 'xhigh', 'max'])
 const ACTIVE = new Set(['queued', 'anchored', 'accepted'])
@@ -70,6 +74,74 @@ function ownerReason(owners) {
   return '该 Claude 会话仍被外部 Claude 进程占用（' + who + '）；请先退出那个终端会话，再恢复。'
 }
 
+
+function runClaude(args, timeout = 30000, cwd) {
+  return new Promise((resolve, reject) => {
+    execFile('claude', args, { encoding: 'utf8', timeout, cwd: cwd || undefined, maxBuffer: 2 * 1024 * 1024, env: process.env },
+      (error, stdout, stderr) => {
+        if (error) { error.stdout = String(stdout || ''); error.stderr = String(stderr || ''); reject(error); return }
+        resolve({ stdout: String(stdout || ''), stderr: String(stderr || '') })
+      })
+  })
+}
+async function backgroundAgents() {
+  const { stdout } = await runClaude(['agents', '--json'], 15000)
+  const rows = JSON.parse(stdout)
+  if (!Array.isArray(rows)) throw new Error('claude agents --json 未返回数组')
+  return rows
+}
+async function backgroundRowFor(ident = {}) {
+  try { return backgroundAgentRow(await backgroundAgents(), ident) } catch { return null }
+}
+async function waitBackgroundRow(ident, timeout = 15000) {
+  const end = Date.now() + timeout
+  do {
+    const row = await backgroundRowFor(ident)
+    if (row?.sessionId) return row
+    await sleep(200)
+  } while (Date.now() < end)
+  return null
+}
+async function waitPresenceFor(sid, timeout = 20000) {
+  const end = Date.now() + timeout
+  do {
+    const rows = await livePresence()
+    if (rows.some(p => rawOf(String(p.rawId || p.id || '')) === sid)) return true
+    await sleep(200)
+  } while (Date.now() < end)
+  return false
+}
+async function refreshBackgroundHeld() {
+  if (bgKnown.size === 0 && ![...held.values()].some(st => st.via === 'bg')) return
+  let rows
+  try { rows = await backgroundAgents() } catch { return }
+  const bySid = new Map(rows.filter(r => r?.kind === 'background' && r?.sessionId).map(r => [r.sessionId, r]))
+  // After an admin-daemon restart, recover only the background sessions this
+  // plugin created (bgKnown). Do not adopt unrelated user background sessions.
+  for (const row of bySid.values()) {
+    if (!bgKnown.has(row.sessionId) || held.has(row.sessionId)) continue
+    held.set(row.sessionId, { sessionId: row.sessionId, cwd: row.cwd || '', title: row.name || '', busy: isBackgroundBusy(row), archived: false, initSeen: true, q: null, actual: null, error: null, via: 'bg', shortId: row.id, stopped: false })
+  }
+  for (const st of held.values()) {
+    if (st.via !== 'bg') continue
+    const row = bySid.get(st.sessionId)
+    if (!row) continue
+    st.shortId = row.id || st.shortId
+    st.busy = isBackgroundBusy(row)
+    st.stopped = false
+  }
+}
+async function rememberBackground(sid) {
+  if (bgKnown.has(sid)) return
+  bgKnown.add(sid)
+  try { await fs.writeFile(BG_STATE_FILE, JSON.stringify([...bgKnown]), { mode: 0o600 }) } catch {}
+}
+async function cleanupBackground(sid, shortId, cwd) {
+  if (shortId) { try { await runClaude(['stop', shortId], 20000, cwd) } catch {} ; try { await runClaude(['rm', shortId], 15000, cwd) } catch {} }
+  try { await deleteSession(sid, cwd ? { dir: cwd } : undefined) } catch {}
+  try { await removePresence('claude', keyOf(sid)) } catch {}
+}
+
 function describeHeld(st) {
   return {
     rawId: st.sessionId,
@@ -79,7 +151,7 @@ function describeHeld(st) {
     runtime: 'claude',
     workspace: st.cwd ? path.basename(st.cwd) : '',
     workspacePath: st.cwd || '',
-    live: true,
+    live: !(st.via === 'bg' && st.stopped),
     running: Boolean(st.busy),
     archived: Boolean(st.archived),
     managed_by_plugin: true,
@@ -87,10 +159,20 @@ function describeHeld(st) {
 }
 
 async function list() {
+  await refreshBackgroundHeld()
   const rows = await infos(false)
   const pres = await livePresence()
   const live = new Set(pres.map(p => rawOf(String(p.rawId || p.id || ''))).filter(Boolean))
-  for (const sid of held.keys()) live.add(sid)
+  for (const [sid, st] of held) if (!(st.via === 'bg' && st.stopped)) live.add(sid)
+  let activeBySid = new Map()
+  try {
+    activeBySid = new Map()
+    for (const owner of await activeSessionIndex()) {
+      if (!owner.sessionId) continue
+      const list = activeBySid.get(owner.sessionId) || []
+      list.push(owner); activeBySid.set(owner.sessionId, list)
+    }
+  } catch {} // occupancy hint only; resume/archive fail closed on permission errors
   const out = []
   const seen = new Set()
   for (const info of rows) {
@@ -99,11 +181,15 @@ async function list() {
     seen.add(sid)
     const st = held.get(sid)
     const cwd = info.cwd || st?.cwd || ''
+    const owners = held.has(sid) ? [] : (activeBySid.get(sid) || [])
+    const aliases = [...new Set([info.customTitle, info.summary, info.firstPrompt].map(v => oneLine(v).slice(0, 120)).filter(Boolean))]
     out.push({
       rawId: sid, id: keyOf(sid), title: (st && st.initSeen ? st.title : '') || titleOf(info),
       cwd, runtime: 'claude', workspace: cwd ? path.basename(cwd) : '', workspacePath: cwd,
       live: live.has(sid), running: Boolean(st?.busy), archived: Boolean(info.archived),
       managed_by_plugin: Boolean(st),
+      ...(owners.length ? { occupied_by: ownerInfo(owners) } : {}),
+      ...(aliases.length > 1 ? { title_aliases: aliases } : {}),
     })
   }
   for (const st of held.values()) {
@@ -116,55 +202,52 @@ async function list() {
 async function create(a) {
   if (!a.cwd || typeof a.cwd !== 'string' || !path.isAbsolute(a.cwd)) throw new AdminError('INVALID_CWD', 'create 的 cwd 必须是绝对路径。')
   try { if (!(await fs.stat(a.cwd)).isDirectory()) throw new Error('not dir') } catch { throw new AdminError('INVALID_CWD', '目录不存在：' + a.cwd) }
-  const sid = a.sessionId ? String(a.sessionId) : randomUUID()
-  if (held.has(sid)) throw new AdminError('ALREADY_HELD', '该会话已由本插件持有。')
+  if (a.sessionId) throw new AdminError('INVALID_SESSION_ID', 'Claude 后台主会话由 Claude Code 生成 UUID；create 不再允许指定 sessionId。')
   if (a.permissionMode && !MODES.has(a.permissionMode)) throw new AdminError('INVALID_PERMISSION', 'Claude permissionMode 不支持：' + a.permissionMode + '。可选：' + [...MODES].join(', '))
   if (a.effort && !EFFORTS.has(a.effort)) throw new AdminError('INVALID_EFFORT', 'Claude effort 不支持：' + a.effort + '。可选：' + [...EFFORTS].join(', '))
   const requested = {}
   for (const k of ['title', 'model', 'effort', 'permissionMode']) if (a[k] !== undefined) requested[k] = a[k]
-  // The user authorized this creation in the plugin setting. Attest the chosen
-  // absolute workspace explicitly so the SDK's new-directory trust confirmation
-  // does not block an unattended manager-created session. This does not relax
-  // Claude's other permission rules; it is scoped to this one SDK session.
   const trustedCwd = await fs.realpath(a.cwd).catch(() => a.cwd)
-  const options = {
-    cwd: trustedCwd, sessionId: sid, plugins: [{ type: 'local', path: ROOT }],
-    workspaceTrust: { accepted: true, directory: trustedCwd },
+  const title = a.title ? String(a.title).trim().slice(0, 120) : ''
+  // A manager-created main session must be user-visible in the normal Claude
+  // /resume picker. Official `claude --bg` writes entrypoint=cli; the Agent
+  // SDK path writes sdk-cli and is hidden there. The first (short) prompt is
+  // only a boot prompt: the manager's actual create.message still goes
+  // through the normal request ledger and mailbox below.
+  let started
+  try {
+    started = await runClaude(buildBackgroundCreateArgs({ root: ROOT, title, model: a.model ? String(a.model) : undefined, effort: a.effort, permissionMode: a.permissionMode }), 90000, trustedCwd)
+  } catch (error) {
+    const detail = String(error?.stderr || error?.message || error)
+    if (/workspace(?: is)? not trusted/i.test(detail)) throw new AdminError('WORKSPACE_NOT_TRUSTED', 'Claude Code 尚未信任这个工作区；请先在该目录运行一次 claude 并接受 Workspace trust，再试。未创建会话。')
+    throw new AdminError('BACKGROUND_CREATE_FAILED', 'Claude 后台主会话创建失败：' + detail.slice(0, 600))
   }
-  if (a.title) options.title = String(a.title).trim().slice(0, 120)
-  if (a.model) options.model = String(a.model)
-  if (a.effort) options.effort = a.effort
-  if (a.permissionMode) {
-    options.permissionMode = a.permissionMode
-    if (a.permissionMode === 'bypassPermissions') options.allowDangerouslySkipPermissions = true
+  const shortId = parseBackgrounded(started.stdout)
+  if (!shortId) throw new AdminError('BACKGROUND_CREATE_FAILED', 'claude --bg 没有返回后台会话 short id。')
+  const row = await waitBackgroundRow({ shortId }, 15000)
+  if (!row?.sessionId) {
+    try { await runClaude(['stop', shortId], 20000) } catch {}
+    try { await runClaude(['rm', shortId], 15000) } catch {}
+    throw new AdminError('BACKGROUND_CREATE_FAILED', 'claude --bg 已返回 short id，但 claude agents --json 找不到对应会话。')
   }
-  const warm = await startup({ options, initializeTimeoutMs: 30000 })
-  const q = warm.query((async function* idle() { await new Promise(() => {}) })())
-  const st = { sessionId: sid, cwd: trustedCwd, title: a.title || '', busy: false, archived: false, initSeen: false, q, actual: null, error: null }
+  const sid = String(row.sessionId)
+  const st = { sessionId: sid, cwd: trustedCwd, title, busy: isBackgroundBusy(row), archived: false, initSeen: true, q: null, actual: null, error: null, via: 'bg', shortId, stopped: false }
   held.set(sid, st)
-  void pump(st, q)
-  let initInfo = null
-  try { initInfo = await Promise.race([q.initializationResult(), sleep(5000).then(() => null)]) } catch {}
-  // The mods plugin writes a presence only after it is really loaded in this
-  // CLI process. Wait briefly for it; otherwise a created session could look
-  // alive while unable to process the common mailbox.
-  let present = false
-  for (let i = 0; i < 15; i++) {
-    const rows = await livePresence()
-    if (rows.some(p => rawOf(String(p.rawId || p.id || '')) === sid)) { present = true; break }
-    await sleep(200)
-  }
+  const present = await waitPresenceFor(sid, 20000)
   if (!present) {
-    try { q.close() } catch {}
+    await cleanupBackground(sid, shortId, trustedCwd)
     held.delete(sid)
-    throw new AdminError('PLUGIN_NOT_LOADED', 'Claude 进程已启动，但同伴插件没有发布 presence；未把该会话报告为可管理。')
+    throw new AdminError('PLUGIN_NOT_LOADED', 'Claude 后台主会话已启动，但同伴插件没有发布 presence；未把该会话报告为可管理。')
   }
+  await rememberBackground(sid)
   listCache = null
-  const actualObserved = st.actual && typeof st.actual === 'object' ? st.actual : null
+  await refreshBackgroundHeld()
+  const actual = { runtime: 'claude', cwd: trustedCwd, title: title || null, permission: a.permissionMode || null, observed: false, entrypoint: 'cli' }
+  if (a.model) actual.model = String(a.model)
+  if (a.effort) actual.reasoning_effort = a.effort
   return {
-    status: 'completed', session: describeHeld(st), requested,
-    actual: { ...(actualObserved || { runtime: 'claude', cwd: trustedCwd, title: st.title || null, pending_verification: 'Claude SDK 在首轮开始前不暴露实际 model/effort；已按给出的启动选项创建，首轮 init 后补齐。' }), workspace_trust: { accepted: true, directory: trustedCwd } },
-    init: initInfo ? { plugins_applied: initInfo.plugins_applied ?? null, claude_code_version: initInfo.claude_code_version ?? null } : null,
+    status: 'completed', session: describeHeld(st), requested, actual,
+    init: null,
   }
 }
 
@@ -202,8 +285,31 @@ async function pump(st, q) {
 
 async function stop(a) {
   const sid = rawOf(String(a.sessionId || ''))
+  await refreshBackgroundHeld()
   const st = held.get(sid)
-  if (!st) return { status: 'unsupported', to: keyOf(sid), stopped: false, reason: '该 Claude 会话不是本插件用 SDK 持有；不能打断用户在终端里的会话。' }
+  if (st?.via === 'bg') {
+    let row = null
+    try { row = backgroundAgentRow(await backgroundAgents(), { sessionId: sid, shortId: st.shortId }) } catch (error) { return { status: 'failed', to: keyOf(sid), stopped: false, reason: '无法读取 Claude 后台会话状态：' + String(error?.message || error).slice(0, 200) } }
+    if (!row) { st.stopped = true; st.busy = false; return { status: 'completed', to: keyOf(sid), stopped: false, reason: '目标当前没有运行中的后台主会话。' } }
+    try { await runClaude(['stop', row.id || st.shortId], 20000) } catch (error) { throw new AdminError('INTERRUPT_FAILED', '停止 Claude 后台主会话失败：' + String(error?.stderr || error?.message || error).slice(0, 500)) }
+    st.shortId = row.id || st.shortId; st.stopped = true; st.busy = false;
+    try { await removePresence('claude', keyOf(sid)) } catch {}
+    listCache = null
+    return { status: 'completed', to: keyOf(sid), stopped: true, settled: true, note: '已停止 Claude 后台主会话；会话记录与 UUID 保留，可用 resume 恢复。' }
+  }
+  if (!st) {
+    if (bgKnown.has(sid)) {
+      let row = null
+      try { row = backgroundAgentRow(await backgroundAgents(), { sessionId: sid }) } catch {}
+      if (row) {
+        try { await runClaude(['stop', row.id], 20000) } catch (error) { throw new AdminError('INTERRUPT_FAILED', '停止 Claude 后台主会话失败：' + String(error?.stderr || error?.message || error).slice(0, 500)) }
+        try { await removePresence('claude', keyOf(sid)) } catch {}
+        listCache = null
+        return { status: 'completed', to: keyOf(sid), stopped: true, settled: true, note: '已停止 Claude 后台主会话；会话记录与 UUID 保留，可用 resume 恢复。' }
+      }
+    }
+    return { status: 'unsupported', to: keyOf(sid), stopped: false, reason: '该 Claude 会话不是本插件持有；不能打断用户在终端里的会话。' }
+  }
   if (!st.busy) return { status: 'completed', to: keyOf(sid), stopped: false, reason: '目标当前没有运行中的轮次。' }
   try { await st.q.interrupt() } catch (e) { throw new AdminError('INTERRUPT_FAILED', '停止 Claude 当前轮失败：' + String(e?.message || e)) }
   for (let i = 0; i < 60 && st.busy; i++) await sleep(100)
@@ -212,7 +318,23 @@ async function stop(a) {
 
 async function release(a) {
   const sid = rawOf(String(a.sessionId || ''))
+  await refreshBackgroundHeld()
   const st = held.get(sid)
+  if (st?.via === 'bg') {
+    await refreshBackgroundHeld()
+    if (st.busy) return { status: 'needs_user', to: keyOf(sid), released: false, reason: '目标正在运行一轮；请先 session_manage action=stop，停稳后再 release。' }
+    const activeRequests = (await new Ledger().listRequests()).filter(r => r.to === keyOf(sid) && ACTIVE.has(r.status))
+    if (activeRequests.length) return { status: 'needs_user', to: keyOf(sid), released: false, pending_requests: activeRequests.length, reason: '目标还有未完成的跨会话请求；请先等它们结束或 stop，再 release。' }
+    let row = null
+    try { row = backgroundAgentRow(await backgroundAgents(), { sessionId: sid, shortId: st.shortId }) } catch (error) { return { status: 'failed', to: keyOf(sid), released: false, reason: '无法读取 Claude 后台会话状态：' + String(error?.message || error).slice(0, 200) } }
+    if (row) {
+      try { await runClaude(['stop', row.id || st.shortId], 20000) } catch (error) { throw new AdminError('RELEASE_FAILED', '交还 Claude 主会话失败：' + String(error?.stderr || error?.message || error).slice(0, 500)) }
+    }
+    held.delete(sid)
+    try { await removePresence('claude', keyOf(sid)) } catch {}
+    listCache = null
+    return { status: 'completed', to: keyOf(sid), released: true, note: '已停止本插件创建的 Claude 后台主会话并交还会话；transcript、UUID 与授权保留。现在可在终端用 claude --resume ' + sid + ' 接手。' }
+  }
   if (!st) {
     let owners = []
     try { owners = await externalOwners(sid) } catch {}
@@ -234,7 +356,9 @@ async function release(a) {
 
 async function resume(a) {
   const sid = rawOf(String(a.sessionId || ''))
-  if (held.has(sid)) return { status: 'failed', to: keyOf(sid), reason: '该 Claude 会话已在本插件中活着，不能重复恢复。' }
+  await refreshBackgroundHeld()
+  const existing = held.get(sid)
+  if (existing && !(existing.via === 'bg' && existing.stopped)) return { status: 'failed', to: keyOf(sid), reason: '该 Claude 会话已在本插件中活着，不能重复恢复。' }
   const info = await findInfo(sid)
   if (!info) return { status: 'unreachable', to: keyOf(sid), reason: 'Claude 找不到这个会话：' + sid }
   if (info.archived) return { status: 'needs_user', to: keyOf(sid), reason: '目标已归档；请先 unarchive 再 resume。' }
@@ -243,6 +367,24 @@ async function resume(a) {
   let owners
   try { owners = await externalOwners(sid) } catch (e) { return { status: 'needs_user', to: keyOf(sid), reason: '无法读取 Claude 活动索引，不能确认是否有外部终端占用；未恢复：' + String(e?.message || e) } }
   if (owners.length) return { status: 'needs_user', to: keyOf(sid), reason: ownerReason(owners), occupied_by: ownerInfo(owners) }
+  if (bgKnown.has(sid)) {
+    // These sessions were created via the official background-main path. Resume
+    // must use the same path without extra flags: it reuses the saved plugin
+    // options and the same UUID. Re-passing flags would make Claude start a copy.
+    let row = null
+    try { row = backgroundAgentRow(await backgroundAgents(), { sessionId: sid }) } catch (error) { return { status: 'failed', to: keyOf(sid), reason: '无法读取 Claude 后台会话状态：' + String(error?.message || error).slice(0, 200) } }
+    if (row) return { status: 'needs_user', to: keyOf(sid), reason: '该会话已有活的后台主会话（short id ' + row.id + '），不能重复恢复。' }
+    try { await runClaude(['--bg', '--resume', sid], 90000, info.cwd || undefined) } catch (error) { return { status: 'failed', to: keyOf(sid), reason: '恢复 Claude 后台主会话失败：' + String(error?.stderr || error?.message || error).slice(0, 500) } }
+    const row2 = await waitBackgroundRow({ sessionId: sid }, 15000)
+    if (!row2) return { status: 'failed', to: keyOf(sid), reason: '已请求恢复 Claude 后台主会话，但没有在 claude agents 中看到它。' }
+    const st = existing && existing.via === 'bg' ? existing : { sessionId: sid, cwd: info.cwd || '', title: titleOf(info), archived: false, initSeen: true, actual: null, error: null, via: 'bg' }
+    Object.assign(st, { sessionId: sid, cwd: st.cwd || info.cwd || '', title: st.title || titleOf(info), busy: isBackgroundBusy(row2), archived: false, initSeen: true, via: 'bg', shortId: row2.id || st.shortId, stopped: false })
+    held.set(sid, st)
+    const present = await waitPresenceFor(sid, 20000)
+    if (!present) return { status: 'failed', to: keyOf(sid), reason: '已请求恢复 Claude 后台主会话，但同伴插件未出现在 presence 中；未报告为已恢复。' }
+    listCache = null
+    return { status: 'completed', to: keyOf(sid), resumed: true, session: describeHeld(st), note: '已恢复但未发送消息；原会话 ID 与授权保留。' }
+  }
   const options = { resume: sid, cwd: info.cwd, plugins: [{ type: 'local', path: ROOT }] }
   const warm = await startup({ options, initializeTimeoutMs: 30000 })
   const q = warm.query((async function* idle() { await new Promise(() => {}) })())
@@ -265,6 +407,7 @@ async function resume(a) {
 }
 
 async function archive(a, undo) {
+  await refreshBackgroundHeld()
   const sid = rawOf(String(a.sessionId || ''))
   const info = await findInfo(sid)
   if (!info) return { status: 'unreachable', to: keyOf(sid), reason: 'Claude 找不到这个会话：' + sid }
@@ -303,6 +446,7 @@ async function handle(method, args) {
 }
 
 await fs.mkdir(DIR, { recursive: true, mode: 0o700 })
+try { const stored = JSON.parse(await fs.readFile(BG_STATE_FILE, 'utf8')); if (Array.isArray(stored)) for (const id of stored) if (typeof id === 'string') bgKnown.add(id) } catch {}
 const server = net.createServer(socket => {
   let buf = ''
   socket.on('data', chunk => {

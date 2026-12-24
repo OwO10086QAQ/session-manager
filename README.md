@@ -22,13 +22,13 @@ DSH 与 Claude 两个插件共用 `~/.dsh/session-manager/ledger.json`（可用 
 |---|---|---|
 | `session_task` 找会话并发请求/消息；唯一标题才发送，重名返回 candidates | 支持，目标可见任务、发起方可收到自动回执 | 支持 |
 | `session_manage` 的 list / status / grant / revoke / list_access | 支持；可见 DSH 与 Claude 主会话（含已保存的 Claude 历史会话） | 支持；Claude 历史由官方 SDK 列出，DSH 只列当前有在线心跳的主会话 |
-| `create` 一次设工作区、标题、模型、推理等级等；执行权限省略时用用户的「管理会话创建的会话的默认权限」，显式只可等于或更低；可选 `access`（`none` / `contact` / `manage`，默认 `none`，不得高于自己），可附首条请求 | 对 DSH、Claude 均可（Claude 无同义 mode/provider 时明确 `unsupported`） | 对 DSH、Claude 均可；与 DSH 管理者读同一份用户设置 |
+| `create` 一次设工作区、标题、模型、推理等级等；执行权限省略时用用户的「管理会话创建的会话的默认权限」，显式只可等于或更低；可选 `access`（`none` / `contact` / `manage`，默认 `none`，不得高于自己），可附首条请求 | 对 DSH、Claude 均可（Claude 无同义 mode/provider 时明确 `unsupported`） | 对 DSH、Claude 均可；Claude 新建是普通 `/resume` 可见的用户级后台主会话（cli 来源）；与 DSH 管理者读同一份用户设置 |
 | `stop` / `release` / `resume` / `archive` / `unarchive` | 对 DSH、Claude 目标均接入；DSH→Claude 的完整生命周期已真机验过；`release` 仅对 Claude 会话有效，DSH 目标 `unsupported` | 对 DSH、Claude 目标均接入；对 DSH 真机验过 stop/archive/unarchive，resume 仅自动化测试，未做正向真机 |
 
 **占用与交还（Claude）**
 
-- Claude 侧 `resume` / `archive` 会在启动或改写前查看 Claude Code 的活动索引 `~/.claude/sessions/*.json`（支持 `CLAUDE_CONFIG_DIR`），只把 `sessionId` 相同且 PID 仍存活的记录当作占用。因此你在普通终端开着的会话会返回 `needs_user`，不会并发抢写；已死进程的残留索引不拦截，索引读不了则按“无法确认”拒绝恢复/归档。
-- `session_manage action=release` 只释放本插件用 SDK 持有、当前不忙且没有未完成跨会话请求的 Claude 会话：关闭 SDK 子进程并从持有表移除、清掉自己的 presence；transcript、UUID 与授权都保留。之后可在终端用 `claude --resume <uuid>`（或 `claude-sdk-resume <uuid>`）继续。它和 `stop` 不同：`stop` 只中断当前轮，进程仍由插件持有；要交还就先 `stop`，不忙后再 `release`。DSH 会话没有这种 SDK 持有关系，`release` 返回 `unsupported`。
+- Claude 侧 `resume` / `archive` 会在启动或改写前查看 Claude Code 的活动索引 `~/.claude/sessions/*.json`（支持 `CLAUDE_CONFIG_DIR`），只把 `sessionId` 相同且 PID 仍存活的记录当作占用。因此你在普通终端开着的会话会返回 `needs_user`，不会并发抢写；已死进程的残留索引不拦截，索引读不了则按“无法确认”拒绝恢复/归档。`list` / `status` 还返回 `occupied_by`（进程占用，不等于可投递的 `live`），方便管理者看见谁正开着它。
+- `session_manage action=release` 只释放本插件持有、当前不忙且没有未完成跨会话请求的 Claude 会话：关闭 SDK 子进程，或停止管理创建的后台主会话，然后移出持有表并清掉 presence；transcript、UUID 与授权都保留。之后可在终端用 `claude --resume <uuid>` 继续。对 SDK 持有的会话，`stop` 只中断当前轮，进程仍由插件持有，要交还就先 `stop` 不忙后再 `release`；对管理创建的后台主会话，`stop` 会停止该后台进程但保留对话，可用 `resume` 以同一 UUID 唤醒。DSH 会话没有这种持有关系，`release` 返回 `unsupported`。
 | `delete` | `unsupported`：不删会话文件、索引或日志来冒充删除 | `unsupported` |
 | 用户图形入口：模型菜单「会话管理：无 / 联络 / 管理」，设置页按工作区找会话、看来源、改档、收回 | 已实现并真机验证 | 在 DSH 设置页也能看到并改 Claude 主会话的授权；Claude 宿主内尚无独立图形页 |
 
@@ -41,7 +41,7 @@ DSH「设置 → 会话管理」顶部有「管理会话创建的会话的默认
 - `create` 省略 `permission` 时用设置里的档位；显式 `permission` 可以更低或等同，超过用户设置的上限就返回 `needs_user`，不创建。这里不再比较管理者自身的执行权限：管理授权与用户设置的执行权限上限是两件事。宿主支持的权限名逐项校验，并按保守能力边界比较上限。
 - `requested.permission` / `actual.permission` 与 `permission_source`（`plugin_setting` 或 `explicit`）一起返回。`permission` 是执行权限，和 `access` 管理档位独立：`access` 默认 `none`，不能高于调用者当前档位，不会改变执行权限，也不会开启 Team。
 - 映射是保守的可比上限，不是模式完全等价；实际工具与规则仍由宿主执行（Claude 的 allow/deny/ask 规则、DSH 的审批与沙箱）。`full` 里的 Claude `bypassPermissions` 会跳过常规权限确认，适合用户明确信任管理会话的场景；把设置改为 `workspace` 或 `readonly` 会立即约束之后的新建。
-- Claude 新目录的信任：`admin-daemon` 创建会话时对 Agent SDK 显式传入 `workspaceTrust: { accepted: true, directory: realpath(cwd) }`，仅作用于管理进程创建的该会话，不改用户的全局 Claude 配置。2026-12-24 真机：设置切到 `workspace` 后显式请求 `bypassPermissions` 被拒且没有创建；切回默认 `full` 后，不带 `permission` 在全新目录 `/tmp/sm-default-full.nZS9AQ` 创建 Claude 会话成功，原始记录为 `permissionMode=bypassPermissions`、`permission_source=plugin_setting`，最终答复 `DEFAULT_FULL_OK`，全文没有任何 workspace trust 提示，请求走到 `completed`。
+- Claude 新目录的信任：现在 Claude 的 `create` 用官方后台主会话，工作区必须**已被 Claude Code 信任**；未信任目录返回 `needs_user`，由用户先在该目录运行一次 `claude` 并接受 Workspace trust。插件不再替用户接受 trust，也不改全局 Claude 配置；旧 SDK create 的 `workspaceTrust` 自动接受路径已经移除。其他权限仍按用户设置上限和 Claude 规则执行。
 - 实现备注：m04715 那套「用 Claude 当前 mode/rules 与调用者权限比较、Claude→DSH 只能只读」已在 m05403 被本节的用户设置策略取代；`state.get` 权限快照不再用于创建。
 - Team 协作与会话管理是两层，互不授予。`dsh-team-autonomy` 是独立插件；管理工具没有 team 参数。
 
@@ -59,7 +59,7 @@ node packages/dsh-session-manager/lib/access-cli.js grant claude:<uuid> contact
 node packages/dsh-session-manager/lib/access-cli.js revoke dsh:<sessionId>
 ```
 
-本轮设置与权限验收后已再次收回全部测试授权：账本 `list` 为 `effective_levels: {}` / `grants: []` / `pending_requests: 0`，当前会话工具表已没有 `session_task` / `session_manage`。临时测试会话用官方接口可逆归档，未删除历史。
+授权由用户控制；当前会话的授权由用户在模型菜单中设置，管理工具的可见性会随账本在下一步模型步更新。验证期间手工建的临时探针已删除，只保留 `用户级主会话验证` 作为可审阅示例。
 
 ## 本地构建与测试
 
@@ -67,16 +67,18 @@ node packages/dsh-session-manager/lib/access-cli.js revoke dsh:<sessionId>
 cd "/Volumes/1T/AI 空间/session-manager"
 npm install
 npm run build          # 生成 DSH 的 lib、Claude 的 hooks 和 DSH 浏览器 bundle
-npm run test:all       # Node 31 条 + Claude mods 7 条
+npm run test:all       # Node 34 条 + Claude mods 7 条
 npm run test:claude    # 需要 PATH 中有支持 mods 的 claude 2.1.287+
 claude plugin validate packages/claude-session-manager
 ```
 
 DSH 侧两个包已在当前 desktop profile 以本地 link 安装并启用；改代码后先 `npm run build`，再用 DSH 重载。Claude 侧还没有做 user-scope 全局安装；真机是用 `--plugin-dir "...packages/claude-session-manager"` 在受控 Claude 会话中加载。Claude 侧 helper 以本机 `node` 运行，Claude 进程要能找到 `node`。
 
-## Claude Code 原生 `/resume` 的可见性入口（方案 A）
+## 管理创建的用户级主会话，以及历史 SDK 会话的 `/resume` 入口
 
-Claude Code 的原生 `/resume` 会按 transcript 的 `entrypoint` 过滤而不显示 `sdk-*` 来源会话；这些会话仍在本地。`claude-sdk-resume` 是独立的用户命令，只在该子进程临时设 `CLAUDE_CODE_ENTRYPOINT=sdk-ts`，再进入 Claude Code 自己的 `/resume`。它不改 `~/.claude` 设置、不改 transcript，也不改变平常的 `claude` 环境。
+**管理创建的主会话（现在默认）**：`session_manage create` 的 Claude 路径用 Claude Code 官方后台主会话（`claude --bg`）。它写 `entrypoint=cli`，所以普通 `claude --resume` 就能看到（列表带 `bg` 标记）；插件用 `--plugin-dir` 随该会话加载。`create` 会先发一条「【会话管理 · 初始化】…」短启动语让插件就绪，随后把 `create` 的 `message` 作为正常跨会话请求发送，不当作新的用户发言。UUID 由 Claude Code 生成（`--bg` 忽略 `--session-id`），`create` 从 `claude agents --json` 取回真实 UUID。该会话须在已信任的工作区；未信任时返回 `needs_user`。后台主会话的 `stop` 会停止该进程（对话保留，`resume` 用同一 UUID 恢复），`release` 会停止并交还；也可在普通 `/resume` 里选中或 `claude attach`。
+
+**历史 SDK 会话（兼容兜底）**：Claude Code 的原生 `/resume` 会按 transcript 的 `entrypoint` 过滤而不显示 `sdk-*` 来源会话；这些会话仍在本地。`claude-sdk-resume` 是独立的用户命令，只在该子进程临时设 `CLAUDE_CODE_ENTRYPOINT=sdk-ts`，再进入 Claude Code 自己的 `/resume`。它不改 `~/.claude` 设置、不改 transcript，也不改变平常的 `claude` 环境。
 
 ```sh
 cd "/Volumes/1T/AI 空间"
@@ -98,9 +100,9 @@ claude-sdk-resume 29e37fac-e288-48ab-8939-e25491a8e51e  # 直接恢复该 UUID
 - Claude 管理者经路由对 DSH `resume` 以及 Claude→Claude 生命周期动作目前只有自动化测试，没有与 DSH→Claude 同等的真机正面证据。Claude→DSH 的正向 resume 未做：本次 DSH 测试会话一直在当前 host 内保持活进程，无法得到无主目标。
 - **Claude 插件不是装了就自动『挂』到用户已开的旧终端会话**：插件代码要在该 Claude 会话启动时加载（user-scope 安装后新启动，或 `--plugin-dir`/会话启动参数）。普通已开的 Claude 聊天仍可用官方原生 `SendMessage`；要让 DSH 管理者通过标准 `session_task` / `session_manage` 联系它，需要那个 Claude 会话加载本插件并有心跳。
 - 跨宿主到 Claude 的 `session_task` 先返回 `accepted`，完成或失败后由 Claude mods 自动交回一条可见回执；没有同步阻塞等它整轮结束。DSH 目标在同一进程内可等；超时仍为 `accepted` + 日后回执。
-- Claude 的在线心跳来自插件；`running` 只在管理进程确认该会话当前在跑时为真，外部普通 Claude 会话可能只能发现为 live，忙闲未知。未加载本插件的 Claude 历史会话可由 SDK 索引列出，但不能派任务，需用 resume 接管（仅在无人持有该 UUID 时）。
+- Claude 在线心跳来自插件；管理创建的后台主会话的 `running` 由 `claude agents --json` 状态刷新。外部普通终端会话只体现为 `occupied_by`（没有插件心跳时 `live:false`），不能被派任务；需先用 `resume` 接管（仅在无外部占用该 UUID 时）。未加载本插件的 Claude 历史会话同样不能派任务。
 - Claude 工具不暴露给未授权会话由 `tool.offer` 逐次决定；无授权会话看不到本插件工具定义或提示词。授权后出现、resume 时首个工具清单刷新、撤销后下一次调用被拒均有自动化测试；Claude 界面文字何时消失受宿主缓存影响，别把它当作安全边界。DSH 按 Agent 在下一次模型步重新取工具表。
-- 没有群聊/广播、子 Agent 管理、跨机器通信；不复制 Team 状态，不修改用户全局 Claude 设置。管理创建的执行权限采用用户在设置里指定的默认值/上限；Claude 新目录的 `workspaceTrust` 只针对管理进程创建的那次 SDK 会话。其他权限和审批由宿主按所选模式、规则与用户配置决定。
+- 没有群聊/广播、子 Agent 管理、跨机器通信；不复制 Team 状态，不修改用户全局 Claude 设置。管理创建的执行权限采用用户在设置里指定的默认值/上限；Claude 新目录必须由用户先接受 Claude Code 的 Workspace trust，插件不替用户接受。其他权限和审批由宿主按所选模式、规则与用户配置决定。
 
 ## 目录
 

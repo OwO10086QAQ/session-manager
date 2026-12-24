@@ -15,15 +15,13 @@ export function isLiveProcess(pid) {
   try { process.kill(n, 0); return true } catch (error) { return error?.code === 'EPERM' }
 }
 
-export async function activeSessionOwners(sessionId, { env = process.env, isAlive = isLiveProcess } = {}) {
+export async function activeSessionIndex({ env = process.env, isAlive = isLiveProcess } = {}) {
   const dir = path.join(claudeConfigDir(env), 'sessions')
   let entries
   try { entries = await fs.readdir(dir, { withFileTypes: true }) } catch (error) {
     if (error?.code === 'ENOENT') return []
     throw error
   }
-  const wanted = String(sessionId || '').toLowerCase()
-  if (!wanted) return []
   const out = []
   for (const entry of entries) {
     if (!entry.isFile() || !entry.name.endsWith('.json')) continue
@@ -32,14 +30,13 @@ export async function activeSessionOwners(sessionId, { env = process.env, isAliv
     let row
     try { row = JSON.parse(raw) } catch { continue } // malformed entry cannot prove occupancy; a readable valid entry is required
     if (!row || typeof row !== 'object') continue
-    if (String(row.sessionId || '').toLowerCase() !== wanted) continue
     const pid = Number(row.pid)
     if (!Number.isInteger(pid) || pid <= 0) continue
     let alive = false
     try { alive = Boolean(isAlive(pid)) } catch {}
     if (!alive) continue
     out.push({
-      pid, sessionId: String(row.sessionId), cwd: typeof row.cwd === 'string' ? row.cwd : '',
+      pid, sessionId: String(row.sessionId || ''), cwd: typeof row.cwd === 'string' ? row.cwd : '',
       entrypoint: typeof row.entrypoint === 'string' ? row.entrypoint : '',
       kind: typeof row.kind === 'string' ? row.kind : '',
       status: typeof row.status === 'string' ? row.status : '',
@@ -47,4 +44,10 @@ export async function activeSessionOwners(sessionId, { env = process.env, isAliv
     })
   }
   return out
+}
+
+export async function activeSessionOwners(sessionId, options = {}) {
+  const wanted = String(sessionId || '').toLowerCase()
+  if (!wanted) return []
+  return (await activeSessionIndex(options)).filter(row => row.sessionId.toLowerCase() === wanted)
 }

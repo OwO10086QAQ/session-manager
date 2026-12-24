@@ -12,7 +12,7 @@
 
 ## 自动化回归
 
-最后运行：`npm run build`（5 个 bundle）→ `npm test`（**31 条通过**）→ `npm run test:claude`（**7 条通过**）→ `claude plugin validate packages/claude-session-manager`（通过，仅缺可选 icon 警告）→ `git diff --check`。
+最后运行：`npm run build`（5 个 bundle）→ `npm test`（**34 条通过**）→ `npm run test:claude`（**7 条通过**）→ `claude plugin validate packages/claude-session-manager`（通过，仅缺可选 icon 警告）→ `git diff --check`。
 
 | 文件 | 覆盖 |
 |---|---|
@@ -23,6 +23,7 @@
 | `packages/claude-session-manager/tests/manager.test.ts` | 7 条：offer 按授权；恢复后首次提供带 `breakPromptCache`；同宿主 send 与自发 `prompt.submit`；Claude 管理者 list/create 与首条回执；Claude/DSH 生命周期路由且不透传宿主附加字段；默认权限来自插件设置、显式不得高于用户上限、access 默认 none 且不越级 |
 | `packages/claude-session-manager/test/claude-sdk-resume.test.js` | 3 条：仅生成 resume 调用/拒绝新会话参数；`sdk-ts` 只进子 claude 环境、argv 为 `--resume`；非法参数在启动前退出 2 |
 | `packages/claude-session-manager/test/session-activity.test.js` | 3 条：Claude 活动索引只认同 sessionId 且 PID 活的记录，孤儿/坏文件不影响；目录不存在返回空、本进程 PID 认作存活；条目读不了时抛错，不能当作无占用放行 |
+| `packages/claude-session-manager/test/background-cli.test.js` | 3 条：后台主会话参数带 --bg/--name/--plugin-dir、不带 --session-id；default 不再传 CLI 不识别的 mode；解析 --bg short id、只认 background 行、busy=working/busy |
 
 ## 真机验证（2026-12-24，DSH 0.3.0-rc.5 desktop；Claude Code 2.1.357）
 
@@ -76,15 +77,23 @@
 - 人为写入一个活 PID（本测试进程）的 `sessions/sm-release-probe-<pid>.json` 指向同一 sessionId 后，`admin.resume` 返回 `needs_user` 且 `occupied_by` 有 `{pid, entrypoint:"cli", kind:"interactive"}`；删掉这个伪占用后 `resume` 成功（`resumed:true`），再次 `release` 成功，最后 `archive` 成功。临时 daemon/socket/目录/伪占用文件已清理，测试 transcript 保留且已归档；未触碰「你好」。
 - 范围说明：真机走的是 DSH/Claude 会调用的同一 `admin.release` 协议；Claude mods 的 `session_manage release` 路由与自 release 拒绝已有自动测试，DSH 的 `session_manage release` 对 DSH 目标 `unsupported` 有自动测试。外部占用读取依赖 Claude Code 当前内部活动索引（非官方稳定 API）：活 PID 误报仅会多拦、不冒险；检查与启动之间仍没有跨进程锁，存在极短竞态窗口。
 
+### 管理创建的用户级后台主会话（2026-12-24 追加）
+
+- **可行路径**：原本 `admin.create` 用 Agent SDK `startup` 生成 `sdk-cli`，普通 `/resume` 过滤。只给子进程设 `CLAUDE_CODE_ENTRYPOINT=cli` 仍写 `sdk-cli`，`claude -p --session-id` 同样。改用 Claude Code 官方 `claude --bg` 后，transcript 的 `entrypoint` 为 `cli`，普通 `claude --resume` 直接显示（行内带 `bg`），且 `--plugin-dir` 加载的 mods 正常 publish presence。
+- **`create`**：`admin-daemon` 用 `--bg --plugin-dir … --name … [--model --effort --permission-mode --dangerously-skip-permissions]` 起会话。`--bg` 会忽略 `--session-id` 并自己生成 UUID，随后从 `claude agents --json` 的 background 行取 sessionId/shortId。为加载插件，`create` 先发一条 `【会话管理 · 初始化】…请只回复“就绪”…` 的短启动语；等 presence 后就绪。`create` 的第一条 `message` 仍走原来的 request ledger + mailbox + `session_task` 回执链路，不改变请求语义。
+- **`stop` / `release` / `resume`**：对后台主会话 `stop` 调 `claude stop <short>`，同一 UUID/transcript 保留，live=false；`resume` 用不带 flags 的 `claude --bg --resume <uuid>`，Claude 会沿用该后台会话保存的插件/权限选项并恢复同一 UUID（带 flags 会起副本，已验证并避开）；`release` 停止该后台进程并从 held 移除，之后普通 `/resume` 可接手。已记住的后台 session id 落盘在 `~/.dsh/session-manager/claude-background-sessions.json`，admin daemon 重启后仍走后台恢复（隔离实测：create 后 SIGTERM daemon → 新 daemon `list` 恢复 `managed_by_plugin:true`；等初始化轮结束 `running:false` 后 `release:true`）。SDK 持有会话的旧 stop/release/resume 逻辑保持不动。
+- **真机 E2E（2026-12-24）**：用当前 DSH 会话的 `session_manage create`（workspace `/Volumes/1T/AI 空间`，title 用户级主会话验证，permission bypassPermissions）实际新建 `claude:b775d5f0-ea57-4895-afbb-7eedbd615630`，首条请求 `req-2da15d4e-5f9b-4261-bd1a-8e3564be75d3` completed，回复 `USER_LEVEL_MAIN_OK`，transcript entrypoint 仅 `cli`。随后普通 `claude --resume`（非 wrapper）选择器直接出现 `1. 用户级主会话验证 — … · bg · HEAD · 208.7KB`。`session_manage stop` → live=false/managed=true；`session_manage resume` → resumed=true（同 UUID）；`session_task` 再发一条 → completed、回复 `USER_LEVEL_RESUME_OK`；`session_manage release` → released=true，普通 `/resume` 仍可见（219.5KB）。
+- **顺手修**：`admin.list` 增加 `occupied_by`（来自 Claude `sessions/<pid>.json` 且 PID 活）但不把无插件心跳的普通终端标为 live/可投递；`title_aliases` 保留 customTitle/summary/firstPrompt，DSH/Claude 的 `resolveTarget` 都按其匹配。真机：用户终端里的「你好」显示 `live:false` 且 `occupied_by:[{pid:21064,entrypoint:'cli',...}]`；摘要被跨会话请求改写后，`session_manage status to:'你好'` 仍唯一命中 `claude:9989b0a1-…`（标题字段仍显示当前摘要，原始 firstPrompt 可搜）。Workspace 未信任错误映射成 `needs_user`，提示用户先接受 Claude Code trust。
+- **仍要记住的边界**：`claude --bg` 当前是 Claude Code 2.1.x 的官方后台会话入口，但 UI 的 `bg` 标记/agents JSON 字段可能随升级变；首条初始化句会出现在 transcript（让 plugin 加载所需）；要求已有 Workspace trust；`--bg --resume` 若带 flags 会产生副本（我们只对已知 bg 会话发不带 flags 的恢复）；本次没有开放 delete。
 ## 与 v0.3 设计相比的边界 / 未兑现
 
 1. **删除未开放**：DSH 没有确认可用的官方删除入口；Claude SDK 虽有 `deleteSession`，但不可逆且必须先让用户在宿主确认。两边 `delete` 都明确 `unsupported`，没有删除任何会话 JSONL/索引冒充。归档用官方可逆接口，不再用插件软归档。
 2. **Claude 侧尚未 user-scope 安装**：只在受控会话以 `claude --plugin-dir ...` 验证（`-p` 也仅作可控测试）。正常启动的 Claude 会话要在启动时加载本插件才会参与标准收发；未加载的普通会话仍可使用 Claude 原生 SendMessage，但不能冒充本插件的标准会话。
 3. **Claude 独立图形入口未做**：DSH 的模型菜单/设置页可管理两边主会话共同的授权；Claude 宿主内没有单独 UI，必要时可从 DSH 设置页授权。
 4. **`resume` / 部分 Claude→Claude 生命周期以自动化测试为准**：没有全部做成与 DSH→Claude 等同的真机证据。创建权限采用用户设置作为默认值/上限与保守映射，不是 Claude 模式与 DSH 权限的完全等价（见 README 权限边界）。
-5. **运行状态含义有限**：DSH 目标用真实 agent 状态；Claude 检查官方 SDK 索引/本插件 daemon 是否持有，外部普通 Claude 会话只有插件心跳时只能确认 live，不能确认 running。`resume` / `archive` 另查 Claude 活动索引并校验 PID，发现活的外部 owner 就拒绝；检测依赖 Claude Code 当前内部索引，不是跨进程锁，检查与启动间存在极短竞态窗口。
+5. **运行状态含义有限**：DSH 目标用真实 agent 状态；Claude 检查官方 SDK 索引/本插件 daemon/后台会话；管理创建的后台主会话 `running` 由 `claude agents --json` 刷新，外部普通终端会话体现为 `occupied_by` 且无插件心跳时 `live:false`，不能派任务。`resume` / `archive` 另查 Claude 活动索引并校验 PID，发现活的外部 owner 就拒绝；检测依赖 Claude Code 当前内部索引，不是跨进程锁，检查与启动间存在极短竞态窗口。
 6. **Claude 工具可见性**：未授权会话由 tool.offer 隐藏，无提示词/工具可见；授权后出现、恢复后首刷、撤销后下一调用拒均有测试/实测。宿主界面里旧工具文字何时消失由 Claude 缓存决定，不能承诺字面即时，也不作为权限边界。
-7. **Claude admin helper** 是本机 Node 子进程 + 本机会话 socket；Claude 进程需要 `node`。它不改用户的全局 Claude 设置；新建会话的 `workspaceTrust` 是对该次 SDK 会话的明确授权参数，其它工具审批仍按所选 `permissionMode` 和 Claude 规则执行。
+7. **Claude admin helper** 是本机 Node 子进程 + 本机会话 socket；Claude 进程需要 `node`。它不改用户的全局 Claude 设置；Claude 的 `create` 改用官方后台主会话后，工作区 Workspace trust 由用户先在 Claude Code 接受（未信任返回 `needs_user`），插件不再替用户接受；其它工具审批仍按所选 `permissionMode` 和 Claude 规则执行。
 
 ## 主要文件
 
@@ -94,6 +103,7 @@
 - `packages/dsh-session-manager/src/access-api.js` + `src/client.js`：用户 access API、模型菜单面板与设置页总览。
 - `packages/dsh-session-manager/lib/access-cli.js`：本机用户授权 CLI。
 - `packages/claude-session-manager/src/register.js`：Claude mods；`helper/rpc.js`：本地 helper；`helper/admin-daemon.js`：WarmQuery 管理者、占用检测与 release。
-- `packages/claude-session-manager/helper/session-activity.js`：读取 Claude 活动索引，只认同 sessionId 且 PID 仍活的 owner。
+- `packages/claude-session-manager/helper/session-activity.js`：读取 Claude 活动索引，只认同 sessionId 且 PID 仍活的 owner；列表暴露 `occupied_by`。
+- `packages/claude-session-manager/helper/background-cli.js`：`--bg` 参数构造、short id 解析、background 行/busy 判定（纯净可测）。
 - `bin/claude-sdk-resume.js`：Claude 原生 `/resume` 的可见性入口（仅 resume，临时子进程环境）。
 - `packages/dsh-team-autonomy/src/index.js`：独立 `team_mode`。
