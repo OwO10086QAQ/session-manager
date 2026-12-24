@@ -104,7 +104,15 @@ async function create(a) {
   if (a.effort && !EFFORTS.has(a.effort)) throw new AdminError('INVALID_EFFORT', 'Claude effort 不支持：' + a.effort + '。可选：' + [...EFFORTS].join(', '))
   const requested = {}
   for (const k of ['title', 'model', 'effort', 'permissionMode']) if (a[k] !== undefined) requested[k] = a[k]
-  const options = { cwd: a.cwd, sessionId: sid, plugins: [{ type: 'local', path: ROOT }] }
+  // The user authorized this creation in the plugin setting. Attest the chosen
+  // absolute workspace explicitly so the SDK's new-directory trust confirmation
+  // does not block an unattended manager-created session. This does not relax
+  // Claude's other permission rules; it is scoped to this one SDK session.
+  const trustedCwd = await fs.realpath(a.cwd).catch(() => a.cwd)
+  const options = {
+    cwd: trustedCwd, sessionId: sid, plugins: [{ type: 'local', path: ROOT }],
+    workspaceTrust: { accepted: true, directory: trustedCwd },
+  }
   if (a.title) options.title = String(a.title).trim().slice(0, 120)
   if (a.model) options.model = String(a.model)
   if (a.effort) options.effort = a.effort
@@ -114,7 +122,7 @@ async function create(a) {
   }
   const warm = await startup({ options, initializeTimeoutMs: 30000 })
   const q = warm.query((async function* idle() { await new Promise(() => {}) })())
-  const st = { sessionId: sid, cwd: a.cwd, title: a.title || '', busy: false, archived: false, initSeen: false, q, actual: null, error: null }
+  const st = { sessionId: sid, cwd: trustedCwd, title: a.title || '', busy: false, archived: false, initSeen: false, q, actual: null, error: null }
   held.set(sid, st)
   void pump(st, q)
   let initInfo = null
@@ -137,7 +145,7 @@ async function create(a) {
   const actualObserved = st.actual && typeof st.actual === 'object' ? st.actual : null
   return {
     status: 'completed', session: describeHeld(st), requested,
-    actual: actualObserved || { runtime: 'claude', cwd: a.cwd, title: st.title || null, pending_verification: 'Claude SDK 在首轮开始前不暴露实际 model/effort；已按给出的启动选项创建，首轮 init 后补齐。' },
+    actual: { ...(actualObserved || { runtime: 'claude', cwd: trustedCwd, title: st.title || null, pending_verification: 'Claude SDK 在首轮开始前不暴露实际 model/effort；已按给出的启动选项创建，首轮 init 后补齐。' }), workspace_trust: { accepted: true, directory: trustedCwd } },
     init: initInfo ? { plugins_applied: initInfo.plugins_applied ?? null, claude_code_version: initInfo.claude_code_version ?? null } : null,
   }
 }

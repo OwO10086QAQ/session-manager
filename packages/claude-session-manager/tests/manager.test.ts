@@ -15,6 +15,7 @@ function makeBackend() {
   const adminSessions = []
   const adminCalls = []
   const relayCalls = []
+  const settings = { createdSessionPermission: 'full' }
   const grants = []
   let grantSeq = 0
   let seq = 0
@@ -24,6 +25,7 @@ function makeBackend() {
     adminSessions,
     adminCalls,
     relayCalls,
+    settings,
     grants,
     levels,
     grantUser(key, level) { levels.set(key, level) },
@@ -39,6 +41,7 @@ function makeBackend() {
       switch (method) {
         case 'ledger.levelOf': return levels.get(a.key) || 'none'
         case 'ledger.levels': return [...levels.entries()]
+        case 'ledger.getSettings': return { ...settings }
         case 'ledger.listGrants': {
           let out = grants.slice()
           if (a.options?.target) out = out.filter(g => g.target === a.options.target)
@@ -140,15 +143,9 @@ function helperRun(backend) {
   }
 }
 
-async function startHost($, on, { backend, current = { id: 'c1' }, cwd = '/work/c1', setup, engine = { mode: 'default', rules: [], directories: [] } } = {}) {
+async function startHost($, on, { backend, current = { id: 'c1' }, cwd = '/work/c1', setup } = {}) {
   on('process.run', helperRun(backend))
   on('ui.invalidate', () => ({ value: undefined }))
-  on('state.get', ($, e) => {
-    if (e.plugin !== 'engine') throw new Error('unexpected state plugin: ' + e.plugin)
-    if (e.key === 'mode') return { value: { value: engine.mode, version: 1 } }
-    if (e.key === 'rules') return { value: { value: { rules: engine.rules || [], directories: engine.directories || [] }, version: 1 } }
-    throw new Error('unexpected state key: ' + e.key)
-  })
   on('session.id', () => ({ value: current.id }))
   on('session.cwd', () => ({ value: cwd }))
   on('session.start', () => ({ cwd }))
@@ -245,7 +242,7 @@ test('发给自己这个 Claude 会话的请求走 prompt.submit，不走无法�
   expect(backend.getRequest('req-self').receiptSentAt).toBeGreaterThan(0)
 })
 
-test('Claude 管理者：list 合并离线官方索引；create 不当越权、成功时传选项并附首条请求，完成后回执', async ($, on) => {
+test('Claude 管理者：list 合并离线官方索引；create 遵循共享权限上限并附首条请求，完成后回执', async ($, on) => {
   const backend = makeBackend()
   const current = { id: 'c1' }
   const submitted = []
@@ -260,10 +257,22 @@ test('Claude 管理者：list 合并离线官方索引；create 不当越权、�
   expect(listed.status).toBe('completed')
   if (!listed.sessions.some(s => s.id === 'claude:old' && s.live === false)) throw new Error('LIST_DEBUG ' + JSON.stringify(listed).slice(0, 3000))
 
+  // 默认设置是 full：省略 permission 就用设置，不需要 agent 间追问或比较谁当前权限更高。
+  const defaultFull = JSON.parse((await $.tool.call({ tool: MANAGE_FULL, action: 'create', workspace: '/work/c1',
+    title: '默认全权目标' })).result)
+  expect(defaultFull.status).toBe('completed')
+  expect(defaultFull.actual.permission).toBe('bypassPermissions')
+  expect(defaultFull.actual.permission_source).toBe('plugin_setting')
+  expect(defaultFull.actual.access).toBe('none')
+  expect(backend.levels.get(defaultFull.session_id) || 'none').toBe('none')
+  expect(backend.adminCalls.find(c => c.method === 'admin.create').args.permissionMode).toBe('bypassPermissions')
+  backend.settings.createdSessionPermission = 'workspace'
   const denied = JSON.parse((await $.tool.call({ tool: MANAGE_FULL, action: 'create', workspace: '/work/c1',
     title: '越权目标', permission: 'bypassPermissions' })).result)
   expect(denied.status).toBe('needs_user')
-  expect(backend.adminCalls.filter(c => c.method === 'admin.create').length).toBe(0)
+  expect(denied.requested_permission).toBe('bypassPermissions')
+  expect(denied.configured_created_session_permission).toBe('workspace')
+  expect(backend.adminCalls.filter(c => c.method === 'admin.create').length).toBe(1)
 
   const created = JSON.parse((await $.tool.call({ tool: MANAGE_FULL, action: 'create', workspace: '/work/c1',
     title: '新 Claude 目标', model: 'claude-test-model', reasoning_effort: 'high', permission: 'plan',
@@ -271,9 +280,11 @@ test('Claude 管理者：list 合并离线官方索引；create 不当越权、�
   expect(created.status).toBe('accepted')
   expect(created.session_id).toMatch(/^claude:new/)
   expect(created.actual.access).toBe('contact')
+  expect(created.actual.permission).toBe('plan')
+  expect(created.actual.permission_source).toBe('explicit')
   expect(backend.levels.get(created.session_id)).toBe('contact')
   expect(backend.grants.find(g => g.target === created.session_id)).toMatchObject({ level: 'contact', source: { kind: 'session', sessionId: 'claude:c1' }, sourceSession: 'claude:c1' })
-  const createCall = backend.adminCalls.find(c => c.method === 'admin.create')
+  const createCall = backend.adminCalls.find(c => c.method === 'admin.create' && c.args.title === '新 Claude 目标')
   expect(createCall.args).toMatchObject({ cwd: '/work/c1', title: '新 Claude 目标', model: 'claude-test-model', effort: 'high', permissionMode: 'plan' })
   expect(backend.getRequest(created.request_id).status).toBe('queued')
   const envelope = backend.mailbox.claude.find(item => item.envelope.requestId === created.request_id)
@@ -295,8 +306,7 @@ test('Claude 管理者：list 合并离线官方索引；create 不当越权、�
 
 test('Claude 管理者：Claude 目标走本机 admin，DSH 目标经 relay 路由，不冒名调用 Claude admin', async ($, on) => {
   const backend = makeBackend()
-  const engine = { mode: 'default', rules: [], directories: [] }
-  const clock = await startHost($, on, { backend, engine })
+  const clock = await startHost($, on, { backend })
   backend.grantUser('claude:c1', 'manage')
   backend.adminSessions.push({ rawId: 'target', id: 'claude:target', title: 'Claude 生命周期目标', cwd: '/work/target',
     runtime: 'claude', live: true, running: true, archived: false, managed_by_plugin: true,
@@ -319,16 +329,10 @@ test('Claude 管理者：Claude 目标走本机 admin，DSH 目标经 relay 路�
   expect(backend.relayCalls[0]).not.toHaveProperty('callerPermission')
   expect(backend.relayCalls[0].args).not.toHaveProperty('tool_use_id')
   expect(backend.relayCalls[0].args).not.toHaveProperty('consent')
-  engine.rules.push({ behavior: 'allow', rule: 'Bash(*)', source: 'test' })
-  const blockedByRules = JSON.parse((await $.tool.call({ tool: MANAGE_FULL, action: 'create', runtime: 'dsh', workspace: '/work/d1', permission: 'read-only', title: '额外规则阻断' })).result)
-  expect(blockedByRules.status).toBe('needs_user')
-  expect(backend.relayCalls).toHaveLength(1)
-  engine.rules.length = 0
   const crossCreate = JSON.parse((await $.tool.call({ tool: MANAGE_FULL, action: 'create', runtime: 'dsh', workspace: '/work/d1', permission: 'read-only', title: '跨宿主测试', message: '只读创建', tool_use_id: 'tu-create' })).result)
   expect(crossCreate).toMatchObject({ status: 'completed', routed: true })
   expect(backend.relayCalls).toHaveLength(2)
-  expect(backend.relayCalls[1].callerPermission).toEqual({ mode: 'default', rulesClean: true })
-  expect(backend.relayCalls[1].callerPermission).not.toHaveProperty('rules')
+  expect(backend.relayCalls[1]).not.toHaveProperty('callerPermission')
   expect(backend.relayCalls[1].args).toMatchObject({ action: 'create', runtime: 'dsh', workspace: '/work/d1', permission: 'read-only', title: '跨宿主测试', message: '只读创建' })
   expect(backend.relayCalls[1].args).not.toHaveProperty('tool_use_id')
   expect(backend.relayCalls[1].args).not.toHaveProperty('callerPermission')
@@ -336,52 +340,69 @@ test('Claude 管理者：Claude 目标走本机 admin，DSH 目标经 relay 路�
   await clock.advance(1200)
 })
 
-test('Claude 管理者 create：用官方 state.get 模式比较上限，默认 access=none，显式授权不超过自己', async ($, on) => {
+test('Claude 管理者 create：默认权限来自插件设置，显式请求不得高于上限；access 默认 none 且可显式转授', async ($, on) => {
   const backend = makeBackend()
-  const engine = { mode: 'default', rules: [], directories: [] }
-  const clock = await startHost($, on, { backend, engine })
+  const clock = await startHost($, on, { backend })
   backend.grantUser('claude:c1', 'manage')
   const creates = () => backend.adminCalls.filter(c => c.method === 'admin.create').length
+  const createCall = title => backend.adminCalls.find(c => c.method === 'admin.create' && c.args.title === title)
 
-  // 同模式下创建不需要额外确认；省略 permission 就是 Claude 默认。
-  for (const mode of ['default', 'plan', 'dontAsk', 'acceptEdits', 'auto', 'bypassPermissions']) {
-    engine.mode = mode
-    const args = { tool: MANAGE_FULL, action: 'create', workspace: '/work/c1', title: '同级 ' + mode }
-    if (mode !== 'default') args.permission = mode
-    const ok = JSON.parse((await $.tool.call(args)).result)
-    expect(ok.status).toBe('completed')
-    expect(ok.actual.permission).toBe(mode)
-    expect(ok.actual.access).toBe('none')
-    expect(backend.levels.get(ok.session_id) || 'none').toBe('none')
-  }
-  expect(creates()).toBe(6)
+  // 用户设置默认 full：省略 permission 就按设置创建，不因调用者当前是哪种模式而追问。
+  const full = JSON.parse((await $.tool.call({ tool: MANAGE_FULL, action: 'create', workspace: '/work/c1', title: '默认全权' })).result)
+  expect(full.status).toBe('completed')
+  expect(full.actual.permission).toBe('bypassPermissions')
+  expect(full.actual.permission_source).toBe('plugin_setting')
+  expect(full.actual.access).toBe('none')
+  expect(backend.levels.get(full.session_id) || 'none').toBe('none')
+  expect(createCall('默认全权').args.permissionMode).toBe('bypassPermissions')
+  expect(creates()).toBe(1)
 
-  // 不能借新建会话得到比当前模式更高的自动权限。
-  for (const [caller, requested] of [['default', 'acceptEdits'], ['plan', 'acceptEdits'], ['dontAsk', 'acceptEdits'], ['acceptEdits', 'bypassPermissions'], ['auto', 'bypassPermissions']]) {
-    engine.mode = caller
-    const denied = JSON.parse((await $.tool.call({ tool: MANAGE_FULL, action: 'create', workspace: '/work/c1', permission: requested })).result)
-    expect(denied.status).toBe('needs_user')
-    expect(denied.caller_permission_mode).toBe(caller)
-  }
-  expect(creates()).toBe(6)
+  backend.settings.createdSessionPermission = 'workspace'
+  const tooHigh = JSON.parse((await $.tool.call({ tool: MANAGE_FULL, action: 'create', workspace: '/work/c1', title: '越级', permission: 'bypassPermissions' })).result)
+  expect(tooHigh.status).toBe('needs_user')
+  expect(tooHigh.requested_permission).toBe('bypassPermissions')
+  expect(tooHigh.configured_created_session_permission).toBe('workspace')
+  expect(creates()).toBe(1)
 
-  // 识别不了的宿主 mode 一律 fail closed。
-  engine.mode = 'invented-mode'
-  const unknown = JSON.parse((await $.tool.call({ tool: MANAGE_FULL, action: 'create', workspace: '/work/c1', permission: 'plan' })).result)
-  expect(unknown.status).toBe('needs_user')
-  expect(creates()).toBe(6)
-
-  engine.mode = 'acceptEdits'
   const managed = JSON.parse((await $.tool.call({ tool: MANAGE_FULL, action: 'create', workspace: '/work/c1', title: '带管理授权', permission: 'acceptEdits', access: 'manage' })).result)
   expect(managed.status).toBe('completed')
+  expect(managed.actual.permission).toBe('acceptEdits')
+  expect(managed.actual.permission_source).toBe('explicit')
   expect(managed.actual.access).toBe('manage')
   expect(backend.levels.get(managed.session_id)).toBe('manage')
   expect(backend.grants.find(g => g.target === managed.session_id)).toMatchObject({ level: 'manage', source: { kind: 'session', sessionId: 'claude:c1' }, sourceSession: 'claude:c1' })
-  expect(creates()).toBe(7)
+  expect(createCall('带管理授权').args.permissionMode).toBe('acceptEdits')
+  expect(creates()).toBe(2)
+
+  const defaultWorkspace = JSON.parse((await $.tool.call({ tool: MANAGE_FULL, action: 'create', workspace: '/work/c1', title: '默认工作区' })).result)
+  expect(defaultWorkspace.status).toBe('completed')
+  expect(defaultWorkspace.actual.permission).toBe('acceptEdits')
+  expect(defaultWorkspace.actual.permission_source).toBe('plugin_setting')
+  expect(createCall('默认工作区').args.permissionMode).toBe('acceptEdits')
+  expect(creates()).toBe(3)
+
+  backend.settings.createdSessionPermission = 'readonly'
+  const tooHighForReadonly = JSON.parse((await $.tool.call({ tool: MANAGE_FULL, action: 'create', workspace: '/work/c1', permission: 'acceptEdits' })).result)
+  expect(tooHighForReadonly.status).toBe('needs_user')
+  expect(tooHighForReadonly.configured_created_session_permission).toBe('readonly')
+  expect(creates()).toBe(3)
+  const readonly = JSON.parse((await $.tool.call({ tool: MANAGE_FULL, action: 'create', workspace: '/work/c1', title: '默认只读' })).result)
+  expect(readonly.status).toBe('completed')
+  expect(readonly.actual.permission).toBe('plan')
+  expect(readonly.actual.permission_source).toBe('plugin_setting')
+  expect(createCall('默认只读').args.permissionMode).toBe('plan')
+  expect(creates()).toBe(4)
+
+  backend.settings.createdSessionPermission = 'full'
+  const lower = JSON.parse((await $.tool.call({ tool: MANAGE_FULL, action: 'create', workspace: '/work/c1', title: '显式较低', permission: 'plan' })).result)
+  expect(lower.status).toBe('completed')
+  expect(lower.actual.permission).toBe('plan')
+  expect(lower.actual.permission_source).toBe('explicit')
+  expect(creates()).toBe(5)
 
   const invalid = JSON.parse((await $.tool.call({ tool: MANAGE_FULL, action: 'create', workspace: '/work/c1', title: '非法档位', permission: 'acceptEdits', access: 'owner' })).result)
   expect(invalid.status).toBe('failed')
   expect(invalid.reason).toContain('access 只能是')
-  expect(creates()).toBe(7)
+  expect(creates()).toBe(5)
   await clock.advance(1200)
 })

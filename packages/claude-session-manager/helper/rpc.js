@@ -70,7 +70,6 @@ async function relayManage(payload) {
   const callId = 'adm-' + randomUUID()
   await enqueue('dsh', {
     kind: 'manager_action', callId, fromId, fromTitle: payload.fromTitle || '', fromCwd: payload.fromCwd || '',
-    ...(payload.callerPermission ? { callerPermission: payload.callerPermission } : {}),
     args: payload.args, createdAt: Date.now(), expiresAt: Date.now() + 60000,
   })
   const deadline = Date.now() + 55000
@@ -96,6 +95,7 @@ async function dispatch(method, a) {
   const ledger = new Ledger()
   switch (method) {
     case 'ledger.levels': return { value: [...(await ledger.levels()).entries()] }
+    case 'ledger.getSettings': return { value: await ledger.getSettings() }
     case 'ledger.levelOf': return { value: await ledger.levelOf(a.key) }
     case 'ledger.listGrants': return { value: await ledger.listGrants(a.options || {}) }
     case 'ledger.listRequests': return { value: await ledger.listRequests() }

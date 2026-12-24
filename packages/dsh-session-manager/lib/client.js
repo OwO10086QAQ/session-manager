@@ -8,6 +8,7 @@
       const NS = "dsh-session-manager";
       const ACCESS_PATH = "/session-manager/access";
       const OVERVIEW_PATH = "/session-manager/overview";
+      const SETTINGS_PATH = "/session-manager/settings";
       const CHANGE_EVENT = "dsh-session-manager:access-changed";
       const PANE_KEY = "session-manager-access";
       const SECTION_ID = "dsh-session-manager";
@@ -91,7 +92,16 @@
         "settings.loading": "\u6B63\u5728\u8BFB\u53D6\u4F1A\u8BDD\u4E0E\u6388\u6743\u2026",
         "settings.loadFailed": "\u8BFB\u53D6\u4F1A\u8BDD\u5217\u8868\u5931\u8D25",
         "settings.generated": "\u5217\u8868\u751F\u6210\u4E8E",
-        "settings.selectLevel": "\u8BBE\u4E3A"
+        "settings.selectLevel": "\u8BBE\u4E3A",
+        "settings.createdPermission.title": "\u7BA1\u7406\u4F1A\u8BDD\u521B\u5EFA\u7684\u4F1A\u8BDD\u7684\u9ED8\u8BA4\u6743\u9650",
+        "settings.createdPermission.description": "\u4F5C\u4E3A\u7BA1\u7406\u8005\u65B0\u5EFA DSH \u6216 Claude Code \u4F1A\u8BDD\u65F6\u7684\u9ED8\u8BA4\u6267\u884C\u6743\u9650\uFF0C\u4E5F\u662F\u53EF\u663E\u5F0F\u8BF7\u6C42\u7684\u4E0A\u9650\u3002\u9ED8\u8BA4\u5B8C\u5168\u6743\u9650\u3002",
+        "settings.createdPermission.hint": "\u53EA\u5F71\u54CD\u6B64\u540E\u65B0\u521B\u5EFA\u7684\u4F1A\u8BDD\uFF0C\u4E0D\u6539\u53D8\u5DF2\u6709\u4F1A\u8BDD\u3001\u4F1A\u8BDD\u7BA1\u7406\u6863\u4F4D\u6216\u56E2\u961F\u534F\u4F5C\u3002",
+        "settings.createdPermission.full": "\u5B8C\u5168\u6743\u9650",
+        "settings.createdPermission.full.desc": "DSH\uFF1A\u5B8C\u5168\u8BBF\u95EE\uFF0C\u65E0\u9700\u5BA1\u6279 \xB7 Claude Code\uFF1AbypassPermissions\uFF0C\u8DF3\u8FC7\u6743\u9650\u786E\u8BA4",
+        "settings.createdPermission.workspace": "\u5DE5\u4F5C\u533A\u53EF\u5199",
+        "settings.createdPermission.workspace.desc": "DSH\uFF1A\u5DE5\u4F5C\u533A\u53EF\u5199 \xB7 Claude Code\uFF1AacceptEdits\uFF0C\u5DE5\u4F5C\u533A\u5185\u7F16\u8F91\u514D\u786E\u8BA4",
+        "settings.createdPermission.readonly": "\u53EA\u8BFB",
+        "settings.createdPermission.readonly.desc": "DSH\uFF1A\u53EA\u8BFB \xB7 Claude Code\uFF1Aplan\uFF0C\u4EC5\u89C4\u5212"
       };
       const en = {
         "section": "Session manager",
@@ -167,7 +177,16 @@
         "settings.loading": "Loading sessions and grants\u2026",
         "settings.loadFailed": "Could not load the session list",
         "settings.generated": "List generated",
-        "settings.selectLevel": "Set to"
+        "settings.selectLevel": "Set to",
+        "settings.createdPermission.title": "Default execution permission for manager-created sessions",
+        "settings.createdPermission.description": "Default execution permission used when a manager creates a DSH or Claude Code session, and the ceiling for an explicit request. Defaults to Full access.",
+        "settings.createdPermission.hint": "Applies only to sessions created from now on. It does not change existing sessions, session-access levels, or Agent Team collaboration.",
+        "settings.createdPermission.full": "Full access",
+        "settings.createdPermission.full.desc": "DSH: Danger full access, no approvals \xB7 Claude Code: bypassPermissions, skip permission prompts",
+        "settings.createdPermission.workspace": "Workspace writable",
+        "settings.createdPermission.workspace.desc": "DSH: Workspace writable \xB7 Claude Code: acceptEdits, edits inside the workspace do not prompt",
+        "settings.createdPermission.readonly": "Read-only",
+        "settings.createdPermission.readonly.desc": "DSH: Read-only \xB7 Claude Code: plan, planning only"
       };
       let fallbackT = function(key) {
         return key;
@@ -328,6 +347,13 @@
             setNonce(function(n) {
               return n + 1;
             });
+          },
+          applySettings: function(settings) {
+            if (!overviewCache) return;
+            const data = Object.assign({}, overviewCache, { settings });
+            overviewEpoch += 1;
+            overviewCache = data;
+            setState({ data, error: null, loading: false });
           },
           applySnapshot: function(snapshot) {
             if (snapshot && snapshot.session_id) {
@@ -726,7 +752,10 @@
         const [expanded, setExpanded] = React.useState(null);
         const [busy, setBusy] = React.useState(false);
         const [feedback, setFeedback] = React.useState(null);
+        const [settingBusy, setSettingBusy] = React.useState(false);
+        const [settingFeedback, setSettingFeedback] = React.useState(null);
         const sessions = overview.state.data ? overview.state.data.sessions : [];
+        const createdPermission = overview.state.data && overview.state.data.settings && overview.state.data.settings.createdSessionPermission || "full";
         const workspaceOptions = React.useMemo(function() {
           const seen = /* @__PURE__ */ new Map();
           for (const session of sessions) {
@@ -796,6 +825,20 @@
           });
           setFeedback(null);
         };
+        const changeCreatedPermission = async function(next) {
+          if (settingBusy || next === createdPermission) return;
+          setSettingBusy(true);
+          setSettingFeedback(null);
+          try {
+            const payload = await requestJson("POST", SETTINGS_PATH, { created_session_permission: next });
+            if (payload && payload.settings) overview.applySettings(payload.settings);
+            setSettingFeedback({ notice: t(payload && payload.changed === false ? "noChange" : "saved") });
+          } catch (error) {
+            setSettingFeedback({ error: t("actionFailed") + ": " + errorMessage(error) });
+          } finally {
+            setSettingBusy(false);
+          }
+        };
         const secondary = "var(--dsw-alias-label-secondary, #8a8a8a)";
         const primary = "var(--dsw-alias-label-primary, inherit)";
         const border = "1px solid var(--dsw-alias-border-l1, rgba(128,128,128,0.28))";
@@ -823,6 +866,47 @@
           ),
           h("button", { type: "button", onClick: overview.reload, style: { border, borderRadius: 6, background: "transparent", color: primary, font: "inherit", fontSize: 12, padding: "5px 9px", cursor: "pointer", whiteSpace: "nowrap" } }, t("settings.refresh"))
         ));
+        if (overview.state.data) {
+          rootChildren.push(h(
+            "section",
+            { key: "createdPermission", "aria-label": t("settings.createdPermission.title"), style: { display: "flex", flexDirection: "column", gap: 8, padding: 12, border, borderRadius: 10 } },
+            h("h3", { style: { margin: 0, fontSize: 14, fontWeight: 600, color: primary } }, t("settings.createdPermission.title")),
+            h("p", { style: { margin: 0, fontSize: 12, lineHeight: "18px", color: secondary } }, t("settings.createdPermission.description")),
+            h(
+              "div",
+              { role: "radiogroup", "aria-label": t("settings.createdPermission.title"), style: { display: "flex", flexDirection: "column", gap: 6 } },
+              ["full", "workspace", "readonly"].map(function(option) {
+                const selected = createdPermission === option;
+                return h(
+                  "button",
+                  {
+                    key: option,
+                    type: "button",
+                    role: "radio",
+                    "aria-checked": selected,
+                    disabled: settingBusy,
+                    "data-created-permission": option,
+                    onClick: function() {
+                      void changeCreatedPermission(option);
+                    },
+                    style: { display: "flex", flexDirection: "column", gap: 3, width: "100%", textAlign: "left", padding: "8px 10px", borderRadius: 8, border: "1px solid " + (selected ? "var(--dsw-alias-brand-primary, #4c78ff)" : "var(--dsw-alias-border-l1, rgba(128,128,128,0.28))"), background: selected ? "var(--dsw-alias-interactive-bg-hover, rgba(127,127,127,0.12))" : "transparent", color: primary, font: "inherit", cursor: settingBusy ? "not-allowed" : "pointer", opacity: settingBusy ? 0.55 : 1 }
+                  },
+                  h(
+                    "span",
+                    { style: { display: "flex", justifyContent: "space-between", gap: 8, fontSize: 13, fontWeight: 600 } },
+                    h("span", null, t("settings.createdPermission." + option)),
+                    selected ? h("span", { style: { fontSize: 11, color: "var(--dsw-alias-brand-primary, #4c78ff)" } }, t("selected")) : null
+                  ),
+                  h("span", { style: { fontSize: 12, lineHeight: "18px", color: secondary } }, t("settings.createdPermission." + option + ".desc"))
+                );
+              })
+            ),
+            settingBusy ? h("div", { role: "status", "aria-live": "polite", style: { fontSize: 12, color: secondary } }, t("busy")) : null,
+            settingFeedback && settingFeedback.error ? h("div", { role: "alert", style: { fontSize: 12, color: "var(--dsw-alias-state-error-primary, #cc5555)" } }, settingFeedback.error) : null,
+            settingFeedback && settingFeedback.notice ? h("div", { role: "status", "aria-live": "polite", style: { fontSize: 12, color: secondary } }, settingFeedback.notice) : null,
+            h("p", { style: { margin: 0, fontSize: 11, lineHeight: "17px", color: secondary } }, t("settings.createdPermission.hint"))
+          ));
+        }
         rootChildren.push(h(
           "div",
           { key: "filters", style: { display: "flex", flexWrap: "wrap", gap: 8, alignItems: "center" } },

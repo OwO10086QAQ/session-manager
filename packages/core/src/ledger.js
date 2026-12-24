@@ -6,6 +6,8 @@ import { randomUUID } from 'node:crypto'
 import { setTimeout as sleep } from 'node:timers/promises'
 
 export const LEVELS = Object.freeze(['contact', 'manage'])
+export const CREATED_SESSION_PERMISSION_LEVELS = Object.freeze(['full', 'workspace', 'readonly'])
+export const DEFAULT_CREATED_SESSION_PERMISSION = 'full'
 const LEVEL_RANK = { contact: 1, manage: 2 }
 export const STATE_VERSION = 1
 
@@ -170,6 +172,31 @@ export class Ledger {
 
   async levels() {
     return effectiveLevels(await this.read())
+  }
+
+  /** User policy shared by both host plugins. This is deliberately not a
+   * model-facing tool: only the local settings UI can change it. */
+  async getSettings() {
+    const stored = (await this.read()).settings?.createdSessionPermission
+    if (stored === undefined) return { createdSessionPermission: DEFAULT_CREATED_SESSION_PERMISSION }
+    if (!CREATED_SESSION_PERMISSION_LEVELS.includes(stored)) {
+      throw ledgerError('BAD_SETTINGS', 'createdSessionPermission in the ledger is not valid')
+    }
+    return { createdSessionPermission: stored }
+  }
+
+  /** Set the default execution permission for sessions created through session_manage. */
+  async setSettings({ createdSessionPermission } = {}) {
+    if (!CREATED_SESSION_PERMISSION_LEVELS.includes(createdSessionPermission)) {
+      throw ledgerError('BAD_SETTING', 'createdSessionPermission must be full, workspace, or readonly')
+    }
+    return this.#mutate(state => {
+      if (state.settings?.createdSessionPermission === createdSessionPermission) {
+        return { write: false, value: { changed: false, settings: { createdSessionPermission } } }
+      }
+      state.settings = { ...(state.settings || {}), createdSessionPermission }
+      return { value: { changed: true, settings: { createdSessionPermission } } }
+    })
   }
 
   async levelOf(target) {

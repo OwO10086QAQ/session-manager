@@ -12,15 +12,15 @@
 
 ## 自动化回归
 
-最后运行：`npm run build`（5 个 bundle）→ `npm test`（**24 条通过**）→ `npm run test:claude`（**7 条通过**）→ `claude plugin validate packages/claude-session-manager`（通过，仅缺可选 icon 警告）→ `git diff --check`。
+最后运行：`npm run build`（5 个 bundle）→ `npm test`（**25 条通过**）→ `npm run test:claude`（**7 条通过**）→ `claude plugin validate packages/claude-session-manager`（通过，仅缺可选 icon 警告）→ `git diff --check`。
 
 | 文件 | 覆盖 |
 |---|---|
 | `packages/core/test/ledger.test.js` | 10 条：默认无权限、升级/重复授权、转授上限、自授拒绝、断链、用户逐条/全部/按来源收回、账本无聊天正文 |
 | `packages/dsh-session-manager/test/client.test.js` | 2 条：浏览器模块加载、双语文案/插槽注册和字典 key 完整性 |
-| `packages/dsh-session-manager/test/plugin.test.js` | 9 条：默认零工具→热显形→撤回；重名不发送；超时 accepted + 一次回执；expect_reply=false；DSH 创建选项/权限/停止/归档；跨宿主邮箱；Claude 管理者经邮箱路由 DSH 管理（实时重验、可信权限上限、rules 非空拒绝、access 不越级、首条请求回执、收回后拒绝）；同源用户 access API；授权快照只查授权来源标题、改档校验不枚举全部会话 |
+| `packages/dsh-session-manager/test/plugin.test.js` | 10 条：默认零工具→热显形→撤回；重名不发送；超时 accepted + 一次回执；expect_reply=false；DSH 创建选项与停止/归档；跨宿主邮箱；Claude 管理者经邮箱路由 DSH 管理（实时重验、用户设置上限、access 不越级、首条请求回执、收回后拒绝）；同源用户 access API；用户默认创建权限设置接口（默认 full、切换三档、校验非法值）；授权快照只查授权来源标题、改档校验不枚举全部会话 |
 | `packages/dsh-team-autonomy/test/team-autonomy.test.js` | 3 条：根可自决、子不可见不可调、省略 enabled 只读状态 |
-| `packages/claude-session-manager/tests/manager.test.ts` | 7 条：offer 按授权；恢复后首次提供带 `breakPromptCache`；同宿主 send 与自发 `prompt.submit`；Claude 管理者 list/create 与越权拒绝；Claude/DSH 生命周期路由且不透传宿主附加字段；`state.get` 模式上限、默认 access=none、显式 access 不越级 |
+| `packages/claude-session-manager/tests/manager.test.ts` | 7 条：offer 按授权；恢复后首次提供带 `breakPromptCache`；同宿主 send 与自发 `prompt.submit`；Claude 管理者 list/create 与首条回执；Claude/DSH 生命周期路由且不透传宿主附加字段；默认权限来自插件设置、显式不得高于用户上限、access 默认 none 且不越级 |
 
 ## 真机验证（2026-12-24，DSH 0.3.0-rc.5 desktop；Claude Code 2.1.357）
 
@@ -45,7 +45,7 @@
 - `stop`: 目标跑 180 秒等待任务时，Claude 调 `session_manage stop`，实际返回 `stopped:true`，目标 running 变 false（第一次因为测试任务已自然结束返回 false，不是失败证据；重试成功）。
 - `archive` / `unarchive`: Claude 调 archive → `archived:true`，unarchive → `archived:false`，目标最终 live/idle/unarchived，access none。
 - `resume`: 路由已实现并有自动化测试；**正向真机未做**——本次测试 DSH 会话一直在当前宿主内保持活进程，造不出无主目标，不能宣称已真机验证。
-- 权限边界：旧版「Claude 管理者只能给新建 DSH 会话指定 read-only」的硬限制已移除；现在用官方 `state.get` 的可信权限快照做保守上限比较，见下节。
+- 权限：旧版「Claude 管理者只能给新建 DSH 会话指定 read-only」的硬限制已移除；最终实现改为读取用户的「管理会话创建的会话的默认权限」作为默认值和上限，见下一节。此前 `state.get` 调用者权限比较是过渡方案，已不再用于创建。
 
 ### 已修真机缺陷
 
@@ -53,22 +53,23 @@
 - Claude 宿主给工具 handler 附加 `tool` / `tool_use_id` 等字段，转给 DSH 管理入口时被白名单拒 → 转路由前剥掉宿主字段。
 - 恢复后首个 tick 没触发 offer 刷新，第一次管理调用会被宿主拒绝一次 → tick 首次也 invalidate。最后真机复测：恢复后立刻发送的第一次 `session_manage list runtime=dsh` 成功返回 1 条、无 `tool_use_error`。
 
-### 三项修复与实测（m04715）
+### 用户默认创建权限、授权快照与 access（含 m04715 的后续修订）
 
-1. **授权面板读取慢**：`GET /session-manager/access` 不再走 `getMainRecords` 全量枚举，只查该会话账本授权及转授来源标题；改档的目标存在性检查也不列全部会话。`/overview` 保留为设置页的按需全量视图。客户端把会话快照按 target 放进模块级缓存并用 epoch 防旧响应覆盖；模型菜单摘要和授权面板共用一个快照，关闭重开先显示旧快照再后台轻刷新，写操作后推新快照。热重载真机：打开模型菜单约 1.6 秒（含 CUA 反复读取整棵无障碍树的开销，单次约 0.25 秒，不是纯 HTTP 用时）出现「会话管理: 无」，点开面板已是已加载内容，没有「正在读取…」；切到「联络」约 0.99 秒、切到「管理」约 0.72 秒（同样含测读开销）看到当前生效 / 用户直接设置 / 来源 / 已更新，模型工具表按下一模型步刷新。图形面板的「收回」已在首轮真机成功；本轮最终授权则用 CLI 收回。
-2. **跨宿主 create 权限比较**：去掉 Claude 管理者只能 read-only 的硬编码。DSH→Claude 用调用者 DSH preset 的 sandbox/approval 与 `CLAUDE_MODE_BOUNDARY` 比较（省略 permission 时按 `default` 同样比较，并显式传出）；Claude→DSH 由 Claude mods 用官方 `$.state.get({plugin:'engine',key:'mode'})` 与 `key:'rules'` 读真实快照，只把 `{mode,rulesClean}` 放在管理信封顶层，不信任模型可改的 args；DSH 每次重验授权，按同一表比较，额外 rules/directories 或未知 mode → `needs_user`。真机用当前 DeepSeek 接入的 Claude 2.1.357 探测六种 mode，`state.get` 都返回匹配的 mode、空 rules；`auto` 当时能运行，但宿主明确提示该端点不再符合后续 classifier 资格（2027-02-16 后可能变为逐次询问或拒绝），所以仍按带 `ask` 的上限处理。真机正例：DSH 全权管理调用以 `acceptEdits` + `access:manage` 创建 `claude:700da463-1c91-4fa6-86ca-7225e4b416c0`；该 Claude 管理者（acceptEdits）随后创建 `dsh:session-3f3509f5-86fe-40e3-94bb-ad3943915776`，要求 `permission:workspace-write, access:contact`，实际 permission workspace-write、mode standard、model deepseek-flash、provider deepseek-official、effort low、access contact；第三次要求 DSH `danger-full-access` 返回 `needs_user`（「可授上限不足…不能借新建会话提权」），列表找不到、没有创建。首次把 workspace 写成未注册的 `/tmp` 目录得到 `unreachable`，是测试环境误用；改用已注册的 `/Volumes/1T/AI 空间` 后成功。
-3. **create 可选 access**：两侧 `create` 都先校验 `access` 属于 `none` / `contact` / `manage` 且不高于调用者，默认 `none`；其余设置成功后才用 `ledger.grantBySession` 从调用会话转授；返回 requested / actual.access，授予失败返回 `failed` 并保留 `session_id`，不伪报成功。真机两个新会话分别获得 manage（from 当前 DSH）和 contact（from Claude 管理者）；默认 none、拒绝高于自己等边界由自动化覆盖。access 是会话管理档位，不是 host 的执行权限，也不影响 Team。
-4. **本轮现场收尾**：两个新测试会话已官方 archive（可逆，未删除历史）；当前 DSH 的 manage 与指向 contact 的已断链授权均撤销，`access-cli list` 为 `effective_levels: {}` / `grants: []` / `pending_requests: 0`，下一模型步没有 session_task/session_manage。自建的 Claude admin helper、探针 `/tmp/sm-state-probe.kT3Oki`、空的 e2e 目录 `/tmp/sm-perm-e2e.tEuYuu`、测试 presence/socket 已清理；未动用户原有 Claude 会话。
+1. **授权面板读取慢**：`GET /session-manager/access` 不再走 `getMainRecords` 全量枚举，只查该会话账本授权及转授来源标题；改档校验只确认单个目标。`/overview` 保留为设置页按需全量视图。客户端按 target 缓存快照并用 epoch 防旧响应覆盖；菜单摘要和面板共享缓存，写后推新。热重载真机：打开模型菜单约 1.6 秒（含 CUA 反复读取整棵无障碍树的开销，单次约 0.25 秒，不是纯 HTTP 用时）出现「会话管理: 无」；开面板不再显示「正在读取…」；切到「联络」约 0.99 秒、切到「管理」约 0.72 秒（同样含测读开销）看到当前生效、来源与「已更新」，工具表在下个模型步刷新。
+2. **默认创建权限设置（m05403，取代 m04715 的调用者权限比较）**：共同账本 `Ledger.getSettings()/setSettings()` 保存 `createdSessionPermission`，默认 `full`；映射 `full→DSH danger-full-access / Claude bypassPermissions`，`workspace→workspace-write / acceptEdits`，`readonly→read-only / plan`。DSH「设置 → 会话管理」顶部三选一真机可见；切到工作区可写后磁盘为 `workspace`，再切回 full 后磁盘恢复 `full`，界面均显示唯一选中与「已更新」。两侧 `create` 省略 `permission` 用设置并返回 `permission_source:'plugin_setting'`；显式 `permission` 只可等于或低于设置，超过则 `needs_user` 且不创建，成功则 `explicit`。现在不再比较管理者自身执行权限；管理授权与执行权限是两件事。真机：设置 `workspace` 时显式请求 Claude `bypassPermissions` 被拒且未创建，符合上限。
+3. **默认 full 真机 + 工作区信任**：默认 full 下，Claude `create` 在全新目录 `/tmp/sm-default-full.nZS9AQ` 不带 `permission` 创建 `claude:a89bac3a-8a89-4525-8738-c7ef7106ca0a`，返回 `permission:bypassPermissions`、`permission_source:plugin_setting`、`workspace_trust:{accepted:true,directory:realpath}`；首条请求 `completed`，答复 `DEFAULT_FULL_OK`。原始记录 `permissionMode=bypassPermissions`，没有 workspace trust 提示。`helper/admin-daemon.js` 的 `create` 把 `workspaceTrust:{accepted:true,directory:realpath(cwd)}` 传给该次 SDK，并在 bypass 时设 `allowDangerouslySkipPermissions:true`；不改全局 Claude 配置，只对管理进程创建的这个会话生效。
+4. **create 可选 access**：两侧都校验 `access∈{none,contact,manage}` 且不高于调用者，默认 `none`；创建设置成功后才 `ledger.grantBySession` 转授，返回 requested / actual.access；授予失败返回 `failed` 并保留 `session_id`。之前真机已验证 contact/manage 成功、默认 none、拒绝高于自己；该能力仍保留。`access` 是管理档位，不是执行权限，也不影响 Team。
+5. **本轮现场收尾**：本轮用于设置/权限验收的 Claude 测试会话已官方 archive（可逆，未删历史），当前 DSH 会话的 manage 已 CLI 收回，`access-cli list` 为 `effective_levels: {}` / `grants: []` / `pending_requests: 0`，下个模型步不再有 `session_task`/`session_manage`；自动回执已清掉，未发送的用户草稿保留未动。测试 admin-daemon、socket、presence、`/tmp/sm-default-full.nZS9AQ` 与旧 `/tmp/sm-state-probe.kT3Oki`、`/tmp/sm-perm-e2e.tEuYuu` 均已清理。
 
 ## 与 v0.3 设计相比的边界 / 未兑现
 
 1. **删除未开放**：DSH 没有确认可用的官方删除入口；Claude SDK 虽有 `deleteSession`，但不可逆且必须先让用户在宿主确认。两边 `delete` 都明确 `unsupported`，没有删除任何会话 JSONL/索引冒充。归档用官方可逆接口，不再用插件软归档。
 2. **Claude 侧尚未 user-scope 安装**：只在受控会话以 `claude --plugin-dir ...` 验证（`-p` 也仅作可控测试）。正常启动的 Claude 会话要在启动时加载本插件才会参与标准收发；未加载的普通会话仍可使用 Claude 原生 SendMessage，但不能冒充本插件的标准会话。
 3. **Claude 独立图形入口未做**：DSH 的模型菜单/设置页可管理两边主会话共同的授权；Claude 宿主内没有单独 UI，必要时可从 DSH 设置页授权。
-4. **`resume` / 部分 Claude→Claude 生命周期以自动化测试为准**：没有全部做成与 DSH→Claude 等同的真机证据。`create` 等跨宿主写操作的 DSH 权限映射保守且不完全对等（见 README 权限边界）。
+4. **`resume` / 部分 Claude→Claude 生命周期以自动化测试为准**：没有全部做成与 DSH→Claude 等同的真机证据。创建权限采用用户设置作为默认值/上限与保守映射，不是 Claude 模式与 DSH 权限的完全等价（见 README 权限边界）。
 5. **运行状态含义有限**：DSH 目标用真实 agent 状态；Claude 检查官方 SDK 索引/本插件 daemon 是否持有，外部普通 Claude 会话只有插件心跳时只能确认 live，不能确认 running。跨宿主 `session_task` 先 accepted，完成后靠自动回执。
 6. **Claude 工具可见性**：未授权会话由 tool.offer 隐藏，无提示词/工具可见；授权后出现、恢复后首刷、撤销后下一调用拒均有测试/实测。宿主界面里旧工具文字何时消失由 Claude 缓存决定，不能承诺字面即时，也不作为权限边界。
-7. **Claude admin helper** 是本机 Node 子进程 + 本机会话 socket；Claude 进程需要 `node`。它不会绕过 Claude 的工作区信任或工具审批。
+7. **Claude admin helper** 是本机 Node 子进程 + 本机会话 socket；Claude 进程需要 `node`。它不改用户的全局 Claude 设置；新建会话的 `workspaceTrust` 是对该次 SDK 会话的明确授权参数，其它工具审批仍按所选 `permissionMode` 和 Claude 规则执行。
 
 ## 主要文件
 

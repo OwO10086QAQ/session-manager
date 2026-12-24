@@ -16,6 +16,7 @@ window.__ModuleLoader__.load({
     const NS = 'dsh-session-manager'
     const ACCESS_PATH = '/session-manager/access'
     const OVERVIEW_PATH = '/session-manager/overview'
+    const SETTINGS_PATH = '/session-manager/settings'
     const CHANGE_EVENT = 'dsh-session-manager:access-changed'
     const PANE_KEY = 'session-manager-access'
     const SECTION_ID = 'dsh-session-manager'
@@ -103,6 +104,15 @@ window.__ModuleLoader__.load({
       'settings.loadFailed': '读取会话列表失败',
       'settings.generated': '列表生成于',
       'settings.selectLevel': '设为',
+      'settings.createdPermission.title': '管理会话创建的会话的默认权限',
+      'settings.createdPermission.description': '作为管理者新建 DSH 或 Claude Code 会话时的默认执行权限，也是可显式请求的上限。默认完全权限。',
+      'settings.createdPermission.hint': '只影响此后新创建的会话，不改变已有会话、会话管理档位或团队协作。',
+      'settings.createdPermission.full': '完全权限',
+      'settings.createdPermission.full.desc': 'DSH：完全访问，无需审批 · Claude Code：bypassPermissions，跳过权限确认',
+      'settings.createdPermission.workspace': '工作区可写',
+      'settings.createdPermission.workspace.desc': 'DSH：工作区可写 · Claude Code：acceptEdits，工作区内编辑免确认',
+      'settings.createdPermission.readonly': '只读',
+      'settings.createdPermission.readonly.desc': 'DSH：只读 · Claude Code：plan，仅规划',
     }
 
     const en = {
@@ -180,6 +190,15 @@ window.__ModuleLoader__.load({
       'settings.loadFailed': 'Could not load the session list',
       'settings.generated': 'List generated',
       'settings.selectLevel': 'Set to',
+      'settings.createdPermission.title': 'Default execution permission for manager-created sessions',
+      'settings.createdPermission.description': 'Default execution permission used when a manager creates a DSH or Claude Code session, and the ceiling for an explicit request. Defaults to Full access.',
+      'settings.createdPermission.hint': 'Applies only to sessions created from now on. It does not change existing sessions, session-access levels, or Agent Team collaboration.',
+      'settings.createdPermission.full': 'Full access',
+      'settings.createdPermission.full.desc': 'DSH: Danger full access, no approvals · Claude Code: bypassPermissions, skip permission prompts',
+      'settings.createdPermission.workspace': 'Workspace writable',
+      'settings.createdPermission.workspace.desc': 'DSH: Workspace writable · Claude Code: acceptEdits, edits inside the workspace do not prompt',
+      'settings.createdPermission.readonly': 'Read-only',
+      'settings.createdPermission.readonly.desc': 'DSH: Read-only · Claude Code: plan, planning only',
     }
 
     let fallbackT = function (key) { return key }
@@ -318,6 +337,13 @@ window.__ModuleLoader__.load({
       return {
         state: state,
         reload: function () { setNonce(function (n) { return n + 1 }) },
+        applySettings: function (settings) {
+          if (!overviewCache) return
+          const data = Object.assign({}, overviewCache, { settings: settings })
+          overviewEpoch += 1
+          overviewCache = data
+          setState({ data: data, error: null, loading: false })
+        },
         applySnapshot: function (snapshot) {
           if (snapshot && snapshot.session_id) {
             snapshotCache.set(snapshot.session_id, snapshot)
@@ -616,7 +642,10 @@ window.__ModuleLoader__.load({
       const [expanded, setExpanded] = React.useState(null)
       const [busy, setBusy] = React.useState(false)
       const [feedback, setFeedback] = React.useState(null)
+      const [settingBusy, setSettingBusy] = React.useState(false)
+      const [settingFeedback, setSettingFeedback] = React.useState(null)
       const sessions = overview.state.data ? overview.state.data.sessions : []
+      const createdPermission = (overview.state.data && overview.state.data.settings && overview.state.data.settings.createdSessionPermission) || 'full'
 
       const workspaceOptions = React.useMemo(function () {
         const seen = new Map()
@@ -682,6 +711,19 @@ window.__ModuleLoader__.load({
         setFeedback(null)
       }
 
+      const changeCreatedPermission = async function (next) {
+        if (settingBusy || next === createdPermission) return
+        setSettingBusy(true)
+        setSettingFeedback(null)
+        try {
+          const payload = await requestJson('POST', SETTINGS_PATH, { created_session_permission: next })
+          if (payload && payload.settings) overview.applySettings(payload.settings)
+          setSettingFeedback({ notice: t(payload && payload.changed === false ? 'noChange' : 'saved') })
+        } catch (error) {
+          setSettingFeedback({ error: t('actionFailed') + ': ' + errorMessage(error) })
+        } finally { setSettingBusy(false) }
+      }
+
       const secondary = 'var(--dsw-alias-label-secondary, #8a8a8a)'
       const primary = 'var(--dsw-alias-label-primary, inherit)'
       const border = '1px solid var(--dsw-alias-border-l1, rgba(128,128,128,0.28))'
@@ -698,6 +740,33 @@ window.__ModuleLoader__.load({
         ),
         h('button', { type: 'button', onClick: overview.reload, style: { border: border, borderRadius: 6, background: 'transparent', color: primary, font: 'inherit', fontSize: 12, padding: '5px 9px', cursor: 'pointer', whiteSpace: 'nowrap' } }, t('settings.refresh'))
       ))
+      if (overview.state.data) {
+        rootChildren.push(h('section', { key: 'createdPermission', 'aria-label': t('settings.createdPermission.title'), style: { display: 'flex', flexDirection: 'column', gap: 8, padding: 12, border: border, borderRadius: 10 } },
+          h('h3', { style: { margin: 0, fontSize: 14, fontWeight: 600, color: primary } }, t('settings.createdPermission.title')),
+          h('p', { style: { margin: 0, fontSize: 12, lineHeight: '18px', color: secondary } }, t('settings.createdPermission.description')),
+          h('div', { role: 'radiogroup', 'aria-label': t('settings.createdPermission.title'), style: { display: 'flex', flexDirection: 'column', gap: 6 } },
+            ['full', 'workspace', 'readonly'].map(function (option) {
+              const selected = createdPermission === option
+              return h('button', {
+                key: option, type: 'button', role: 'radio', 'aria-checked': selected, disabled: settingBusy,
+                'data-created-permission': option,
+                onClick: function () { void changeCreatedPermission(option) },
+                style: { display: 'flex', flexDirection: 'column', gap: 3, width: '100%', textAlign: 'left', padding: '8px 10px', borderRadius: 8, border: '1px solid ' + (selected ? 'var(--dsw-alias-brand-primary, #4c78ff)' : 'var(--dsw-alias-border-l1, rgba(128,128,128,0.28))'), background: selected ? 'var(--dsw-alias-interactive-bg-hover, rgba(127,127,127,0.12))' : 'transparent', color: primary, font: 'inherit', cursor: settingBusy ? 'not-allowed' : 'pointer', opacity: settingBusy ? 0.55 : 1 },
+              },
+                h('span', { style: { display: 'flex', justifyContent: 'space-between', gap: 8, fontSize: 13, fontWeight: 600 } },
+                  h('span', null, t('settings.createdPermission.' + option)),
+                  selected ? h('span', { style: { fontSize: 11, color: 'var(--dsw-alias-brand-primary, #4c78ff)' } }, t('selected')) : null
+                ),
+                h('span', { style: { fontSize: 12, lineHeight: '18px', color: secondary } }, t('settings.createdPermission.' + option + '.desc'))
+              )
+            })
+          ),
+          settingBusy ? h('div', { role: 'status', 'aria-live': 'polite', style: { fontSize: 12, color: secondary } }, t('busy')) : null,
+          settingFeedback && settingFeedback.error ? h('div', { role: 'alert', style: { fontSize: 12, color: 'var(--dsw-alias-state-error-primary, #cc5555)' } }, settingFeedback.error) : null,
+          settingFeedback && settingFeedback.notice ? h('div', { role: 'status', 'aria-live': 'polite', style: { fontSize: 12, color: secondary } }, settingFeedback.notice) : null,
+          h('p', { style: { margin: 0, fontSize: 11, lineHeight: '17px', color: secondary } }, t('settings.createdPermission.hint'))
+        ))
+      }
       rootChildren.push(h('div', { key: 'filters', style: { display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center' } },
         h('input', {
           type: 'search', 'aria-label': t('settings.searchLabel'), placeholder: t('settings.searchPlaceholder'),

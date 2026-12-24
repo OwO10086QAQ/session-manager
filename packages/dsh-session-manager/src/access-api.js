@@ -7,10 +7,11 @@
  * never names an actor; the host connection decides whether the caller may
  * reach the route at all.
  */
-import { LEVELS } from '../../core/src/ledger.js'
+import { LEVELS, CREATED_SESSION_PERMISSION_LEVELS } from '../../core/src/ledger.js'
 
 export const ACCESS_ROUTE_PATH = '/session-manager/access'
 export const OVERVIEW_ROUTE_PATH = '/session-manager/overview'
+export const SETTINGS_ROUTE_PATH = '/session-manager/settings'
 const MAX_BODY_BYTES = 4096
 const RANK = { none: 0, contact: 1, manage: 2 }
 const CHOICES = ['none', ...LEVELS]
@@ -144,9 +145,13 @@ export function createAccessService({ ledger, getMainRecords, syncAll, lookupTit
     }
   }
 
+  async function settings() {
+    return await ledger.getSettings()
+  }
+
   async function overview() {
     const records = await getMainRecords()
-    const [levels, grants] = await Promise.all([ledger.levels(), ledger.listGrants()])
+    const [levels, grants, currentSettings] = await Promise.all([ledger.levels(), ledger.listGrants(), settings()])
     const titles = new Map(records.map(record => [record.id, record.title || '']))
     const grantsByTarget = new Map()
     for (const grant of grants) {
@@ -188,7 +193,19 @@ export function createAccessService({ ledger, getMainRecords, syncAll, lookupTit
     sessions.sort((a, b) => (RANK[b.effective_level] - RANK[a.effective_level])
       || (Number(b.live) - Number(a.live))
       || (a.title || a.id).localeCompare(b.title || b.id, 'zh-CN'))
-    return { sessions, generated_at: Date.now() }
+    return { sessions, generated_at: Date.now(), settings: currentSettings }
+  }
+
+  async function changeSettings(body) {
+    if (!isPlainObject(body)) throw httpError(400, 'invalid-body', '请求体必须是 JSON 对象。')
+    const extra = Object.keys(body).filter(key => key !== 'created_session_permission')
+    if (extra.length) throw httpError(400, 'invalid-request', '设置接口只接受 created_session_permission。')
+    const wanted = body.created_session_permission
+    if (!CREATED_SESSION_PERMISSION_LEVELS.includes(wanted)) {
+      throw httpError(400, 'invalid-permission', 'created_session_permission 只能是 full、workspace 或 readonly。')
+    }
+    const out = await ledger.setSettings({ createdSessionPermission: wanted })
+    return { ok: true, changed: Boolean(out.changed), settings: out.settings }
   }
 
   async function change(body) {
@@ -298,7 +315,33 @@ export function createAccessService({ ledger, getMainRecords, syncAll, lookupTit
     catch (error) { return sendJson(res, 500, { ok: false, error: { code: 'internal-error', message: error?.message || String(error) } }) }
   }
 
-  return { snapshot, overview, change, handleAccess, handleOverview }
+  async function handleSettings(req, res, host = req) {
+    const rejection = rejectionOf(host, req)
+    if (rejection !== undefined) return sendJson(res, rejection, { ok: false, error: { code: 'forbidden', message: '当前连接不能访问本地设置接口。' } })
+    const method = String(req.method || 'GET').toUpperCase()
+    if (method === 'GET') {
+      try { return sendJson(res, 200, { ok: true, settings: await settings() }) }
+      catch (error) { return sendJson(res, 500, { ok: false, error: { code: error?.code || 'internal-error', message: error?.message || String(error) } }) }
+    }
+    if (method !== 'POST') {
+      res.statusCode = 405
+      res.setHeader('allow', 'GET, POST')
+      res.setHeader('cache-control', 'no-store')
+      res.end()
+      return 405
+    }
+    const contentType = headerOf(req, 'content-type').split(';', 1)[0]?.trim().toLowerCase()
+    if (contentType !== 'application/json') return sendJson(res, 415, { ok: false, error: { code: 'unsupported-media-type', message: 'content-type 必须是 application/json。' } })
+    try {
+      return sendJson(res, 200, await changeSettings(await readJsonBody(req)))
+    } catch (error) {
+      return sendJson(res, Number.isInteger(error?.status) ? error.status : 500, {
+        ok: false, error: { code: error?.code || 'internal-error', message: error?.message || String(error) },
+      })
+    }
+  }
+
+  return { snapshot, overview, settings, change, changeSettings, handleAccess, handleOverview, handleSettings }
 }
 
 /** Attach the routes on a context that may expose the optional webServer. */
@@ -307,6 +350,7 @@ export function attachAccessRoutes(ctx, deps) {
   const definitions = [
     { path: ACCESS_ROUTE_PATH, handle: (host, req, res) => service.handleAccess(req, res, host) },
     { path: OVERVIEW_ROUTE_PATH, handle: (host, req, res) => service.handleOverview(req, res, host) },
+    { path: SETTINGS_ROUTE_PATH, handle: (host, req, res) => service.handleSettings(req, res, host) },
   ]
   function attach(host) {
     const server = host.webServer

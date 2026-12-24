@@ -22,26 +22,22 @@ DSH 与 Claude 两个插件共用 `~/.dsh/session-manager/ledger.json`（可用 
 |---|---|---|
 | `session_task` 找会话并发请求/消息；唯一标题才发送，重名返回 candidates | 支持，目标可见任务、发起方可收到自动回执 | 支持 |
 | `session_manage` 的 list / status / grant / revoke / list_access | 支持；可见 DSH 与 Claude 主会话（含已保存的 Claude 历史会话） | 支持；Claude 历史由官方 SDK 列出，DSH 只列当前有在线心跳的主会话 |
-| `create` 一次设工作区、标题、模型、推理等级、执行权限等真实可选项，可选 `access`（`none` / `contact` / `manage`，默认 `none`，不得高于自己），可附首条请求 | 对 DSH、Claude 均可（Claude 无同义 mode/provider 时明确 `unsupported`；按真实权限上限比较） | 对 DSH、Claude 均可；跨宿主比较走宿主可信权限快照，真机验过 `acceptEdits` → `workspace-write` + `contact` 及越级拒绝 |
+| `create` 一次设工作区、标题、模型、推理等级等；执行权限省略时用用户的「管理会话创建的会话的默认权限」，显式只可等于或更低；可选 `access`（`none` / `contact` / `manage`，默认 `none`，不得高于自己），可附首条请求 | 对 DSH、Claude 均可（Claude 无同义 mode/provider 时明确 `unsupported`） | 对 DSH、Claude 均可；与 DSH 管理者读同一份用户设置 |
 | `stop` / `resume` / `archive` / `unarchive` | 对 DSH、Claude 目标均接入；DSH→Claude 的完整生命周期已真机验过 | 对 DSH、Claude 目标均接入；对 DSH 真机验过 stop/archive/unarchive，resume 仅自动化测试，未做正向真机 |
 | `delete` | `unsupported`：不删会话文件、索引或日志来冒充删除 | `unsupported` |
 | 用户图形入口：模型菜单「会话管理：无 / 联络 / 管理」，设置页按工作区找会话、看来源、改档、收回 | 已实现并真机验证 | 在 DSH 设置页也能看到并改 Claude 主会话的授权；Claude 宿主内尚无独立图形页 |
 
 授权档位只有 `contact`（联络，只见 `session_task`）与 `manage`（管理，两工具都可见）。管理档可在不超过自己档位的范围内转授，不能改自己、不能撤用户或别的来源给的授权；来源断链后其转授失效。授权变更后，下一次真正执行还会实时重验账本，不靠模型「看见没看见」。
 
-**创建时的执行权限比较（保守上限，不是模式名等价）**：
+**新建会话的执行权限：用户设置是默认值，也是上限**
 
-| Claude permission mode | 在 DSH 的 sandbox + approval 坐标里能证明的上限 |
-|---|---|
-| `default` / `plan` / `dontAsk` | `read-only` + `ask` |
-| `acceptEdits` | `workspace-write` + `ask` |
-| `auto` | `danger-full-access` + `ask`（保留 classifier 防护，不能当作 bypass） |
-| `bypassPermissions` | `danger-full-access` + `never` |
+DSH「设置 → 会话管理」顶部有「管理会话创建的会话的默认权限」：`full`（完全权限，默认，对应 DSH `danger-full-access` / Claude `bypassPermissions`）、`workspace`（工作区可写，对应 `workspace-write` / `acceptEdits`）、`readonly`（只读，对应 `read-only` / `plan`）。设置保存在共同账本；两边管理者读同一份，只影响之后新建的会话，不改已有会话、授权档位或 Team。
 
-- DSH 管理者创建 Claude 会话时，用自己当前 preset 的 sandbox/approval 对比请求模式（省略时按 `default`）在表里的上限；请求超出 → `needs_user`。Claude 本机管理者同样通过官方 `state.get` 读当前 `mode` 并与上限比较。读不到或未知 mode 就 `needs_user`，不默默降级。
-- Claude 管理者跨宿主创建 DSH 会话时，Claude mods 通过官方 `$.state.get({plugin:'engine', key:'mode'|'rules'})` 读真实 mode 与 rules；只有没有额外权限规则或额外目录时才把快照随内部管理信封送给 DSH（不放进模型可改的参数），DSH 每次重验授权并再次比较。读不到、未知 mode、有额外 rules/directories → `needs_user`。
-- 真机：`acceptEdits` 的 Claude 管理者建出 `workspace-write` + `access=contact` 的 DSH 目标；请求 `danger-full-access` 被拒绝且没有创建。DSH 以完全权限也可创建 `acceptEdits` 的 Claude 会话。这是基线能力的保守边界，不覆盖用户逐次审批、宿主 allow/deny 规则或工作区信任；不能据它声称两个宿主的权限模型完全等价。
-- `create` 的 `access` 是创建成功后的**会话管理档位转授**，不是执行权限：默认 `none`，不能超过自己，写共同账本，`actual.access` 回传；授权写入失败会返回 `failed` 并保留新会话 `session_id`。它不会开启或修改 Team。
+- `create` 省略 `permission` 时用设置里的档位；显式 `permission` 可以更低或等同，超过用户设置的上限就返回 `needs_user`，不创建。这里不再比较管理者自身的执行权限：管理授权与用户设置的执行权限上限是两件事。宿主支持的权限名逐项校验，并按保守能力边界比较上限。
+- `requested.permission` / `actual.permission` 与 `permission_source`（`plugin_setting` 或 `explicit`）一起返回。`permission` 是执行权限，和 `access` 管理档位独立：`access` 默认 `none`，不能高于调用者当前档位，不会改变执行权限，也不会开启 Team。
+- 映射是保守的可比上限，不是模式完全等价；实际工具与规则仍由宿主执行（Claude 的 allow/deny/ask 规则、DSH 的审批与沙箱）。`full` 里的 Claude `bypassPermissions` 会跳过常规权限确认，适合用户明确信任管理会话的场景；把设置改为 `workspace` 或 `readonly` 会立即约束之后的新建。
+- Claude 新目录的信任：`admin-daemon` 创建会话时对 Agent SDK 显式传入 `workspaceTrust: { accepted: true, directory: realpath(cwd) }`，仅作用于管理进程创建的该会话，不改用户的全局 Claude 配置。2026-12-24 真机：设置切到 `workspace` 后显式请求 `bypassPermissions` 被拒且没有创建；切回默认 `full` 后，不带 `permission` 在全新目录 `/tmp/sm-default-full.nZS9AQ` 创建 Claude 会话成功，原始记录为 `permissionMode=bypassPermissions`、`permission_source=plugin_setting`，最终答复 `DEFAULT_FULL_OK`，全文没有任何 workspace trust 提示，请求走到 `completed`。
+- 实现备注：m04715 那套「用 Claude 当前 mode/rules 与调用者权限比较、Claude→DSH 只能只读」已在 m05403 被本节的用户设置策略取代；`state.get` 权限快照不再用于创建。
 - Team 协作与会话管理是两层，互不授予。`dsh-team-autonomy` 是独立插件；管理工具没有 team 参数。
 
 ## 授权：用户入口
@@ -58,7 +54,7 @@ node packages/dsh-session-manager/lib/access-cli.js grant claude:<uuid> contact
 node packages/dsh-session-manager/lib/access-cli.js revoke dsh:<sessionId>
 ```
 
-两轮真机测试后已收回测试授权（包括全部临时 Claude / DSH 测试会话和当前 DSH 主会话），最终账本没有有效授权。
+本轮设置与权限验收后已再次收回全部测试授权：账本 `list` 为 `effective_levels: {}` / `grants: []` / `pending_requests: 0`，当前会话工具表已没有 `session_task` / `session_manage`。临时测试会话用官方接口可逆归档，未删除历史。
 
 ## 本地构建与测试
 
@@ -66,7 +62,7 @@ node packages/dsh-session-manager/lib/access-cli.js revoke dsh:<sessionId>
 cd "/Volumes/1T/AI 空间/session-manager"
 npm install
 npm run build          # 生成 DSH 的 lib、Claude 的 hooks 和 DSH 浏览器 bundle
-npm run test:all       # Node 24 条 + Claude mods 7 条
+npm run test:all       # Node 25 条 + Claude mods 7 条
 npm run test:claude    # 需要 PATH 中有支持 mods 的 claude 2.1.287+
 claude plugin validate packages/claude-session-manager
 ```
@@ -81,7 +77,7 @@ DSH 侧两个包已在当前 desktop profile 以本地 link 安装并启用；�
 - 跨宿主到 Claude 的 `session_task` 先返回 `accepted`，完成或失败后由 Claude mods 自动交回一条可见回执；没有同步阻塞等它整轮结束。DSH 目标在同一进程内可等；超时仍为 `accepted` + 日后回执。
 - Claude 的在线心跳来自插件；`running` 只在管理进程确认该会话当前在跑时为真，外部普通 Claude 会话可能只能发现为 live，忙闲未知。未加载本插件的 Claude 历史会话可由 SDK 索引列出，但不能派任务，需用 resume 接管（仅在无人持有该 UUID 时）。
 - Claude 工具不暴露给未授权会话由 `tool.offer` 逐次决定；无授权会话看不到本插件工具定义或提示词。授权后出现、resume 时首个工具清单刷新、撤销后下一次调用被拒均有自动化测试；Claude 界面文字何时消失受宿主缓存影响，别把它当作安全边界。DSH 按 Agent 在下一次模型步重新取工具表。
-- 没有群聊/广播、子 Agent 管理、跨机器通信；不复制 Team 状态；不替用户越过工作区信任或工具审批。
+- 没有群聊/广播、子 Agent 管理、跨机器通信；不复制 Team 状态，不修改用户全局 Claude 设置。管理创建的执行权限采用用户在设置里指定的默认值/上限；Claude 新目录的 `workspaceTrust` 只针对管理进程创建的那次 SDK 会话。其他权限和审批由宿主按所选模式、规则与用户配置决定。
 
 ## 目录
 

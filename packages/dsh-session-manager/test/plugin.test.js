@@ -351,14 +351,30 @@ test('expect_reply=false 投递即 delivered；管理动作可转授、按来源
   assert.equal(unsupported.status, 'unsupported')
 })
 
-test('create 一次设置工作区、模式、权限、模型、标题并附首条消息；不能借创建提权', async t => {
+test('create 的默认执行权限由用户插件设置控制、不能超过上限；access 转授独立于执行权限', async t => {
   const h = await harness({ callerPermission: 'workspace-write' })
   t.after(() => h.cleanup())
   await h.ledger.grantByUser('dsh:a', 'manage')
   await until(() => !!h.tool(h.a, 'session_manage'), '管理工具出现')
+
+  // 默认设置是 full：即使调用者自身 preset 只是 workspace-write、宿主默认也是 workspace-write，新建仍得到完全权限。
+  const full = await h.invoke(h.a, 'session_manage', { action: 'create', workspace: '工作区乙', title: '默认全权的初始会话' })
+  assert.equal(full.status, 'completed')
+  const fullRaw = full.session_id.slice(4)
+  assert.equal(full.actual.permission, 'danger-full-access')
+  assert.equal(full.actual.permission_source, 'plugin_setting')
+  assert.equal(h.sessionPermission.get(fullRaw), 'danger-full-access')
+  assert.equal(await h.ledger.levelOf(full.session_id), 'none')
+  assert.equal(h.createCalls, 1)
+
+  // 用户把创建默认权限降为工作区可写；显式要求更高会被挡下且不会先建空会话。
+  const changed = await h.ledger.setSettings({ createdSessionPermission: 'workspace' })
+  assert.equal(changed.changed, true)
   const escalated = await h.invoke(h.a, 'session_manage', { action: 'create', workspace: '工作区乙', permission: 'danger-full-access' })
   assert.equal(escalated.status, 'needs_user')
-  assert.equal(h.createCalls, 0)
+  assert.equal(escalated.requested_permission, 'danger-full-access')
+  assert.equal(escalated.configured_created_session_permission, 'workspace')
+  assert.equal(h.createCalls, 1)
 
   const out = await h.invoke(h.a, 'session_manage', {
     action: 'create', workspace: '工作区乙', title: '新建的测试会话', mode: 'creative', permission: 'workspace-write',
@@ -370,6 +386,8 @@ test('create 一次设置工作区、模式、权限、模型、标题并附首�
   assert.equal(h.titles.get(raw), '新建的测试会话')
   assert.equal(h.sessionMode.get(raw), 'creative')
   assert.equal(h.sessionPermission.get(raw), 'workspace-write')
+  assert.equal(out.actual.permission, 'workspace-write')
+  assert.equal(out.actual.permission_source, 'explicit')
   assert.equal(h.agents.get(raw).selection().model, 'big-model')
   assert.equal(h.agents.get(raw).selection().reasoningEffort, 'low')
   assert.equal(out.actual.provider, 'deepseek')
@@ -385,10 +403,12 @@ test('create 一次设置工作区、模式、权限、模型、标题并附首�
   const badAccess = await h.invoke(h.a, 'session_manage', { action: 'create', workspace: '工作区乙', access: 'owner' })
   assert.equal(badAccess.status, 'failed')
   assert.match(badAccess.reason, /access 只能是/)
-  assert.equal(h.createCalls, 1)
+  assert.equal(h.createCalls, 2)
 
   const delegated = await h.invoke(h.a, 'session_manage', { action: 'create', workspace: '工作区甲', title: '创建时带授权', access: 'contact' })
   assert.equal(delegated.status, 'completed')
+  assert.equal(delegated.actual.permission, 'workspace-write')
+  assert.equal(delegated.actual.permission_source, 'plugin_setting')
   assert.equal(delegated.actual.access, 'contact')
   assert.equal(await h.ledger.levelOf(delegated.session_id), 'contact')
   const delegateAgent = h.agents.get(delegated.session_id.slice(4))
@@ -396,6 +416,7 @@ test('create 一次设置工作区、模式、权限、模型、标题并附首�
   assert.equal(h.tool(delegateAgent, 'session_manage'), undefined)
   const grants = await h.ledger.listGrants({ target: delegated.session_id })
   assert.ok(grants.some(g => g.source.kind === 'session' && g.source.sessionId === 'dsh:a' && g.level === 'contact'))
+  assert.equal(h.createCalls, 3)
 })
 
 test('跨宿主：发布 DSH presence，DSH→Claude 请求进 Claude 信箱，Claude→DSH 请求被送达并回执', async t => {
@@ -455,7 +476,7 @@ test('跨宿主：发布 DSH presence，DSH→Claude 请求进 Claude 信箱，C
   assert.deepEqual(onlyClaude.sessions.map(x => x.id), ['claude:cc1'])
 })
 
-test('Claude 管理者经邮箱路由 DSH 管理：实时重验授权、可信权限上限与 access 转授、首条请求回执与收回后拒绝', async t => {
+test('Claude 管理者经邮箱路由 DSH 管理：实时重验授权、用户设置控制默认权限与上限、access 转授、首条请求回执与收回后拒绝', async t => {
   const h = await harness({ defaultPermission: 'workspace-write' })
   t.after(() => h.cleanup())
   await h.ledger.grantByUser('claude:cm', 'manage')
@@ -469,9 +490,9 @@ test('Claude 管理者经邮箱路由 DSH 管理：实时重验授权、可信�
     }, 'manager_result ' + callId, 4000)
     return found
   }
-  const send = async (callId, args, extra = {}) => {
+  const send = async (callId, args) => {
     await enqueue('dsh', { kind: 'manager_action', callId, fromId: 'claude:cm', fromTitle: 'Claude 管家',
-      fromCwd: '/work/cm', ...extra, args, createdAt: Date.now(), expiresAt: Date.now() + 60000 }, process.env)
+      fromCwd: '/work/cm', args, createdAt: Date.now(), expiresAt: Date.now() + 60000 }, process.env)
     return await waitResult(callId)
   }
 
@@ -482,34 +503,34 @@ test('Claude 管理者经邮箱路由 DSH 管理：实时重验授权、可信�
   assert.equal(env.result.stopped, true)
   assert.equal(h.b.cancelled, 1)
 
-  // No host-supplied permission snapshot means no trustworthy comparison.
-  env = await send('adm-create-1', { action: 'create', workspace: '工作区乙' })
-  assert.equal(env.result.status, 'needs_user')
-  assert.equal(h.createCalls, 0)
+  // 默认 full：不再需要 Claude 报权限快照，也不比较管理者自身 preset；用户设置让新建 DSH 得到完全权限。
+  env = await send('adm-create-default-full', { action: 'create', workspace: '工作区乙', title: 'Claude 管家的全权子任务' })
+  assert.equal(env.result.status, 'completed')
+  assert.equal(env.result.actual.permission, 'danger-full-access')
+  assert.equal(env.result.actual.permission_source, 'plugin_setting')
+  assert.equal(env.result.actual.access, 'none')
+  assert.equal(h.sessionPermission.get(env.result.session_id.slice(4)), 'danger-full-access')
+  assert.equal(await h.ledger.levelOf(env.result.session_id), 'none')
+  assert.equal(h.createCalls, 1)
 
-  // A real default-mode snapshot has a read-only + ask ceiling, so the
-  // DSH default (workspace-write + ask) is still refused.
-  env = await send('adm-create-default-write', { action: 'create', workspace: '工作区乙' },
-    { callerPermission: { mode: 'default', rulesClean: true } })
+  // 用户设置改为 workspace：默认与显式上限随之改变，越限不创建。
+  await h.ledger.setSettings({ createdSessionPermission: 'workspace' })
+  env = await send('adm-create-over-ceiling', { action: 'create', workspace: '工作区乙', permission: 'danger-full-access' })
   assert.equal(env.result.status, 'needs_user')
-  assert.equal(h.createCalls, 0)
-  assert.equal(env.result.caller_permission_mode, 'default')
-
-  // Extra Claude rules/directories make the cross-host ceiling unknowable.
-  env = await send('adm-create-extra-rules', { action: 'create', workspace: '工作区乙', permission: 'read-only' },
-    { callerPermission: { mode: 'acceptEdits', rulesClean: false } })
-  assert.equal(env.result.status, 'needs_user')
-  assert.equal(h.createCalls, 0)
+  assert.equal(env.result.requested_permission, 'danger-full-access')
+  assert.equal(env.result.configured_created_session_permission, 'workspace')
+  assert.equal(h.createCalls, 1)
 
   env = await send('adm-create-2', { action: 'create', workspace: '工作区乙', title: 'Claude 管家的只读子任务',
-    permission: 'read-only', access: 'contact', message: '请汇报状态', expect_reply: true },
-    { callerPermission: { mode: 'default', rulesClean: true } })
+    permission: 'workspace-write', access: 'contact', message: '请汇报状态', expect_reply: true })
   const created = env.result
   assert.equal(created.status, 'accepted')
   assert.match(created.session_id, /^dsh:new-/)
-  assert.equal(h.createCalls, 1)
+  assert.equal(h.createCalls, 2)
   const raw = created.session_id.slice(4)
-  assert.equal(h.sessionPermission.get(raw), 'read-only')
+  assert.equal(h.sessionPermission.get(raw), 'workspace-write')
+  assert.equal(created.actual.permission, 'workspace-write')
+  assert.equal(created.actual.permission_source, 'explicit')
   assert.equal(created.actual.access, 'contact')
   assert.equal(await h.ledger.levelOf(created.session_id), 'contact')
   assert.equal(h.titles.get(raw), 'Claude 管家的只读子任务')
@@ -535,38 +556,31 @@ test('Claude 管理者经邮箱路由 DSH 管理：实时重验授权、可信�
   assert.equal(req.status, 'completed')
   assert.ok(req.receiptSentAt)
 
-  // acceptEdits maps to workspace-write + ask and auto maps to
-  // danger-full-access + ask (not bypass). Access is delegated explicitly
-  // and remains bounded by the manager own manage level.
-  env = await send('adm-create-acceptedits', { action: 'create', workspace: '工作区乙', permission: 'workspace-write', access: 'manage' },
-    { callerPermission: { mode: 'acceptEdits', rulesClean: true } })
+  // access 是管理档位转授，不改变执行权限；新建时可以直接授予自己可转出的 manage。
+  env = await send('adm-create-access-manage', { action: 'create', workspace: '工作区乙', access: 'manage' })
   assert.equal(env.result.status, 'completed')
   assert.equal(env.result.actual.access, 'manage')
-  assert.equal(h.sessionPermission.get(env.result.session_id.slice(4)), 'workspace-write')
+  assert.equal(env.result.actual.permission, 'workspace-write')
+  assert.equal(env.result.actual.permission_source, 'plugin_setting')
   assert.equal(await h.ledger.levelOf(env.result.session_id), 'manage')
-  const acceptedAgent = h.agents.get(env.result.session_id.slice(4))
-  assert.ok(h.tool(acceptedAgent, 'session_manage'))
-  assert.equal(h.sessionMode.get(env.result.session_id.slice(4)), 'standard')
+  assert.ok(h.tool(h.agents.get(env.result.session_id.slice(4)), 'session_manage'))
+  assert.equal(h.createCalls, 3)
 
-  const callsBeforeAuto = h.createCalls
-  env = await send('adm-create-auto-needs-permission', { action: 'create', workspace: '工作区乙', permission: 'danger-full-access' },
-    { callerPermission: { mode: 'auto', rulesClean: true } })
+  // 用户设置再降为 readonly：显式 workspace-write 被挡，省略 permission 得到只读。
+  await h.ledger.setSettings({ createdSessionPermission: 'readonly' })
+  env = await send('adm-create-readonly-ceiling', { action: 'create', workspace: '工作区乙', permission: 'workspace-write' })
   assert.equal(env.result.status, 'needs_user')
-  assert.equal(env.result.caller_permission_mode, 'auto')
-  assert.equal(h.createCalls, callsBeforeAuto)
-  env = await send('adm-create-auto-ask', { action: 'create', workspace: '工作区乙', permission: 'full-ask' },
-    { callerPermission: { mode: 'auto', rulesClean: true } })
+  assert.equal(h.createCalls, 3)
+  env = await send('adm-create-readonly-default', { action: 'create', workspace: '工作区乙', title: 'Claude 管家的只读默认任务' })
   assert.equal(env.result.status, 'completed')
-  assert.equal(await h.ledger.levelOf(env.result.session_id), 'none', 'create defaults access to none')
-
-  env = await send('adm-create-bypass', { action: 'create', workspace: '工作区乙', permission: 'danger-full-access' },
-    { callerPermission: { mode: 'bypassPermissions', rulesClean: true } })
-  assert.equal(env.result.status, 'completed')
-  assert.equal(h.sessionPermission.get(env.result.session_id.slice(4)), 'danger-full-access')
+  assert.equal(h.sessionPermission.get(env.result.session_id.slice(4)), 'read-only')
+  assert.equal(env.result.actual.permission, 'read-only')
+  assert.equal(env.result.actual.permission_source, 'plugin_setting')
+  assert.equal(env.result.actual.access, 'none')
+  assert.equal(h.createCalls, 4)
 
   const callsBeforeBad = h.createCalls
-  env = await send('adm-create-bad-access', { action: 'create', workspace: '工作区乙', access: 'owner' },
-    { callerPermission: { mode: 'bypassPermissions', rulesClean: true } })
+  env = await send('adm-create-bad-access', { action: 'create', workspace: '工作区乙', access: 'owner' })
   assert.equal(env.result.status, 'failed')
   assert.match(env.result.reason, /access 只能是/)
   assert.equal(h.createCalls, callsBeforeBad)
@@ -649,6 +663,44 @@ test('同源授权接口：用户可改档、看见多来源警告、收回其�
   assert.equal(badOp.status, 400)
   const unknown = await h.http('/session-manager/access', { method: 'POST', body: { op: 'set_level', target: 'dsh:missing', level: 'contact' } })
   assert.equal(unknown.status, 404)
+})
+
+test('默认创建权限设置接口：默认全权，可改三档并持久化，非法值与其他字段被拒绝，overview 回显', async t => {
+  const h = await harness()
+  t.after(() => h.cleanup())
+  assert.ok(h.routes.has('/session-manager/settings'))
+  let out = await h.http('/session-manager/settings')
+  assert.equal(out.status, 200)
+  assert.equal(out.ok, true)
+  assert.equal(out.settings.createdSessionPermission, 'full')
+  out = await h.http('/session-manager/overview')
+  assert.equal(out.settings.createdSessionPermission, 'full')
+
+  out = await h.http('/session-manager/settings', { method: 'POST', body: { created_session_permission: 'workspace' } })
+  assert.equal(out.status, 200)
+  assert.equal(out.changed, true)
+  assert.equal(out.settings.createdSessionPermission, 'workspace')
+  assert.equal((await h.ledger.getSettings()).createdSessionPermission, 'workspace')
+  out = await h.http('/session-manager/overview')
+  assert.equal(out.settings.createdSessionPermission, 'workspace', '设置由共享账本持久化，并随总览返回')
+  out = await h.http('/session-manager/settings', { method: 'POST', body: { created_session_permission: 'workspace' } })
+  assert.equal(out.changed, false)
+  out = await h.http('/session-manager/settings', { method: 'POST', body: { created_session_permission: 'readonly' } })
+  assert.equal(out.settings.createdSessionPermission, 'readonly')
+
+  out = await h.http('/session-manager/settings', { method: 'POST', body: { created_session_permission: 'owner' } })
+  assert.equal(out.status, 400)
+  assert.equal(out.error.code, 'invalid-permission')
+  out = await h.http('/session-manager/settings', { method: 'POST', body: { created_session_permission: 'full', extra: 1 } })
+  assert.equal(out.status, 400)
+  assert.equal(out.error.code, 'invalid-request')
+  assert.equal((await h.ledger.getSettings()).createdSessionPermission, 'readonly', '被拒绝的写入不能改变设置')
+  out = await h.http('/session-manager/settings', { method: 'POST', headers: { 'content-type': 'text/plain' }, rawBody: '{}' })
+  assert.equal(out.status, 415)
+  out = await h.http('/session-manager/settings', { method: 'DELETE' })
+  assert.equal(out.status, 405)
+  out = await h.http('/session-manager/settings', { headers: { 'x-test-deny': '1' } })
+  assert.equal(out.status, 401)
 })
 
 test('授权快照只查授权来源标题，改档校验也不枚举全部会话', async t => {
