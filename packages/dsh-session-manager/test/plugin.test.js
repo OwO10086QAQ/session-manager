@@ -6,6 +6,7 @@ import { join } from 'node:path'
 import { apply } from '../src/index.js'
 import { Ledger } from '../../core/src/ledger.js'
 import { publishPresence, enqueue, listEnvelopes, readPresence } from '../../core/src/mailbox.js'
+import { ACCESS_TITLE_MARKS, stripAccessTitleMark } from '../../core/src/access-marks.js'
 
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
 const until = async (check, label = '条件', timeout = 3000) => {
@@ -536,7 +537,7 @@ test('Claude 管理者经邮箱路由 DSH 管理：实时重验授权、用户�
   assert.equal(created.actual.permission_source, 'explicit')
   assert.equal(created.actual.access, 'contact')
   assert.equal(await h.ledger.levelOf(created.session_id), 'contact')
-  assert.equal(h.titles.get(raw), 'Claude 管家的只读子任务')
+  assert.equal(h.titles.get(raw), ACCESS_TITLE_MARKS.contact + 'Claude 管家的只读子任务')
   let req = await h.ledger.getRequest(created.request_id)
   assert.equal(req.from, 'claude:cm')
   assert.equal(req.fromTitle, 'Claude 管家')
@@ -629,7 +630,7 @@ test('同源授权接口：用户可改档、看见多来源警告、收回其�
   assert.match(out.warning, /其他管理会话/)
   const delegated = out.snapshot.grants.find(grant => grant.source_kind === 'session')
   assert.ok(delegated)
-  assert.equal(delegated.source_title, '甲主会话')
+  assert.equal(stripAccessTitleMark(delegated.source_title), '甲主会话')
 
   out = await h.http('/session-manager/access', { method: 'POST', body: { op: 'set_level', target: 'dsh:b', level: 'contact', revoke_other_sources: true } })
   assert.equal(out.snapshot.effective_level, 'contact')
@@ -658,8 +659,8 @@ test('同源授权接口：用户可改档、看见多来源警告、收回其�
   const overview = await h.http('/session-manager/overview')
   assert.equal(overview.ok, true)
   assert.equal(overview.sessions.find(row => row.id === 'dsh:a').effective_level, 'manage')
-  assert.equal(overview.sessions.find(row => row.id === 'dsh:b').effective_level, 'none')
-  assert.equal(overview.sessions.find(row => row.id === 'dsh:b').grants.length, 0)
+  assert.equal(overview.sessions.some(row => row.id === 'dsh:b'), false, '设置页只返回仍有授权的会话')
+  assert.equal(overview.sessions.length, 1)
   const postOverview = await h.http('/session-manager/overview', { method: 'POST', body: {} })
   assert.equal(postOverview.status, 405)
   const badOp = await h.http('/session-manager/access', { method: 'POST', body: { op: 'make_admin', target: 'dsh:a' } })
@@ -722,7 +723,7 @@ test('授权快照只查授权来源标题，改档校验也不枚举全部会�
   assert.equal(first.status, 200)
   assert.equal(first.snapshot.effective_level, 'contact')
   const delegated = first.snapshot.grants.find(grant => grant.source_kind === 'session')
-  assert.equal(delegated.source_title, '甲主会话')
+  assert.equal(stripAccessTitleMark(delegated.source_title), '甲主会话')
   assert.equal(workspaceLists, 0, '快照不能走 getMainRecords 全量列表')
   assert.ok(titleReads.every(id => id === 'a'), '只读取转授来源的标题，不读所有会话')
 
@@ -730,5 +731,8 @@ test('授权快照只查授权来源标题，改档校验也不枚举全部会�
   assert.equal(changed.status, 200)
   assert.equal(changed.snapshot.effective_level, 'manage')
   assert.equal(workspaceLists, 0, '改档校验只用单会话存在性查询')
-  assert.ok(titleReads.every(id => id === 'a'))
+  await until(() => titleReads.includes('b'), '改档后只补读目标会话标题')
+  await until(() => h.titles.get('b') === ACCESS_TITLE_MARKS.manage + '乙目标', '改档后目标标题加上管理标记')
+  assert.equal(workspaceLists, 0, '目标标记同步仍然不能枚举全部会话')
+  assert.ok(titleReads.every(id => id === 'a' || id === 'b'))
 })

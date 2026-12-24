@@ -150,49 +150,36 @@ export function createAccessService({ ledger, getMainRecords, syncAll, lookupTit
   }
 
   async function overview() {
-    const records = await getMainRecords()
+    // The settings page only needs already-authorized sessions. Do not enumerate
+    // every session (the old full overview used to do that for its grant UI).
     const [levels, grants, currentSettings] = await Promise.all([ledger.levels(), ledger.listGrants(), settings()])
-    const titles = new Map(records.map(record => [record.id, record.title || '']))
+    const authorized = Array.from(levels).filter(function (entry) { return entry[1] !== 'none' }).map(function (entry) { return entry[0] })
+    if (authorized.length === 0) return { sessions: [], generated_at: Date.now(), settings: currentSettings }
     const grantsByTarget = new Map()
     for (const grant of grants) {
       if (!grantsByTarget.has(grant.target)) grantsByTarget.set(grant.target, [])
       grantsByTarget.get(grant.target).push(grant)
     }
-    const known = new Set(records.map(record => record.id))
-    const targets = records.map(record => ({ ...record }))
-    for (const target of grantsByTarget.keys()) {
-      if (known.has(target)) continue
-      targets.push({
-        id: target, rawId: target.replace(/^[^:]+:/, ''), title: '', cwd: '',
-        runtime: target.startsWith('claude:') ? 'claude' : 'dsh',
-        workspace: '', workspacePath: '', live: false, running: false, archived: false,
-        orphan: true,
-      })
-    }
-    const titleFor = id => titles.get(id) || id
-    const sessions = targets.map(record => {
-      const active = grantsByTarget.get(record.id) || []
-      const userGrant = active.find(grant => grant.source.kind === 'user' && grant.valid)
+    const sourceIds = grants
+      .filter(function (grant) { return grant.source && grant.source.kind === 'session' && grant.source.sessionId })
+      .map(function (grant) { return grant.source.sessionId })
+    const titles = await titlesFor(authorized.concat(sourceIds))
+    const titleFor = function (id) { return titles.get(id) || id }
+    const sessions = authorized.map(function (id) {
+      const active = grantsByTarget.get(id) || []
+      const userGrant = active.find(function (grant) { return grant.source.kind === 'user' && grant.valid })
+      const title = titles.get(id) || ''
       return {
-        id: record.id,
-        title: record.title || '',
-        runtime: record.runtime || 'dsh',
-        workspace: record.workspace || '',
-        workspace_id: record.workspaceId || '',
-        workspace_path: record.workspacePath || record.cwd || '',
-        cwd: record.cwd || '',
-        live: Boolean(record.live),
-        running: Boolean(record.running),
-        archived: Boolean(record.archived),
-        orphan: Boolean(record.orphan),
-        effective_level: levels.get(record.id) || 'none',
-        user_level: userGrant?.level || 'none',
-        grants: active.map(grant => grantView(grant, titleFor)),
+        id: id,
+        title: title,
+        runtime: id.startsWith('claude:') ? 'claude' : 'dsh',
+        orphan: !title,
+        effective_level: levels.get(id) || 'none',
+        user_level: userGrant ? userGrant.level : 'none',
+        grants: active.map(function (grant) { return grantView(grant, titleFor) }),
       }
     })
-    sessions.sort((a, b) => (RANK[b.effective_level] - RANK[a.effective_level])
-      || (Number(b.live) - Number(a.live))
-      || (a.title || a.id).localeCompare(b.title || b.id, 'zh-CN'))
+    sessions.sort(function (a, b) { return (RANK[b.effective_level] - RANK[a.effective_level]) || (a.title || a.id).localeCompare(b.title || b.id, 'zh-CN') })
     return { sessions, generated_at: Date.now(), settings: currentSettings }
   }
 

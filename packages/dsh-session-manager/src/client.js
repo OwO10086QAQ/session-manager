@@ -73,7 +73,7 @@ window.__ModuleLoader__.load({
       'locked': '当前菜单已锁定，暂时不能修改。',
       'footnote': '收回后，该会话在后续模型步骤中不再拿到相应工具；已经派出的请求和子 Agent 不受影响。这里只管理跨会话权限，不会切换智能体团队协作。',
       'settings.title': '会话管理',
-      'settings.description': '给任意主会话设定跨会话的联络或管理能力。全部主会话默认“无”：没有授权时，这两个工具和本插件的提示词都不可见。授权立即生效，也可以在这里查看来源、改档或收回。',
+      'settings.description': '授权在各会话的模型菜单「会话管理」中设置。',
       'settings.note': 'DSH 与 Claude Code 的主会话共享同一份账本。这里只改授权，不会停止正在运行的工作，也不会切换智能体团队协作。',
       'settings.searchLabel': '搜索会话',
       'settings.searchPlaceholder': '按标题、会话 ID、工作区或路径搜索',
@@ -89,7 +89,7 @@ window.__ModuleLoader__.load({
       'settings.showArchived': '显示已归档',
       'settings.showing': '当前显示',
       'settings.total': '主会话总数',
-      'settings.authorized': '已授权',
+      'settings.authorized': '已授权会话',
       'settings.untitled': '（无标题）',
       'settings.orphan': '找不到原始会话',
       'settings.online': '在线',
@@ -99,20 +99,21 @@ window.__ModuleLoader__.load({
       'settings.open': '设置授权',
       'settings.close': '收起',
       'settings.refresh': '刷新',
-      'settings.none': '没有匹配的主会话。',
-      'settings.loading': '正在读取会话与授权…',
-      'settings.loadFailed': '读取会话列表失败',
+      'settings.none': '还没有已授权的会话。',
+      'settings.loading': '正在读取…',
+      'settings.loadFailed': '读取失败',
       'settings.generated': '列表生成于',
       'settings.selectLevel': '设为',
-      'settings.createdPermission.title': '管理会话创建的会话的默认权限',
-      'settings.createdPermission.description': '作为管理者新建 DSH 或 Claude Code 会话时的默认执行权限，也是可显式请求的上限。默认完全权限。',
-      'settings.createdPermission.hint': '只影响此后新创建的会话，不改变已有会话、会话管理档位或团队协作。',
+      'settings.createdPermission.title': '新建会话的默认权限',
+      'settings.createdPermission.description': '管理者新建会话时的默认执行权限，也是显式请求的上限。',
+      'settings.createdPermission.hint': '仅影响之后新建的会话。',
       'settings.createdPermission.full': '完全权限',
       'settings.createdPermission.full.desc': 'DSH：完全访问，无需审批 · Claude Code：bypassPermissions，跳过权限确认',
       'settings.createdPermission.workspace': '工作区可写',
       'settings.createdPermission.workspace.desc': 'DSH：工作区可写 · Claude Code：acceptEdits，工作区内编辑免确认',
       'settings.createdPermission.readonly': '只读',
       'settings.createdPermission.readonly.desc': 'DSH：只读 · Claude Code：plan，仅规划',
+      'settings.revoke': '解除授权',
     }
 
     const en = {
@@ -159,7 +160,7 @@ window.__ModuleLoader__.load({
       'locked': 'This menu is locked and cannot be changed right now.',
       'footnote': 'After revocation this session stops receiving the relevant tools in later model steps; requests and subagents already dispatched are unaffected. This only manages cross-session access; it does not toggle Agent Team collaboration.',
       'settings.title': 'Session manager',
-      'settings.description': 'Set cross-session Contact or Manage access for any main session. Every main session defaults to None: without a grant, both tools and this plugin prompt are invisible. Grants take effect immediately; inspect sources, change levels or revoke them here.',
+      'settings.description': 'Set access from the Session access menu inside each session.',
       'settings.note': 'DSH and Claude Code main sessions share one ledger. This only changes grants: it does not stop running work or toggle Agent Team collaboration.',
       'settings.searchLabel': 'Search sessions',
       'settings.searchPlaceholder': 'Search by title, session ID, workspace or path',
@@ -175,7 +176,7 @@ window.__ModuleLoader__.load({
       'settings.showArchived': 'Show archived',
       'settings.showing': 'Showing',
       'settings.total': 'Total main sessions',
-      'settings.authorized': 'Authorized',
+      'settings.authorized': 'Authorized sessions',
       'settings.untitled': '(untitled)',
       'settings.orphan': 'Original session not found',
       'settings.online': 'Online',
@@ -185,20 +186,21 @@ window.__ModuleLoader__.load({
       'settings.open': 'Set access',
       'settings.close': 'Collapse',
       'settings.refresh': 'Refresh',
-      'settings.none': 'No matching main sessions.',
-      'settings.loading': 'Loading sessions and grants…',
-      'settings.loadFailed': 'Could not load the session list',
+      'settings.none': 'No authorized sessions yet.',
+      'settings.loading': 'Loading…',
+      'settings.loadFailed': 'Load failed',
       'settings.generated': 'List generated',
       'settings.selectLevel': 'Set to',
-      'settings.createdPermission.title': 'Default execution permission for manager-created sessions',
-      'settings.createdPermission.description': 'Default execution permission used when a manager creates a DSH or Claude Code session, and the ceiling for an explicit request. Defaults to Full access.',
-      'settings.createdPermission.hint': 'Applies only to sessions created from now on. It does not change existing sessions, session-access levels, or Agent Team collaboration.',
+      'settings.createdPermission.title': 'Default permission for new sessions',
+      'settings.createdPermission.description': 'Default execution permission for sessions a manager creates, and the ceiling for explicit requests.',
+      'settings.createdPermission.hint': 'Applies only to sessions created afterwards.',
       'settings.createdPermission.full': 'Full access',
       'settings.createdPermission.full.desc': 'DSH: Danger full access, no approvals · Claude Code: bypassPermissions, skip permission prompts',
       'settings.createdPermission.workspace': 'Workspace writable',
       'settings.createdPermission.workspace.desc': 'DSH: Workspace writable · Claude Code: acceptEdits, edits inside the workspace do not prompt',
       'settings.createdPermission.readonly': 'Read-only',
       'settings.createdPermission.readonly.desc': 'DSH: Read-only · Claude Code: plan, planning only',
+      'settings.revoke': 'Revoke access',
     }
 
     let fallbackT = function (key) { return key }
@@ -352,7 +354,7 @@ window.__ModuleLoader__.load({
           setState(function (prev) {
             const base = prev.data || overviewCache
             if (!base) return prev
-            const sessions = base.sessions.map(function (session) {
+            let sessions = base.sessions.map(function (session) {
               if (session.id !== snapshot.session_id) return session
               return Object.assign({}, session, {
                 effective_level: snapshot.effective_level,
@@ -360,6 +362,7 @@ window.__ModuleLoader__.load({
                 grants: snapshot.grants,
               })
             })
+            if (snapshot.effective_level === 'none') sessions = sessions.filter(function (session) { return session.id !== snapshot.session_id })
             const data = Object.assign({}, base, { sessions: sessions })
             overviewEpoch += 1
             overviewCache = data
@@ -634,81 +637,29 @@ window.__ModuleLoader__.load({
     function SettingsPage(props) {
       const t = props.t || fallbackT
       const overview = useOverview(5000)
-      const [query, setQuery] = React.useState('')
-      const [runtimeFilter, setRuntimeFilter] = React.useState('all')
-      const [levelFilter, setLevelFilter] = React.useState('all')
-      const [workspaceFilter, setWorkspaceFilter] = React.useState('all')
-      const [showArchived, setShowArchived] = React.useState(false)
-      const [expanded, setExpanded] = React.useState(null)
       const [busy, setBusy] = React.useState(false)
       const [feedback, setFeedback] = React.useState(null)
       const [settingBusy, setSettingBusy] = React.useState(false)
       const [settingFeedback, setSettingFeedback] = React.useState(null)
-      const sessions = overview.state.data ? overview.state.data.sessions : []
+      const sessions = overview.state.data ? overview.state.data.sessions.filter(function (session) { return session.effective_level !== 'none' }) : []
       const createdPermission = (overview.state.data && overview.state.data.settings && overview.state.data.settings.createdSessionPermission) || 'full'
+      const secondary = 'var(--dsw-alias-label-secondary, #8a8a8a)'
+      const primary = 'var(--dsw-alias-label-primary, inherit)'
+      const border = '1px solid var(--dsw-alias-border-l1, rgba(128,128,128,0.28))'
+      const brand = 'var(--dsw-alias-brand-primary, #4c78ff)'
 
-      const workspaceOptions = React.useMemo(function () {
-        const seen = new Map()
-        for (const session of sessions) {
-          const value = session.workspace_path || session.cwd || ''
-          if (seen.has(value)) continue
-          const label = session.workspace || (value ? baseName(value) : t('settings.workspaceUnfiled'))
-          seen.set(value, label)
-        }
-        return Array.from(seen, function (entry) { return { value: entry[0], label: entry[1] } })
-          .sort(function (a, b) { return a.label.localeCompare(b.label) })
-      }, [sessions, t])
-
-      const groups = React.useMemo(function () {
-        const q = query.trim().toLowerCase()
-        const filtered = sessions.filter(function (session) {
-          if (!showArchived && session.archived) return false
-          if (runtimeFilter !== 'all' && session.runtime !== runtimeFilter) return false
-          if (levelFilter !== 'all' && session.effective_level !== levelFilter) return false
-          if (workspaceFilter !== 'all' && (session.workspace_path || session.cwd || '') !== workspaceFilter) return false
-          if (q) {
-            const haystack = [session.title, session.id, session.cwd, session.workspace, session.workspace_path, session.workspace_id]
-              .filter(Boolean).join(' ').toLowerCase()
-            if (!haystack.includes(q)) return false
-          }
-          return true
-        })
-        const map = new Map()
-        for (const session of filtered) {
-          const key = session.workspace_path || session.cwd || '__none__'
-          if (!map.has(key)) {
-            map.set(key, {
-              key: key,
-              label: session.workspace || (key === '__none__' ? t('settings.workspaceUnfiled') : baseName(key)),
-              path: key === '__none__' ? '' : key,
-              sessions: [],
-            })
-          }
-          map.get(key).sessions.push(session)
-        }
-        return Array.from(map.values()).sort(function (a, b) { return a.label.localeCompare(b.label) })
-      }, [sessions, query, runtimeFilter, levelFilter, workspaceFilter, showArchived, t])
-
-      const authorized = sessions.filter(function (session) { return session.effective_level !== 'none' }).length
-
-      const change = async function (body, target) {
+      const revoke = async function (target) {
         if (busy) return
         setBusy(true)
         setFeedback(null)
         try {
-          const payload = await requestJson('POST', ACCESS_PATH, body)
+          const payload = await requestJson('POST', ACCESS_PATH, { op: 'set_level', target: target, level: 'none' })
           if (payload && payload.snapshot) overview.applySnapshot(payload.snapshot)
-          setFeedback({ target: target, notice: t(payload && payload.changed === false ? 'noChange' : 'saved') })
           notifyAccessChanged(target)
+          overview.reload()
         } catch (error) {
-          setFeedback({ target: target, error: t('actionFailed') + ': ' + errorMessage(error) })
+          setFeedback(t('actionFailed') + ': ' + errorMessage(error))
         } finally { setBusy(false) }
-      }
-
-      const toggle = function (sessionId) {
-        if (busy) return
-        setExpanded(function (prev) { return prev === sessionId ? null : sessionId })
-        setFeedback(null)
       }
 
       const changeCreatedPermission = async function (next) {
@@ -724,41 +675,49 @@ window.__ModuleLoader__.load({
         } finally { setSettingBusy(false) }
       }
 
-      const secondary = 'var(--dsw-alias-label-secondary, #8a8a8a)'
-      const primary = 'var(--dsw-alias-label-primary, inherit)'
-      const border = '1px solid var(--dsw-alias-border-l1, rgba(128,128,128,0.28))'
-      const field = {
-        height: 32, boxSizing: 'border-box', padding: '0 8px', borderRadius: 7,
-        border: border, background: 'transparent', color: primary, font: 'inherit', fontSize: 13,
-      }
       const rootChildren = []
       rootChildren.push(h('div', { key: 'top', style: { display: 'flex', flexWrap: 'wrap', alignItems: 'flex-start', justifyContent: 'space-between', gap: 8 } },
         h('div', { style: { minWidth: 220, flex: '1 1 280px' } },
           h('h2', { style: { margin: '0 0 6px', fontSize: 18, fontWeight: 600, color: primary } }, t('settings.title')),
-          h('p', { style: { margin: 0, fontSize: 13, lineHeight: '20px', color: secondary } }, t('settings.description')),
-          h('p', { style: { margin: '6px 0 0', fontSize: 12, lineHeight: '18px', color: secondary } }, t('settings.note'))
+          h('p', { style: { margin: 0, fontSize: 13, lineHeight: '20px', color: secondary } }, t('settings.description'))
         ),
         h('button', { type: 'button', onClick: overview.reload, style: { border: border, borderRadius: 6, background: 'transparent', color: primary, font: 'inherit', fontSize: 12, padding: '5px 9px', cursor: 'pointer', whiteSpace: 'nowrap' } }, t('settings.refresh'))
       ))
-      if (overview.state.data) {
+      if (overview.state.error) rootChildren.push(h('div', { key: 'loadError', role: 'alert', style: { fontSize: 12, lineHeight: '18px', color: 'var(--dsw-alias-state-error-primary, #cc5555)' } }, t('settings.loadFailed') + ': ' + overview.state.error))
+      if (feedback) rootChildren.push(h('div', { key: 'actionError', role: 'alert', style: { fontSize: 12, lineHeight: '18px', color: 'var(--dsw-alias-state-error-primary, #cc5555)' } }, feedback))
+      if (!overview.state.data) {
+        if (!overview.state.error) rootChildren.push(h('p', { key: 'loading', style: { margin: 0, fontSize: 13, color: secondary } }, t('settings.loading')))
+      } else {
+        rootChildren.push(h('section', { key: 'authorized', 'aria-label': t('settings.authorized'), style: { display: 'flex', flexDirection: 'column', gap: 8 } },
+          h('div', { style: { display: 'flex', alignItems: 'baseline', gap: 8 } },
+            h('h3', { style: { margin: 0, fontSize: 14, fontWeight: 600, color: primary } }, t('settings.authorized')),
+            h('span', { style: { fontSize: 12, color: secondary } }, String(sessions.length))
+          ),
+          sessions.length === 0 ? h('p', { style: { margin: 0, fontSize: 13, color: secondary } }, t('settings.none')) : h('div', { style: { display: 'flex', flexDirection: 'column', gap: 6 } },
+            sessions.map(function (session) {
+              const level = session.effective_level
+              return h('div', { key: session.id, 'data-authorized-session': session.id, style: { display: 'flex', alignItems: 'center', gap: 10, padding: '8px 10px', border: border, borderRadius: 8 } },
+                h('span', { 'aria-hidden': true, style: { display: 'inline-flex', alignItems: 'center', justifyContent: 'center', width: 24, height: 24, flex: '0 0 24px', borderRadius: 6, background: level === 'manage' ? brand : '#2f9d7a', color: '#fff', fontWeight: 700, fontSize: 12 } }, level === 'manage' ? '管' : '联'),
+                h('div', { style: { minWidth: 0, flex: '1 1 auto' } },
+                  h('div', { title: session.id, style: { fontSize: 13, fontWeight: 600, color: primary, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, session.title || t('settings.untitled')),
+                  h('div', { style: { marginTop: 2, fontSize: 11, color: secondary } }, t('settings.runtime.' + (session.runtime === 'claude' ? 'claude' : 'dsh')) + ' · ' + t('level.' + level) + (session.orphan ? ' · ' + t('settings.orphan') : ''))
+                ),
+                h('button', { type: 'button', disabled: busy, onClick: function () { void revoke(session.id) }, style: { border: border, borderRadius: 6, background: 'transparent', color: primary, font: 'inherit', fontSize: 12, padding: '5px 9px', cursor: busy ? 'not-allowed' : 'pointer', whiteSpace: 'nowrap', opacity: busy ? 0.55 : 1 } }, t('settings.revoke'))
+              )
+            })
+          )
+        ))
         rootChildren.push(h('section', { key: 'createdPermission', 'aria-label': t('settings.createdPermission.title'), style: { display: 'flex', flexDirection: 'column', gap: 8, padding: 12, border: border, borderRadius: 10 } },
           h('h3', { style: { margin: 0, fontSize: 14, fontWeight: 600, color: primary } }, t('settings.createdPermission.title')),
           h('p', { style: { margin: 0, fontSize: 12, lineHeight: '18px', color: secondary } }, t('settings.createdPermission.description')),
-          h('div', { role: 'radiogroup', 'aria-label': t('settings.createdPermission.title'), style: { display: 'flex', flexDirection: 'column', gap: 6 } },
+          h('div', { role: 'radiogroup', 'aria-label': t('settings.createdPermission.title'), style: { display: 'flex', flexWrap: 'wrap', gap: 8 } },
             ['full', 'workspace', 'readonly'].map(function (option) {
               const selected = createdPermission === option
               return h('button', {
-                key: option, type: 'button', role: 'radio', 'aria-checked': selected, disabled: settingBusy,
-                'data-created-permission': option,
+                key: option, type: 'button', role: 'radio', 'aria-checked': selected, disabled: settingBusy, 'data-created-permission': option,
                 onClick: function () { void changeCreatedPermission(option) },
-                style: { display: 'flex', flexDirection: 'column', gap: 3, width: '100%', textAlign: 'left', padding: '8px 10px', borderRadius: 8, border: '1px solid ' + (selected ? 'var(--dsw-alias-brand-primary, #4c78ff)' : 'var(--dsw-alias-border-l1, rgba(128,128,128,0.28))'), background: selected ? 'var(--dsw-alias-interactive-bg-hover, rgba(127,127,127,0.12))' : 'transparent', color: primary, font: 'inherit', cursor: settingBusy ? 'not-allowed' : 'pointer', opacity: settingBusy ? 0.55 : 1 },
-              },
-                h('span', { style: { display: 'flex', justifyContent: 'space-between', gap: 8, fontSize: 13, fontWeight: 600 } },
-                  h('span', null, t('settings.createdPermission.' + option)),
-                  selected ? h('span', { style: { fontSize: 11, color: 'var(--dsw-alias-brand-primary, #4c78ff)' } }, t('selected')) : null
-                ),
-                h('span', { style: { fontSize: 12, lineHeight: '18px', color: secondary } }, t('settings.createdPermission.' + option + '.desc'))
-              )
+                style: { padding: '6px 10px', borderRadius: 7, border: '1px solid ' + (selected ? brand : 'var(--dsw-alias-border-l1, rgba(128,128,128,0.28))'), background: selected ? 'var(--dsw-alias-interactive-bg-hover, rgba(127,127,127,0.12))' : 'transparent', color: primary, font: 'inherit', fontSize: 13, cursor: settingBusy ? 'not-allowed' : 'pointer', opacity: settingBusy ? 0.55 : 1 }
+              }, t('settings.createdPermission.' + option))
             })
           ),
           settingBusy ? h('div', { role: 'status', 'aria-live': 'polite', style: { fontSize: 12, color: secondary } }, t('busy')) : null,
@@ -767,68 +726,7 @@ window.__ModuleLoader__.load({
           h('p', { style: { margin: 0, fontSize: 11, lineHeight: '17px', color: secondary } }, t('settings.createdPermission.hint'))
         ))
       }
-      rootChildren.push(h('div', { key: 'filters', style: { display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center' } },
-        h('input', {
-          type: 'search', 'aria-label': t('settings.searchLabel'), placeholder: t('settings.searchPlaceholder'),
-          value: query, onChange: function (event) { setQuery(event.target.value) },
-          style: Object.assign({}, field, { flex: '1 1 220px', minWidth: 180, height: 34 }),
-        }),
-        h('select', { 'aria-label': t('settings.runtime'), value: runtimeFilter, onChange: function (event) { setRuntimeFilter(event.target.value) }, style: field },
-          h('option', { value: 'all' }, t('settings.allRuntimes')),
-          h('option', { value: 'dsh' }, t('settings.runtime.dsh')),
-          h('option', { value: 'claude' }, t('settings.runtime.claude'))
-        ),
-        h('select', { 'aria-label': t('settings.level'), value: levelFilter, onChange: function (event) { setLevelFilter(event.target.value) }, style: field },
-          h('option', { value: 'all' }, t('settings.allLevels')),
-          LEVELS.map(function (level) { return h('option', { key: level, value: level }, t('level.' + level)) })
-        ),
-        h('select', { 'aria-label': t('settings.workspace'), value: workspaceFilter, onChange: function (event) { setWorkspaceFilter(event.target.value) }, style: field },
-          h('option', { value: 'all' }, t('settings.allWorkspaces')),
-          workspaceOptions.map(function (item) { return h('option', { key: item.value || '__unfiled__', value: item.value }, item.label) })
-        ),
-        h('label', { style: { display: 'flex', alignItems: 'center', gap: 4, fontSize: 12, color: primary, whiteSpace: 'nowrap' } },
-          h('input', { type: 'checkbox', checked: showArchived, onChange: function (event) { setShowArchived(event.target.checked) } }),
-          t('settings.showArchived')
-        )
-      ))
-      rootChildren.push(h('div', { key: 'counts', 'aria-live': 'polite', style: { display: 'flex', flexWrap: 'wrap', gap: '6px 16px', alignItems: 'center', fontSize: 12, color: secondary } },
-        h('span', null, t('settings.total') + ' ' + sessions.length),
-        h('span', null, t('settings.authorized') + ' ' + authorized),
-        h('span', null, t('settings.showing') + ' ' + groups.reduce(function (sum, group) { return sum + group.sessions.length }, 0) + ' / ' + sessions.length),
-        overview.state.data && overview.state.data.generated_at ? h('span', null, t('settings.generated') + ' ' + formatTime(overview.state.data.generated_at)) : null
-      ))
-      if (overview.state.error) {
-        rootChildren.push(h('div', { key: 'loadError', role: 'alert', style: { fontSize: 12, lineHeight: '18px', color: 'var(--dsw-alias-state-error-primary, #cc5555)' } }, t('settings.loadFailed') + ': ' + overview.state.error))
-      }
-      if (!overview.state.data) {
-        if (!overview.state.error) rootChildren.push(h('p', { key: 'loading', style: { margin: 0, fontSize: 13, color: secondary } }, t('settings.loading')))
-      } else if (groups.length === 0) {
-        rootChildren.push(h('p', { key: 'none', style: { margin: 0, fontSize: 13, color: secondary } }, t('settings.none')))
-      } else {
-        groups.forEach(function (group, index) {
-          rootChildren.push(h('section', { key: group.key, 'aria-label': group.label, style: { display: 'flex', flexDirection: 'column', gap: 8 } },
-            h('div', { style: { display: 'flex', flexWrap: 'wrap', alignItems: 'baseline', gap: 8 } },
-              h('h3', { style: { margin: 0, fontSize: 13, fontWeight: 600, color: primary } }, group.label),
-              h('span', { style: { fontSize: 11, color: secondary } }, String(group.sessions.length)),
-              group.path ? h('span', { style: { fontSize: 11, color: secondary, overflowWrap: 'anywhere' } }, group.path) : null
-            ),
-            h('div', { style: { display: 'flex', flexDirection: 'column', gap: 8 } },
-              group.sessions.map(function (session) {
-                return h(SessionCard, {
-                  key: session.id, t: t, session: session,
-                  expanded: expanded === session.id, busy: busy,
-                  error: feedback && feedback.target === session.id ? feedback.error : '',
-                  notice: feedback && feedback.target === session.id ? feedback.notice : '',
-                  onToggle: function () { toggle(session.id) },
-                  onChange: change,
-                })
-              })
-            )
-          ))
-        })
-      }
-      rootChildren.push(h('p', { key: 'footnote', style: { margin: 0, fontSize: 11, lineHeight: '17px', color: secondary } }, t('footnote')))
-      return h('div', { style: { display: 'flex', flexDirection: 'column', gap: 14, maxWidth: 840, color: primary } }, rootChildren)
+      return h('div', { style: { display: 'flex', flexDirection: 'column', gap: 16, maxWidth: 760, color: primary } }, rootChildren)
     }
 
     return {

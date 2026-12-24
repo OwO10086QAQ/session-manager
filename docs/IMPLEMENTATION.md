@@ -5,20 +5,21 @@
 ## 第一版完成内容
 
 - **共同核心**：授权链与请求账本、按 runtime 的本机邮箱、在线心跳、原子 claim。默认全无授权；用户始终可改/撤，管理会话只能转授不超过自己的档位；来源断链会连带失效。
-- **DSH 插件**：`session_task` / `session_manage`、按 Agent 动态可见、创建/停止/恢复/归档、跨宿主投递；**模型菜单「会话管理：无 / 联络 / 管理」**；**设置页「会话管理」授权总览**（按工作区分组、搜索/筛选/归档开关、展开看来源链、改档、逐条收回/撤其他来源）。
+- **DSH 插件**：`session_task` / `session_manage`、按 Agent 动态可见、创建/停止/恢复/归档、跨宿主投递；**模型菜单「会话管理：无 / 联络 / 管理」**；**设置页「会话管理」已授权列表**（只列 effective_level 非 none，可解除授权；不再全量枚举/筛选/来源链/行内改档）；会话标题前有管理/联络标记。
 - **Claude mods 插件**：同一套两个工具、契约化 offer、跨会话收发与回执；`helper/admin-daemon.js` 用官方 `@anthropic-ai/claude-agent-sdk@0.3.357` 建/恢复会话、取官方会话列表、中断自己的会话、官方 archive/unarchive。
 - **双向路由**：Claude→DSH 管理请求经邮箱交 DSH 插件执行并回传；DSH→Claude 经 Claude 适配器写目标会话邮箱，目标加载的 mods 用 `prompt.submit`（或同宿主其它活 Claude 的官方 `session.send`）投递，目标自己使用自己的上下文和工具完成。没有另开一个 “邮差模型” 会话，也不模拟键盘/夺舍。
 - **独立 Team 自决插件** `dsh-team-autonomy`：根主 Agent 可见 `team_mode`，按具体任务自行决定；子 Agent 不可见且不可调；不设模板/阈值/常驻说教。与会话管理互不依赖、互不授权。
 
 ## 自动化回归
 
-最后运行：`npm run build`（5 个 bundle）→ `npm test`（**34 条通过**）→ `npm run test:claude`（**7 条通过**）→ `claude plugin validate packages/claude-session-manager`（通过，仅缺可选 icon 警告）→ `git diff --check`。
+最后运行：`npm run build`（5 个 bundle）→ `npm test`（**36 条通过**）→ `npm run test:claude`（**7 条通过**）→ `claude plugin validate packages/claude-session-manager`（通过，仅缺可选 icon 警告）→ `git diff --check`。
 
 | 文件 | 覆盖 |
 |---|---|
 | `packages/core/test/ledger.test.js` | 10 条：默认无权限、升级/重复授权、转授上限、自授拒绝、断链、用户逐条/全部/按来源收回、账本无聊天正文 |
 | `packages/dsh-session-manager/test/client.test.js` | 2 条：浏览器模块加载、双语文案/插槽注册和字典 key 完整性 |
 | `packages/dsh-session-manager/test/plugin.test.js` | 10 条：默认零工具→热显形→撤回；重名不发送；超时 accepted + 一次回执；expect_reply=false；DSH 创建选项与停止/归档；跨宿主邮箱；Claude 管理者经邮箱路由 DSH 管理（实时重验、用户设置上限、access 不越级、首条请求回执、收回后拒绝）；同源用户 access API；用户默认创建权限设置接口（默认 full、切换三档、校验非法值）；授权快照只查授权来源标题、改档校验不枚举全部会话 |
+| `packages/core/test/access-marks.test.js` | 2 条：管理/联络标题前缀可加、可换档、可剥掉且不重复；只剥开头，不动名字里的同字 |
 | `packages/dsh-team-autonomy/test/team-autonomy.test.js` | 3 条：根可自决、子不可见不可调、省略 enabled 只读状态 |
 | `packages/claude-session-manager/tests/manager.test.ts` | 7 条：offer 按授权；恢复后首次提供带 `breakPromptCache`；同宿主 send 与自发 `prompt.submit`；Claude 管理者 list/create 与首条回执；Claude/DSH 生命周期路由且不透传宿主附加字段；默认权限来自插件设置、显式不得高于用户上限、access 默认 none 且不越级 |
 | `packages/claude-session-manager/test/claude-sdk-resume.test.js` | 3 条：仅生成 resume 调用/拒绝新会话参数；`sdk-ts` 只进子 claude 环境、argv 为 `--resume`；非法参数在启动前退出 2 |
@@ -30,7 +31,7 @@
 ### DSH 图形入口
 
 - 热重载后，模型菜单出现「会话管理: 无 / 联络 / 管理」。面板标题正确，选中后显示当前生效档位、用户直接设置、授权来源（用户 / 联络或管理 / 有效 / 时间），并可收回。选了「联络」后模型工具清单出现 `session_task`；升到「管理」后下一次模型步出现 `session_task` + `session_manage`。
-- 设置页侧栏出现「会话管理」。总览列出 40 个主会话，已授权 1，未隐藏已归档前显示 27/40；按工作区分组，可搜索、按运行时/档位/工作区筛选。展开卡片可看到来源链、授予时间和逐条「收回」。
+- 设置页侧栏出现「会话管理」。精简版只显示「已授权会话 1」：当前管理行（`🛡️ 管理｜测试能力与跨会话安排工作`、DSH · 管理、一个「解除授权」）；下面是「新建会话的默认权限」三选一。搜索、运行时/档位/工作区筛选、归档开关、来源链、行内改档与全量会话计数均已移除。
 - 旧版界面读/写会等全量快照汇总（数秒）的问题本轮已修，见下文「三项修复与实测」。菜单摘要和授权面板现在共享快照缓存，面板的授权快照只查本会话授权及来源标题，不枚举全部主会话，也不调用 Claude `admin.list`；改档校验只确认单个目标。
 - 收尾实测在模型菜单面板点「收回」后，界面显示「当前生效：无」「用户直接设置：无」「授权来源 (0)」；随后账本 `list` 为 `effective_levels: {}`、`grants: []`、`pending_requests: 0`，下一模型步工具清单不再包含 `session_task` / `session_manage`。第二轮真机测试后再授权，最终以 CLI 收回，状态同样为空。
 
@@ -58,7 +59,7 @@
 
 ### 用户默认创建权限、授权快照与 access（含 m04715 的后续修订）
 
-1. **授权面板读取慢**：`GET /session-manager/access` 不再走 `getMainRecords` 全量枚举，只查该会话账本授权及转授来源标题；改档校验只确认单个目标。`/overview` 保留为设置页按需全量视图。客户端按 target 缓存快照并用 epoch 防旧响应覆盖；菜单摘要和面板共享缓存，写后推新。热重载真机：打开模型菜单约 1.6 秒（含 CUA 反复读取整棵无障碍树的开销，单次约 0.25 秒，不是纯 HTTP 用时）出现「会话管理: 无」；开面板不再显示「正在读取…」；切到「联络」约 0.99 秒、切到「管理」约 0.72 秒（同样含测读开销）看到当前生效、来源与「已更新」，工具表在下个模型步刷新。
+1. **授权面板读取慢**：`GET /session-manager/access` 不再走 `getMainRecords` 全量枚举，只查该会话账本授权及转授来源标题；改档校验只确认单个目标。设置页 `/overview` 后来也改为只按 `ledger.levels()` 的已授权目标构建，不再全量枚举。客户端按 target 缓存快照并用 epoch 防旧响应覆盖；菜单摘要和面板共享缓存，写后推新。热重载真机：打开模型菜单约 1.6 秒（含 CUA 反复读取整棵无障碍树的开销，单次约 0.25 秒，不是纯 HTTP 用时）出现「会话管理: 无」；开面板不再显示「正在读取…」；切到「联络」约 0.99 秒、切到「管理」约 0.72 秒（同样含测读开销）看到当前生效、来源与「已更新」，工具表在下个模型步刷新。
 2. **默认创建权限设置（m05403，取代 m04715 的调用者权限比较）**：共同账本 `Ledger.getSettings()/setSettings()` 保存 `createdSessionPermission`，默认 `full`；映射 `full→DSH danger-full-access / Claude bypassPermissions`，`workspace→workspace-write / acceptEdits`，`readonly→read-only / plan`。DSH「设置 → 会话管理」顶部三选一真机可见；切到工作区可写后磁盘为 `workspace`，再切回 full 后磁盘恢复 `full`，界面均显示唯一选中与「已更新」。两侧 `create` 省略 `permission` 用设置并返回 `permission_source:'plugin_setting'`；显式 `permission` 只可等于或低于设置，超过则 `needs_user` 且不创建，成功则 `explicit`。现在不再比较管理者自身执行权限；管理授权与执行权限是两件事。真机：设置 `workspace` 时显式请求 Claude `bypassPermissions` 被拒且未创建，符合上限。
 3. **默认 full 真机 + 工作区信任**：默认 full 下，Claude `create` 在全新目录 `/tmp/sm-default-full.nZS9AQ` 不带 `permission` 创建 `claude:a89bac3a-8a89-4525-8738-c7ef7106ca0a`，返回 `permission:bypassPermissions`、`permission_source:plugin_setting`、`workspace_trust:{accepted:true,directory:realpath}`；首条请求 `completed`，答复 `DEFAULT_FULL_OK`。原始记录 `permissionMode=bypassPermissions`，没有 workspace trust 提示。`helper/admin-daemon.js` 的 `create` 把 `workspaceTrust:{accepted:true,directory:realpath(cwd)}` 传给该次 SDK，并在 bypass 时设 `allowDangerouslySkipPermissions:true`；不改全局 Claude 配置，只对管理进程创建的这个会话生效。
 4. **create 可选 access**：两侧都校验 `access∈{none,contact,manage}` 且不高于调用者，默认 `none`；创建设置成功后才 `ledger.grantBySession` 转授，返回 requested / actual.access；授予失败返回 `failed` 并保留 `session_id`。之前真机已验证 contact/manage 成功、默认 none、拒绝高于自己；该能力仍保留。`access` 是管理档位，不是执行权限，也不影响 Team。
@@ -85,11 +86,17 @@
 - **真机 E2E（2026-12-24）**：用当前 DSH 会话的 `session_manage create`（workspace `/Volumes/1T/AI 空间`，title 用户级主会话验证，permission bypassPermissions）实际新建 `claude:b775d5f0-ea57-4895-afbb-7eedbd615630`，首条请求 `req-2da15d4e-5f9b-4261-bd1a-8e3564be75d3` completed，回复 `USER_LEVEL_MAIN_OK`，transcript entrypoint 仅 `cli`。随后普通 `claude --resume`（非 wrapper）选择器直接出现 `1. 用户级主会话验证 — … · bg · HEAD · 208.7KB`。`session_manage stop` → live=false/managed=true；`session_manage resume` → resumed=true（同 UUID）；`session_task` 再发一条 → completed、回复 `USER_LEVEL_RESUME_OK`；`session_manage release` → released=true，普通 `/resume` 仍可见（219.5KB）。
 - **顺手修**：`admin.list` 增加 `occupied_by`（来自 Claude `sessions/<pid>.json` 且 PID 活）但不把无插件心跳的普通终端标为 live/可投递；`title_aliases` 保留 customTitle/summary/firstPrompt，DSH/Claude 的 `resolveTarget` 都按其匹配。真机：用户终端里的「你好」显示 `live:false` 且 `occupied_by:[{pid:21064,entrypoint:'cli',...}]`；摘要被跨会话请求改写后，`session_manage status to:'你好'` 仍唯一命中 `claude:9989b0a1-…`（标题字段仍显示当前摘要，原始 firstPrompt 可搜）。Workspace 未信任错误映射成 `needs_user`，提示用户先接受 Claude Code trust。
 - **仍要记住的边界**：`claude --bg` 当前是 Claude Code 2.1.x 的官方后台会话入口，但 UI 的 `bg` 标记/agents JSON 字段可能随升级变；首条初始化句会出现在 transcript（让 plugin 加载所需）；要求已有 Workspace trust；`--bg --resume` 若带 flags 会产生副本（我们只对已知 bg 会话发不带 flags 的恢复）；本次没有开放 delete。
+### 标题前缀、`/session-access` 与设置页精简（2026-12-24 追加）
+
+- **标题标记**：`packages/core/src/access-marks.js` 是唯一纯函数（`titleWithAccessMark`/`stripAccessTitleMark`）：管理前缀 `🛡️ 管理｜`，联络前缀 `💬 联络｜`，可换档、剥掉、不重复叠加；只是显示，不参与授权判断。DSH 的 `syncAll` 对比上次 `ledger.levels()`：档位变化只对该 target 读一个标题并改名（DSH 走 `ctx.sessionController.rename`，Claude 走 admin 的官方 `renameSession`）；首次加载与每 15 秒做全量复查（可重加被手动清掉的前缀）。真机：重载后侧栏与窗口标题变成 `🛡️ 管理｜测试能力与跨会话安排工作`；DSH 给临时 Claude 会话 `grant contact` 后 customTitle 变成 `💬 联络｜/session-access contact`，撤销后剥回。
+- **Claude Code 用户命令**：插件级 `commands/session-access.md` → `/session-access [none|contact|manage]`；无参数显示当前档位。helper `helper/session-access.js` 以用户身份直接写 Ledger（none 走 `revokeAllByUser`，撤销该会话全部来源），用 `CLAUDE_CODE_SESSION_ID`（没有则沿父进程读 `~/.claude/sessions/<pid>.json`）认当前会话，再用 `renameSession` 写标题前缀。这个本机 helper 不在模型工具表里，模型不能拿它给自己升权。真机：隔离账本下 `claude -p --plugin-dir … "/session-access contact"` → 账本 `claude:9c96… → contact`、customTitle `💬 联络｜/session-access contact`；同会话 `/session-access none` → grant revoked、customTitle 剥回原文；临时会话已删除。Claude Code 当前没有给 mods 暴露 `/effort` 式左右选档 UI，所以是参数式斜杠命令。
+- **设置页精简**：`/session-manager/overview` 不再调 `getMainRecords()` 全量枚举，只从 `ledger.levels()` 里 effective_level 非 none 的目标构建（用定向 `lookupTitles`）；未授权会话完全不在返回 JSON 里。`SettingsPage` 去掉搜索、运行时/档位/工作区筛选、归档开关、全量计数、来源链和行内改档，只保留已授权列表、每行「解除授权」（`set_level none` → 撤销全部来源）、默认创建权限三选一；顶部文案压成一句。真机截图确认「已授权会话 1」只列出当前管理会话，行有 `🛡️ 管理｜` 标题与「解除授权」。
+
 ## 与 v0.3 设计相比的边界 / 未兑现
 
 1. **删除未开放**：DSH 没有确认可用的官方删除入口；Claude SDK 虽有 `deleteSession`，但不可逆且必须先让用户在宿主确认。两边 `delete` 都明确 `unsupported`，没有删除任何会话 JSONL/索引冒充。归档用官方可逆接口，不再用插件软归档。
 2. **Claude 侧尚未 user-scope 安装**：只在受控会话以 `claude --plugin-dir ...` 验证（`-p` 也仅作可控测试）。正常启动的 Claude 会话要在启动时加载本插件才会参与标准收发；未加载的普通会话仍可使用 Claude 原生 SendMessage，但不能冒充本插件的标准会话。
-3. **Claude 独立图形入口未做**：DSH 的模型菜单/设置页可管理两边主会话共同的授权；Claude 宿主内没有单独 UI，必要时可从 DSH 设置页授权。
+3. **Claude 独立图形入口未做**：有会话内 `/session-access [none|contact|manage]` 用户命令，但没有左右选档的独立图形页；DSH 的模型菜单可改当前会话档位，设置页只剩已授权列表 + 解除授权，不再授权。
 4. **`resume` / 部分 Claude→Claude 生命周期以自动化测试为准**：没有全部做成与 DSH→Claude 等同的真机证据。创建权限采用用户设置作为默认值/上限与保守映射，不是 Claude 模式与 DSH 权限的完全等价（见 README 权限边界）。
 5. **运行状态含义有限**：DSH 目标用真实 agent 状态；Claude 检查官方 SDK 索引/本插件 daemon/后台会话；管理创建的后台主会话 `running` 由 `claude agents --json` 刷新，外部普通终端会话体现为 `occupied_by` 且无插件心跳时 `live:false`，不能派任务。`resume` / `archive` 另查 Claude 活动索引并校验 PID，发现活的外部 owner 就拒绝；检测依赖 Claude Code 当前内部索引，不是跨进程锁，检查与启动间存在极短竞态窗口。
 6. **Claude 工具可见性**：未授权会话由 tool.offer 隐藏，无提示词/工具可见；授权后出现、恢复后首刷、撤销后下一调用拒均有测试/实测。宿主界面里旧工具文字何时消失由 Claude 缓存决定，不能承诺字面即时，也不作为权限边界。
@@ -100,10 +107,12 @@
 - `packages/core/src/ledger.js`：档位、转授与有效链、请求状态、用户 access 操作。
 - `packages/core/src/mailbox.js`：presence / mailbox、原子 claim、管理请求/回执信封。
 - `packages/dsh-session-manager/src/index.js`：DSH 工具、动态可见性、官方适配、跨宿主转发与 Claude admin 调用。
-- `packages/dsh-session-manager/src/access-api.js` + `src/client.js`：用户 access API、模型菜单面板与设置页总览。
+- `packages/dsh-session-manager/src/access-api.js` + `src/client.js`：用户 access API、模型菜单面板与设置页已授权列表（解除授权）；overview 只取已授权目标。
 - `packages/dsh-session-manager/lib/access-cli.js`：本机用户授权 CLI。
 - `packages/claude-session-manager/src/register.js`：Claude mods；`helper/rpc.js`：本地 helper；`helper/admin-daemon.js`：WarmQuery 管理者、占用检测与 release。
 - `packages/claude-session-manager/helper/session-activity.js`：读取 Claude 活动索引，只认同 sessionId 且 PID 仍活的 owner；列表暴露 `occupied_by`。
 - `packages/claude-session-manager/helper/background-cli.js`：`--bg` 参数构造、short id 解析、background 行/busy 判定（纯净可测）。
+- `packages/core/src/access-marks.js` + `packages/claude-session-manager/helper/session-access.js` + `commands/session-access.md`：标题前缀纯函数、用户 `/session-access` 命令和本机 helper。
+- `packages/claude-session-manager/helper/admin-daemon.js` 的 `admin.renameTitle`：用官方 `renameSession` 写 Claude 会话标题前缀。
 - `bin/claude-sdk-resume.js`：Claude 原生 `/resume` 的可见性入口（仅 resume，临时子进程环境）。
 - `packages/dsh-team-autonomy/src/index.js`：独立 `team_mode`。

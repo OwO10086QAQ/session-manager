@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url'
 import { Ledger, defaultLedgerPath } from '../../core/src/ledger.js'
 import { enqueue, listEnvelopes, claim, readPresence, publishPresence, removePresence } from '../../core/src/mailbox.js'
 import { attachAccessRoutes } from './access-api.js'
+import { stripAccessTitleMark, titleWithAccessMark } from '../../core/src/access-marks.js'
 
 export const name = 'dsh-session-manager'
 export const inject = [
@@ -188,6 +189,11 @@ export function apply(ctx) {
   const lastText = new Map()
   let disposed = false
   let eventQueue = Promise.resolve()
+  let lastLevels = null
+  let pendingMarkTargets = new Set()
+  let marksBusy = false
+  let marksCheckedAt = 0
+  let marksFullQueued = false
   let syncPromise = null
   let syncQueued = false
 
@@ -681,6 +687,62 @@ export function apply(ctx) {
     }
   }
 
+  async function applyAccessMark(runtime, rawId, title, level) {
+    if (!rawId || !title) return false
+    const wanted = titleWithAccessMark(stripAccessTitleMark(title), level)
+    if (wanted === title) return false
+    try {
+      if (runtime === 'dsh') await ctx.sessionController.rename({ sessionId: rawId, title: wanted })
+      else if (runtime === 'claude') {
+        await callClaudeHelper('admin.renameTitle', { sessionId: rawId, title: wanted })
+        claudeRowsAt = 0
+      } else return false
+      return true
+    } catch (error) { logWarn('session-manager: 更新会话标题标记失败', error); return false }
+  }
+
+  async function syncAccessMarks(levels) {
+    const records = await getMainRecords()
+    for (const record of records) await applyAccessMark(record.runtime, record.rawId, record.title, levels.get(record.id) || 'none')
+  }
+
+  // A level change only needs this one target's title: no full session scan.
+  async function syncAccessMarkTarget(id, levels) {
+    const level = levels.get(id) || 'none'
+    if (id.startsWith('dsh:')) {
+      const rawId = id.slice(4)
+      await applyAccessMark('dsh', rawId, await titleOf(rawId), level)
+      return
+    }
+    if (id.startsWith('claude:')) {
+      const rows = await claudeAdminRows(true)
+      const row = rows.find(function (item) { return String(item.id) === id })
+      if (row) await applyAccessMark('claude', String(row.rawId || id.slice(7)), row.title || '', level)
+    }
+  }
+
+  async function drainAccessMarks() {
+    if (marksBusy || disposed) return
+    marksBusy = true
+    try {
+      while (!disposed) {
+        if (pendingMarkTargets.size > 0) {
+          const ids = Array.from(pendingMarkTargets)
+          pendingMarkTargets.clear()
+          const levels = await ledger.levels()
+          for (const id of ids) await syncAccessMarkTarget(id, levels)
+          continue
+        }
+        if (marksFullQueued) {
+          marksFullQueued = false
+          await syncAccessMarks(await ledger.levels())
+          continue
+        }
+        break
+      }
+    } catch (error) { logWarn('session-manager: 同步会话标题标记失败', error) } finally { marksBusy = false }
+  }
+
   async function syncAll() {
     if (disposed) return
     if (syncPromise) {
@@ -706,6 +768,18 @@ export function apply(ctx) {
         if (changed) {
           try { ctx.emit('tools/change') } catch (error) { logWarn('session-manager: tools/change', error) }
         }
+        if (lastLevels === null) {
+          lastLevels = new Map(levels)
+          marksCheckedAt = Date.now()
+          marksFullQueued = true
+        } else {
+          for (const id of new Set(Array.from(lastLevels.keys()).concat(Array.from(levels.keys())))) {
+            if ((lastLevels.get(id) || 'none') !== (levels.get(id) || 'none')) pendingMarkTargets.add(id)
+          }
+          lastLevels = new Map(levels)
+        }
+        if (Date.now() - marksCheckedAt > 15000) { marksCheckedAt = Date.now(); marksFullQueued = true }
+        if (pendingMarkTargets.size > 0 || marksFullQueued) void drainAccessMarks()
       } while (syncQueued && !disposed)
     })().catch(error => logWarn('session-manager: 同步工具可见性失败', error)).finally(() => { syncPromise = null })
     return syncPromise

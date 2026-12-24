@@ -62,7 +62,7 @@
         "locked": "\u5F53\u524D\u83DC\u5355\u5DF2\u9501\u5B9A\uFF0C\u6682\u65F6\u4E0D\u80FD\u4FEE\u6539\u3002",
         "footnote": "\u6536\u56DE\u540E\uFF0C\u8BE5\u4F1A\u8BDD\u5728\u540E\u7EED\u6A21\u578B\u6B65\u9AA4\u4E2D\u4E0D\u518D\u62FF\u5230\u76F8\u5E94\u5DE5\u5177\uFF1B\u5DF2\u7ECF\u6D3E\u51FA\u7684\u8BF7\u6C42\u548C\u5B50 Agent \u4E0D\u53D7\u5F71\u54CD\u3002\u8FD9\u91CC\u53EA\u7BA1\u7406\u8DE8\u4F1A\u8BDD\u6743\u9650\uFF0C\u4E0D\u4F1A\u5207\u6362\u667A\u80FD\u4F53\u56E2\u961F\u534F\u4F5C\u3002",
         "settings.title": "\u4F1A\u8BDD\u7BA1\u7406",
-        "settings.description": "\u7ED9\u4EFB\u610F\u4E3B\u4F1A\u8BDD\u8BBE\u5B9A\u8DE8\u4F1A\u8BDD\u7684\u8054\u7EDC\u6216\u7BA1\u7406\u80FD\u529B\u3002\u5168\u90E8\u4E3B\u4F1A\u8BDD\u9ED8\u8BA4\u201C\u65E0\u201D\uFF1A\u6CA1\u6709\u6388\u6743\u65F6\uFF0C\u8FD9\u4E24\u4E2A\u5DE5\u5177\u548C\u672C\u63D2\u4EF6\u7684\u63D0\u793A\u8BCD\u90FD\u4E0D\u53EF\u89C1\u3002\u6388\u6743\u7ACB\u5373\u751F\u6548\uFF0C\u4E5F\u53EF\u4EE5\u5728\u8FD9\u91CC\u67E5\u770B\u6765\u6E90\u3001\u6539\u6863\u6216\u6536\u56DE\u3002",
+        "settings.description": "\u6388\u6743\u5728\u5404\u4F1A\u8BDD\u7684\u6A21\u578B\u83DC\u5355\u300C\u4F1A\u8BDD\u7BA1\u7406\u300D\u4E2D\u8BBE\u7F6E\u3002",
         "settings.note": "DSH \u4E0E Claude Code \u7684\u4E3B\u4F1A\u8BDD\u5171\u4EAB\u540C\u4E00\u4EFD\u8D26\u672C\u3002\u8FD9\u91CC\u53EA\u6539\u6388\u6743\uFF0C\u4E0D\u4F1A\u505C\u6B62\u6B63\u5728\u8FD0\u884C\u7684\u5DE5\u4F5C\uFF0C\u4E5F\u4E0D\u4F1A\u5207\u6362\u667A\u80FD\u4F53\u56E2\u961F\u534F\u4F5C\u3002",
         "settings.searchLabel": "\u641C\u7D22\u4F1A\u8BDD",
         "settings.searchPlaceholder": "\u6309\u6807\u9898\u3001\u4F1A\u8BDD ID\u3001\u5DE5\u4F5C\u533A\u6216\u8DEF\u5F84\u641C\u7D22",
@@ -78,7 +78,7 @@
         "settings.showArchived": "\u663E\u793A\u5DF2\u5F52\u6863",
         "settings.showing": "\u5F53\u524D\u663E\u793A",
         "settings.total": "\u4E3B\u4F1A\u8BDD\u603B\u6570",
-        "settings.authorized": "\u5DF2\u6388\u6743",
+        "settings.authorized": "\u5DF2\u6388\u6743\u4F1A\u8BDD",
         "settings.untitled": "\uFF08\u65E0\u6807\u9898\uFF09",
         "settings.orphan": "\u627E\u4E0D\u5230\u539F\u59CB\u4F1A\u8BDD",
         "settings.online": "\u5728\u7EBF",
@@ -88,20 +88,21 @@
         "settings.open": "\u8BBE\u7F6E\u6388\u6743",
         "settings.close": "\u6536\u8D77",
         "settings.refresh": "\u5237\u65B0",
-        "settings.none": "\u6CA1\u6709\u5339\u914D\u7684\u4E3B\u4F1A\u8BDD\u3002",
-        "settings.loading": "\u6B63\u5728\u8BFB\u53D6\u4F1A\u8BDD\u4E0E\u6388\u6743\u2026",
-        "settings.loadFailed": "\u8BFB\u53D6\u4F1A\u8BDD\u5217\u8868\u5931\u8D25",
+        "settings.none": "\u8FD8\u6CA1\u6709\u5DF2\u6388\u6743\u7684\u4F1A\u8BDD\u3002",
+        "settings.loading": "\u6B63\u5728\u8BFB\u53D6\u2026",
+        "settings.loadFailed": "\u8BFB\u53D6\u5931\u8D25",
         "settings.generated": "\u5217\u8868\u751F\u6210\u4E8E",
         "settings.selectLevel": "\u8BBE\u4E3A",
-        "settings.createdPermission.title": "\u7BA1\u7406\u4F1A\u8BDD\u521B\u5EFA\u7684\u4F1A\u8BDD\u7684\u9ED8\u8BA4\u6743\u9650",
-        "settings.createdPermission.description": "\u4F5C\u4E3A\u7BA1\u7406\u8005\u65B0\u5EFA DSH \u6216 Claude Code \u4F1A\u8BDD\u65F6\u7684\u9ED8\u8BA4\u6267\u884C\u6743\u9650\uFF0C\u4E5F\u662F\u53EF\u663E\u5F0F\u8BF7\u6C42\u7684\u4E0A\u9650\u3002\u9ED8\u8BA4\u5B8C\u5168\u6743\u9650\u3002",
-        "settings.createdPermission.hint": "\u53EA\u5F71\u54CD\u6B64\u540E\u65B0\u521B\u5EFA\u7684\u4F1A\u8BDD\uFF0C\u4E0D\u6539\u53D8\u5DF2\u6709\u4F1A\u8BDD\u3001\u4F1A\u8BDD\u7BA1\u7406\u6863\u4F4D\u6216\u56E2\u961F\u534F\u4F5C\u3002",
+        "settings.createdPermission.title": "\u65B0\u5EFA\u4F1A\u8BDD\u7684\u9ED8\u8BA4\u6743\u9650",
+        "settings.createdPermission.description": "\u7BA1\u7406\u8005\u65B0\u5EFA\u4F1A\u8BDD\u65F6\u7684\u9ED8\u8BA4\u6267\u884C\u6743\u9650\uFF0C\u4E5F\u662F\u663E\u5F0F\u8BF7\u6C42\u7684\u4E0A\u9650\u3002",
+        "settings.createdPermission.hint": "\u4EC5\u5F71\u54CD\u4E4B\u540E\u65B0\u5EFA\u7684\u4F1A\u8BDD\u3002",
         "settings.createdPermission.full": "\u5B8C\u5168\u6743\u9650",
         "settings.createdPermission.full.desc": "DSH\uFF1A\u5B8C\u5168\u8BBF\u95EE\uFF0C\u65E0\u9700\u5BA1\u6279 \xB7 Claude Code\uFF1AbypassPermissions\uFF0C\u8DF3\u8FC7\u6743\u9650\u786E\u8BA4",
         "settings.createdPermission.workspace": "\u5DE5\u4F5C\u533A\u53EF\u5199",
         "settings.createdPermission.workspace.desc": "DSH\uFF1A\u5DE5\u4F5C\u533A\u53EF\u5199 \xB7 Claude Code\uFF1AacceptEdits\uFF0C\u5DE5\u4F5C\u533A\u5185\u7F16\u8F91\u514D\u786E\u8BA4",
         "settings.createdPermission.readonly": "\u53EA\u8BFB",
-        "settings.createdPermission.readonly.desc": "DSH\uFF1A\u53EA\u8BFB \xB7 Claude Code\uFF1Aplan\uFF0C\u4EC5\u89C4\u5212"
+        "settings.createdPermission.readonly.desc": "DSH\uFF1A\u53EA\u8BFB \xB7 Claude Code\uFF1Aplan\uFF0C\u4EC5\u89C4\u5212",
+        "settings.revoke": "\u89E3\u9664\u6388\u6743"
       };
       const en = {
         "section": "Session manager",
@@ -147,7 +148,7 @@
         "locked": "This menu is locked and cannot be changed right now.",
         "footnote": "After revocation this session stops receiving the relevant tools in later model steps; requests and subagents already dispatched are unaffected. This only manages cross-session access; it does not toggle Agent Team collaboration.",
         "settings.title": "Session manager",
-        "settings.description": "Set cross-session Contact or Manage access for any main session. Every main session defaults to None: without a grant, both tools and this plugin prompt are invisible. Grants take effect immediately; inspect sources, change levels or revoke them here.",
+        "settings.description": "Set access from the Session access menu inside each session.",
         "settings.note": "DSH and Claude Code main sessions share one ledger. This only changes grants: it does not stop running work or toggle Agent Team collaboration.",
         "settings.searchLabel": "Search sessions",
         "settings.searchPlaceholder": "Search by title, session ID, workspace or path",
@@ -163,7 +164,7 @@
         "settings.showArchived": "Show archived",
         "settings.showing": "Showing",
         "settings.total": "Total main sessions",
-        "settings.authorized": "Authorized",
+        "settings.authorized": "Authorized sessions",
         "settings.untitled": "(untitled)",
         "settings.orphan": "Original session not found",
         "settings.online": "Online",
@@ -173,20 +174,21 @@
         "settings.open": "Set access",
         "settings.close": "Collapse",
         "settings.refresh": "Refresh",
-        "settings.none": "No matching main sessions.",
-        "settings.loading": "Loading sessions and grants\u2026",
-        "settings.loadFailed": "Could not load the session list",
+        "settings.none": "No authorized sessions yet.",
+        "settings.loading": "Loading\u2026",
+        "settings.loadFailed": "Load failed",
         "settings.generated": "List generated",
         "settings.selectLevel": "Set to",
-        "settings.createdPermission.title": "Default execution permission for manager-created sessions",
-        "settings.createdPermission.description": "Default execution permission used when a manager creates a DSH or Claude Code session, and the ceiling for an explicit request. Defaults to Full access.",
-        "settings.createdPermission.hint": "Applies only to sessions created from now on. It does not change existing sessions, session-access levels, or Agent Team collaboration.",
+        "settings.createdPermission.title": "Default permission for new sessions",
+        "settings.createdPermission.description": "Default execution permission for sessions a manager creates, and the ceiling for explicit requests.",
+        "settings.createdPermission.hint": "Applies only to sessions created afterwards.",
         "settings.createdPermission.full": "Full access",
         "settings.createdPermission.full.desc": "DSH: Danger full access, no approvals \xB7 Claude Code: bypassPermissions, skip permission prompts",
         "settings.createdPermission.workspace": "Workspace writable",
         "settings.createdPermission.workspace.desc": "DSH: Workspace writable \xB7 Claude Code: acceptEdits, edits inside the workspace do not prompt",
         "settings.createdPermission.readonly": "Read-only",
-        "settings.createdPermission.readonly.desc": "DSH: Read-only \xB7 Claude Code: plan, planning only"
+        "settings.createdPermission.readonly.desc": "DSH: Read-only \xB7 Claude Code: plan, planning only",
+        "settings.revoke": "Revoke access"
       };
       let fallbackT = function(key) {
         return key;
@@ -363,13 +365,16 @@
             setState(function(prev) {
               const base = prev.data || overviewCache;
               if (!base) return prev;
-              const sessions = base.sessions.map(function(session) {
+              let sessions = base.sessions.map(function(session) {
                 if (session.id !== snapshot.session_id) return session;
                 return Object.assign({}, session, {
                   effective_level: snapshot.effective_level,
                   user_level: snapshot.user_level,
                   grants: snapshot.grants
                 });
+              });
+              if (snapshot.effective_level === "none") sessions = sessions.filter(function(session) {
+                return session.id !== snapshot.session_id;
               });
               const data = Object.assign({}, base, { sessions });
               overviewEpoch += 1;
@@ -744,86 +749,32 @@
       function SettingsPage(props) {
         const t = props.t || fallbackT;
         const overview = useOverview(5e3);
-        const [query, setQuery] = React.useState("");
-        const [runtimeFilter, setRuntimeFilter] = React.useState("all");
-        const [levelFilter, setLevelFilter] = React.useState("all");
-        const [workspaceFilter, setWorkspaceFilter] = React.useState("all");
-        const [showArchived, setShowArchived] = React.useState(false);
-        const [expanded, setExpanded] = React.useState(null);
         const [busy, setBusy] = React.useState(false);
         const [feedback, setFeedback] = React.useState(null);
         const [settingBusy, setSettingBusy] = React.useState(false);
         const [settingFeedback, setSettingFeedback] = React.useState(null);
-        const sessions = overview.state.data ? overview.state.data.sessions : [];
-        const createdPermission = overview.state.data && overview.state.data.settings && overview.state.data.settings.createdSessionPermission || "full";
-        const workspaceOptions = React.useMemo(function() {
-          const seen = /* @__PURE__ */ new Map();
-          for (const session of sessions) {
-            const value = session.workspace_path || session.cwd || "";
-            if (seen.has(value)) continue;
-            const label = session.workspace || (value ? baseName(value) : t("settings.workspaceUnfiled"));
-            seen.set(value, label);
-          }
-          return Array.from(seen, function(entry) {
-            return { value: entry[0], label: entry[1] };
-          }).sort(function(a, b) {
-            return a.label.localeCompare(b.label);
-          });
-        }, [sessions, t]);
-        const groups = React.useMemo(function() {
-          const q = query.trim().toLowerCase();
-          const filtered = sessions.filter(function(session) {
-            if (!showArchived && session.archived) return false;
-            if (runtimeFilter !== "all" && session.runtime !== runtimeFilter) return false;
-            if (levelFilter !== "all" && session.effective_level !== levelFilter) return false;
-            if (workspaceFilter !== "all" && (session.workspace_path || session.cwd || "") !== workspaceFilter) return false;
-            if (q) {
-              const haystack = [session.title, session.id, session.cwd, session.workspace, session.workspace_path, session.workspace_id].filter(Boolean).join(" ").toLowerCase();
-              if (!haystack.includes(q)) return false;
-            }
-            return true;
-          });
-          const map = /* @__PURE__ */ new Map();
-          for (const session of filtered) {
-            const key = session.workspace_path || session.cwd || "__none__";
-            if (!map.has(key)) {
-              map.set(key, {
-                key,
-                label: session.workspace || (key === "__none__" ? t("settings.workspaceUnfiled") : baseName(key)),
-                path: key === "__none__" ? "" : key,
-                sessions: []
-              });
-            }
-            map.get(key).sessions.push(session);
-          }
-          return Array.from(map.values()).sort(function(a, b) {
-            return a.label.localeCompare(b.label);
-          });
-        }, [sessions, query, runtimeFilter, levelFilter, workspaceFilter, showArchived, t]);
-        const authorized = sessions.filter(function(session) {
+        const sessions = overview.state.data ? overview.state.data.sessions.filter(function(session) {
           return session.effective_level !== "none";
-        }).length;
-        const change = async function(body, target) {
+        }) : [];
+        const createdPermission = overview.state.data && overview.state.data.settings && overview.state.data.settings.createdSessionPermission || "full";
+        const secondary = "var(--dsw-alias-label-secondary, #8a8a8a)";
+        const primary = "var(--dsw-alias-label-primary, inherit)";
+        const border = "1px solid var(--dsw-alias-border-l1, rgba(128,128,128,0.28))";
+        const brand = "var(--dsw-alias-brand-primary, #4c78ff)";
+        const revoke = async function(target) {
           if (busy) return;
           setBusy(true);
           setFeedback(null);
           try {
-            const payload = await requestJson("POST", ACCESS_PATH, body);
+            const payload = await requestJson("POST", ACCESS_PATH, { op: "set_level", target, level: "none" });
             if (payload && payload.snapshot) overview.applySnapshot(payload.snapshot);
-            setFeedback({ target, notice: t(payload && payload.changed === false ? "noChange" : "saved") });
             notifyAccessChanged(target);
+            overview.reload();
           } catch (error) {
-            setFeedback({ target, error: t("actionFailed") + ": " + errorMessage(error) });
+            setFeedback(t("actionFailed") + ": " + errorMessage(error));
           } finally {
             setBusy(false);
           }
-        };
-        const toggle = function(sessionId) {
-          if (busy) return;
-          setExpanded(function(prev) {
-            return prev === sessionId ? null : sessionId;
-          });
-          setFeedback(null);
         };
         const changeCreatedPermission = async function(next) {
           if (settingBusy || next === createdPermission) return;
@@ -839,20 +790,6 @@
             setSettingBusy(false);
           }
         };
-        const secondary = "var(--dsw-alias-label-secondary, #8a8a8a)";
-        const primary = "var(--dsw-alias-label-primary, inherit)";
-        const border = "1px solid var(--dsw-alias-border-l1, rgba(128,128,128,0.28))";
-        const field = {
-          height: 32,
-          boxSizing: "border-box",
-          padding: "0 8px",
-          borderRadius: 7,
-          border,
-          background: "transparent",
-          color: primary,
-          font: "inherit",
-          fontSize: 13
-        };
         const rootChildren = [];
         rootChildren.push(h(
           "div",
@@ -861,12 +798,46 @@
             "div",
             { style: { minWidth: 220, flex: "1 1 280px" } },
             h("h2", { style: { margin: "0 0 6px", fontSize: 18, fontWeight: 600, color: primary } }, t("settings.title")),
-            h("p", { style: { margin: 0, fontSize: 13, lineHeight: "20px", color: secondary } }, t("settings.description")),
-            h("p", { style: { margin: "6px 0 0", fontSize: 12, lineHeight: "18px", color: secondary } }, t("settings.note"))
+            h("p", { style: { margin: 0, fontSize: 13, lineHeight: "20px", color: secondary } }, t("settings.description"))
           ),
           h("button", { type: "button", onClick: overview.reload, style: { border, borderRadius: 6, background: "transparent", color: primary, font: "inherit", fontSize: 12, padding: "5px 9px", cursor: "pointer", whiteSpace: "nowrap" } }, t("settings.refresh"))
         ));
-        if (overview.state.data) {
+        if (overview.state.error) rootChildren.push(h("div", { key: "loadError", role: "alert", style: { fontSize: 12, lineHeight: "18px", color: "var(--dsw-alias-state-error-primary, #cc5555)" } }, t("settings.loadFailed") + ": " + overview.state.error));
+        if (feedback) rootChildren.push(h("div", { key: "actionError", role: "alert", style: { fontSize: 12, lineHeight: "18px", color: "var(--dsw-alias-state-error-primary, #cc5555)" } }, feedback));
+        if (!overview.state.data) {
+          if (!overview.state.error) rootChildren.push(h("p", { key: "loading", style: { margin: 0, fontSize: 13, color: secondary } }, t("settings.loading")));
+        } else {
+          rootChildren.push(h(
+            "section",
+            { key: "authorized", "aria-label": t("settings.authorized"), style: { display: "flex", flexDirection: "column", gap: 8 } },
+            h(
+              "div",
+              { style: { display: "flex", alignItems: "baseline", gap: 8 } },
+              h("h3", { style: { margin: 0, fontSize: 14, fontWeight: 600, color: primary } }, t("settings.authorized")),
+              h("span", { style: { fontSize: 12, color: secondary } }, String(sessions.length))
+            ),
+            sessions.length === 0 ? h("p", { style: { margin: 0, fontSize: 13, color: secondary } }, t("settings.none")) : h(
+              "div",
+              { style: { display: "flex", flexDirection: "column", gap: 6 } },
+              sessions.map(function(session) {
+                const level = session.effective_level;
+                return h(
+                  "div",
+                  { key: session.id, "data-authorized-session": session.id, style: { display: "flex", alignItems: "center", gap: 10, padding: "8px 10px", border, borderRadius: 8 } },
+                  h("span", { "aria-hidden": true, style: { display: "inline-flex", alignItems: "center", justifyContent: "center", width: 24, height: 24, flex: "0 0 24px", borderRadius: 6, background: level === "manage" ? brand : "#2f9d7a", color: "#fff", fontWeight: 700, fontSize: 12 } }, level === "manage" ? "\u7BA1" : "\u8054"),
+                  h(
+                    "div",
+                    { style: { minWidth: 0, flex: "1 1 auto" } },
+                    h("div", { title: session.id, style: { fontSize: 13, fontWeight: 600, color: primary, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" } }, session.title || t("settings.untitled")),
+                    h("div", { style: { marginTop: 2, fontSize: 11, color: secondary } }, t("settings.runtime." + (session.runtime === "claude" ? "claude" : "dsh")) + " \xB7 " + t("level." + level) + (session.orphan ? " \xB7 " + t("settings.orphan") : ""))
+                  ),
+                  h("button", { type: "button", disabled: busy, onClick: function() {
+                    void revoke(session.id);
+                  }, style: { border, borderRadius: 6, background: "transparent", color: primary, font: "inherit", fontSize: 12, padding: "5px 9px", cursor: busy ? "not-allowed" : "pointer", whiteSpace: "nowrap", opacity: busy ? 0.55 : 1 } }, t("settings.revoke"))
+                );
+              })
+            )
+          ));
           rootChildren.push(h(
             "section",
             { key: "createdPermission", "aria-label": t("settings.createdPermission.title"), style: { display: "flex", flexDirection: "column", gap: 8, padding: 12, border, borderRadius: 10 } },
@@ -874,31 +845,21 @@
             h("p", { style: { margin: 0, fontSize: 12, lineHeight: "18px", color: secondary } }, t("settings.createdPermission.description")),
             h(
               "div",
-              { role: "radiogroup", "aria-label": t("settings.createdPermission.title"), style: { display: "flex", flexDirection: "column", gap: 6 } },
+              { role: "radiogroup", "aria-label": t("settings.createdPermission.title"), style: { display: "flex", flexWrap: "wrap", gap: 8 } },
               ["full", "workspace", "readonly"].map(function(option) {
                 const selected = createdPermission === option;
-                return h(
-                  "button",
-                  {
-                    key: option,
-                    type: "button",
-                    role: "radio",
-                    "aria-checked": selected,
-                    disabled: settingBusy,
-                    "data-created-permission": option,
-                    onClick: function() {
-                      void changeCreatedPermission(option);
-                    },
-                    style: { display: "flex", flexDirection: "column", gap: 3, width: "100%", textAlign: "left", padding: "8px 10px", borderRadius: 8, border: "1px solid " + (selected ? "var(--dsw-alias-brand-primary, #4c78ff)" : "var(--dsw-alias-border-l1, rgba(128,128,128,0.28))"), background: selected ? "var(--dsw-alias-interactive-bg-hover, rgba(127,127,127,0.12))" : "transparent", color: primary, font: "inherit", cursor: settingBusy ? "not-allowed" : "pointer", opacity: settingBusy ? 0.55 : 1 }
+                return h("button", {
+                  key: option,
+                  type: "button",
+                  role: "radio",
+                  "aria-checked": selected,
+                  disabled: settingBusy,
+                  "data-created-permission": option,
+                  onClick: function() {
+                    void changeCreatedPermission(option);
                   },
-                  h(
-                    "span",
-                    { style: { display: "flex", justifyContent: "space-between", gap: 8, fontSize: 13, fontWeight: 600 } },
-                    h("span", null, t("settings.createdPermission." + option)),
-                    selected ? h("span", { style: { fontSize: 11, color: "var(--dsw-alias-brand-primary, #4c78ff)" } }, t("selected")) : null
-                  ),
-                  h("span", { style: { fontSize: 12, lineHeight: "18px", color: secondary } }, t("settings.createdPermission." + option + ".desc"))
-                );
+                  style: { padding: "6px 10px", borderRadius: 7, border: "1px solid " + (selected ? brand : "var(--dsw-alias-border-l1, rgba(128,128,128,0.28))"), background: selected ? "var(--dsw-alias-interactive-bg-hover, rgba(127,127,127,0.12))" : "transparent", color: primary, font: "inherit", fontSize: 13, cursor: settingBusy ? "not-allowed" : "pointer", opacity: settingBusy ? 0.55 : 1 }
+                }, t("settings.createdPermission." + option));
               })
             ),
             settingBusy ? h("div", { role: "status", "aria-live": "polite", style: { fontSize: 12, color: secondary } }, t("busy")) : null,
@@ -907,110 +868,7 @@
             h("p", { style: { margin: 0, fontSize: 11, lineHeight: "17px", color: secondary } }, t("settings.createdPermission.hint"))
           ));
         }
-        rootChildren.push(h(
-          "div",
-          { key: "filters", style: { display: "flex", flexWrap: "wrap", gap: 8, alignItems: "center" } },
-          h("input", {
-            type: "search",
-            "aria-label": t("settings.searchLabel"),
-            placeholder: t("settings.searchPlaceholder"),
-            value: query,
-            onChange: function(event) {
-              setQuery(event.target.value);
-            },
-            style: Object.assign({}, field, { flex: "1 1 220px", minWidth: 180, height: 34 })
-          }),
-          h(
-            "select",
-            { "aria-label": t("settings.runtime"), value: runtimeFilter, onChange: function(event) {
-              setRuntimeFilter(event.target.value);
-            }, style: field },
-            h("option", { value: "all" }, t("settings.allRuntimes")),
-            h("option", { value: "dsh" }, t("settings.runtime.dsh")),
-            h("option", { value: "claude" }, t("settings.runtime.claude"))
-          ),
-          h(
-            "select",
-            { "aria-label": t("settings.level"), value: levelFilter, onChange: function(event) {
-              setLevelFilter(event.target.value);
-            }, style: field },
-            h("option", { value: "all" }, t("settings.allLevels")),
-            LEVELS.map(function(level) {
-              return h("option", { key: level, value: level }, t("level." + level));
-            })
-          ),
-          h(
-            "select",
-            { "aria-label": t("settings.workspace"), value: workspaceFilter, onChange: function(event) {
-              setWorkspaceFilter(event.target.value);
-            }, style: field },
-            h("option", { value: "all" }, t("settings.allWorkspaces")),
-            workspaceOptions.map(function(item) {
-              return h("option", { key: item.value || "__unfiled__", value: item.value }, item.label);
-            })
-          ),
-          h(
-            "label",
-            { style: { display: "flex", alignItems: "center", gap: 4, fontSize: 12, color: primary, whiteSpace: "nowrap" } },
-            h("input", { type: "checkbox", checked: showArchived, onChange: function(event) {
-              setShowArchived(event.target.checked);
-            } }),
-            t("settings.showArchived")
-          )
-        ));
-        rootChildren.push(h(
-          "div",
-          { key: "counts", "aria-live": "polite", style: { display: "flex", flexWrap: "wrap", gap: "6px 16px", alignItems: "center", fontSize: 12, color: secondary } },
-          h("span", null, t("settings.total") + " " + sessions.length),
-          h("span", null, t("settings.authorized") + " " + authorized),
-          h("span", null, t("settings.showing") + " " + groups.reduce(function(sum, group) {
-            return sum + group.sessions.length;
-          }, 0) + " / " + sessions.length),
-          overview.state.data && overview.state.data.generated_at ? h("span", null, t("settings.generated") + " " + formatTime(overview.state.data.generated_at)) : null
-        ));
-        if (overview.state.error) {
-          rootChildren.push(h("div", { key: "loadError", role: "alert", style: { fontSize: 12, lineHeight: "18px", color: "var(--dsw-alias-state-error-primary, #cc5555)" } }, t("settings.loadFailed") + ": " + overview.state.error));
-        }
-        if (!overview.state.data) {
-          if (!overview.state.error) rootChildren.push(h("p", { key: "loading", style: { margin: 0, fontSize: 13, color: secondary } }, t("settings.loading")));
-        } else if (groups.length === 0) {
-          rootChildren.push(h("p", { key: "none", style: { margin: 0, fontSize: 13, color: secondary } }, t("settings.none")));
-        } else {
-          groups.forEach(function(group, index) {
-            rootChildren.push(h(
-              "section",
-              { key: group.key, "aria-label": group.label, style: { display: "flex", flexDirection: "column", gap: 8 } },
-              h(
-                "div",
-                { style: { display: "flex", flexWrap: "wrap", alignItems: "baseline", gap: 8 } },
-                h("h3", { style: { margin: 0, fontSize: 13, fontWeight: 600, color: primary } }, group.label),
-                h("span", { style: { fontSize: 11, color: secondary } }, String(group.sessions.length)),
-                group.path ? h("span", { style: { fontSize: 11, color: secondary, overflowWrap: "anywhere" } }, group.path) : null
-              ),
-              h(
-                "div",
-                { style: { display: "flex", flexDirection: "column", gap: 8 } },
-                group.sessions.map(function(session) {
-                  return h(SessionCard, {
-                    key: session.id,
-                    t,
-                    session,
-                    expanded: expanded === session.id,
-                    busy,
-                    error: feedback && feedback.target === session.id ? feedback.error : "",
-                    notice: feedback && feedback.target === session.id ? feedback.notice : "",
-                    onToggle: function() {
-                      toggle(session.id);
-                    },
-                    onChange: change
-                  });
-                })
-              )
-            ));
-          });
-        }
-        rootChildren.push(h("p", { key: "footnote", style: { margin: 0, fontSize: 11, lineHeight: "17px", color: secondary } }, t("footnote")));
-        return h("div", { style: { display: "flex", flexDirection: "column", gap: 14, maxWidth: 840, color: primary } }, rootChildren);
+        return h("div", { style: { display: "flex", flexDirection: "column", gap: 16, maxWidth: 760, color: primary } }, rootChildren);
       }
       return {
         inject: ["slots", "locale"],

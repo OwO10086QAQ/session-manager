@@ -1,4 +1,4 @@
-import { startup, listSessions, archiveSession, unarchiveSession, deleteSession } from '@anthropic-ai/claude-agent-sdk'
+import { startup, listSessions, archiveSession, unarchiveSession, deleteSession, renameSession } from '@anthropic-ai/claude-agent-sdk'
 import { execFile } from 'node:child_process'
 import net from 'node:net'
 import fs from 'node:fs/promises'
@@ -156,6 +156,17 @@ function describeHeld(st) {
     archived: Boolean(st.archived),
     managed_by_plugin: true,
   }
+}
+
+async function renameTitle(a) {
+  const sid = rawOf(String(a.sessionId || ''))
+  const title = String(a.title ?? '').trim().slice(0, 200)
+  if (!title) throw new AdminError('INVALID_TITLE', '标题不能为空。')
+  try { await renameSession(sid, title) } catch (error) { throw new AdminError('RENAME_FAILED', '更新 Claude 会话标题失败：' + String(error?.message || error).slice(0, 300)) }
+  const st = held.get(sid)
+  if (st) st.title = title
+  listCache = null
+  return { status: 'completed', to: keyOf(sid), title }
 }
 
 async function list() {
@@ -436,6 +447,7 @@ async function archive(a, undo) {
 
 async function handle(method, args) {
   if (method === 'admin.list') return list()
+  if (method === 'admin.renameTitle') return renameTitle(args)
   if (method === 'admin.create') return create(args)
   if (method === 'admin.stop') return stop(args)
   if (method === 'admin.release') return release(args)

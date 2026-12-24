@@ -588,54 +588,48 @@ function createAccessService({ ledger, getMainRecords, syncAll, lookupTitles, ta
     return await ledger.getSettings();
   }
   async function overview() {
-    const records = await getMainRecords();
     const [levels, grants, currentSettings] = await Promise.all([ledger.levels(), ledger.listGrants(), settings()]);
-    const titles = new Map(records.map((record) => [record.id, record.title || ""]));
+    const authorized = Array.from(levels).filter(function(entry) {
+      return entry[1] !== "none";
+    }).map(function(entry) {
+      return entry[0];
+    });
+    if (authorized.length === 0) return { sessions: [], generated_at: Date.now(), settings: currentSettings };
     const grantsByTarget = /* @__PURE__ */ new Map();
     for (const grant of grants) {
       if (!grantsByTarget.has(grant.target)) grantsByTarget.set(grant.target, []);
       grantsByTarget.get(grant.target).push(grant);
     }
-    const known = new Set(records.map((record) => record.id));
-    const targets = records.map((record) => ({ ...record }));
-    for (const target of grantsByTarget.keys()) {
-      if (known.has(target)) continue;
-      targets.push({
-        id: target,
-        rawId: target.replace(/^[^:]+:/, ""),
-        title: "",
-        cwd: "",
-        runtime: target.startsWith("claude:") ? "claude" : "dsh",
-        workspace: "",
-        workspacePath: "",
-        live: false,
-        running: false,
-        archived: false,
-        orphan: true
+    const sourceIds = grants.filter(function(grant) {
+      return grant.source && grant.source.kind === "session" && grant.source.sessionId;
+    }).map(function(grant) {
+      return grant.source.sessionId;
+    });
+    const titles = await titlesFor(authorized.concat(sourceIds));
+    const titleFor = function(id) {
+      return titles.get(id) || id;
+    };
+    const sessions = authorized.map(function(id) {
+      const active = grantsByTarget.get(id) || [];
+      const userGrant = active.find(function(grant) {
+        return grant.source.kind === "user" && grant.valid;
       });
-    }
-    const titleFor = (id) => titles.get(id) || id;
-    const sessions = targets.map((record) => {
-      const active = grantsByTarget.get(record.id) || [];
-      const userGrant = active.find((grant) => grant.source.kind === "user" && grant.valid);
+      const title = titles.get(id) || "";
       return {
-        id: record.id,
-        title: record.title || "",
-        runtime: record.runtime || "dsh",
-        workspace: record.workspace || "",
-        workspace_id: record.workspaceId || "",
-        workspace_path: record.workspacePath || record.cwd || "",
-        cwd: record.cwd || "",
-        live: Boolean(record.live),
-        running: Boolean(record.running),
-        archived: Boolean(record.archived),
-        orphan: Boolean(record.orphan),
-        effective_level: levels.get(record.id) || "none",
-        user_level: userGrant?.level || "none",
-        grants: active.map((grant) => grantView(grant, titleFor))
+        id,
+        title,
+        runtime: id.startsWith("claude:") ? "claude" : "dsh",
+        orphan: !title,
+        effective_level: levels.get(id) || "none",
+        user_level: userGrant ? userGrant.level : "none",
+        grants: active.map(function(grant) {
+          return grantView(grant, titleFor);
+        })
       };
     });
-    sessions.sort((a, b) => RANK[b.effective_level] - RANK[a.effective_level] || Number(b.live) - Number(a.live) || (a.title || a.id).localeCompare(b.title || b.id, "zh-CN"));
+    sessions.sort(function(a, b) {
+      return RANK[b.effective_level] - RANK[a.effective_level] || (a.title || a.id).localeCompare(b.title || b.id, "zh-CN");
+    });
     return { sessions, generated_at: Date.now(), settings: currentSettings };
   }
   async function changeSettings(body) {
@@ -829,6 +823,20 @@ function attachAccessRoutes(ctx, deps) {
   if (ctx.webServer !== void 0) attach(ctx);
 }
 
+// packages/core/src/access-marks.js
+var ACCESS_TITLE_MARKS = Object.freeze({ contact: "\u{1F4AC} \u8054\u7EDC\uFF5C", manage: "\u{1F6E1}\uFE0F \u7BA1\u7406\uFF5C" });
+var MARKS = Object.values(ACCESS_TITLE_MARKS);
+function stripAccessTitleMark(title) {
+  const text = String(title || "");
+  for (const mark of MARKS) if (text.startsWith(mark)) return text.slice(mark.length);
+  return text;
+}
+function titleWithAccessMark(title, level) {
+  const base = stripAccessTitleMark(title);
+  const mark = ACCESS_TITLE_MARKS[level];
+  return mark ? mark + base : base;
+}
+
 // packages/dsh-session-manager/src/index.js
 var name = "dsh-session-manager";
 var inject = [
@@ -993,6 +1001,11 @@ function apply(ctx) {
   const lastText = /* @__PURE__ */ new Map();
   let disposed = false;
   let eventQueue = Promise.resolve();
+  let lastLevels = null;
+  let pendingMarkTargets = /* @__PURE__ */ new Set();
+  let marksBusy = false;
+  let marksCheckedAt = 0;
+  let marksFullQueued = false;
   let syncPromise = null;
   let syncQueued = false;
   function logWarn(message, error) {
@@ -1466,6 +1479,66 @@ function apply(ctx) {
       if (mapKey.startsWith(sid + "\0") && mapKey.endsWith("\0" + String(turn))) lastText.delete(mapKey);
     }
   }
+  async function applyAccessMark(runtime, rawId, title, level) {
+    if (!rawId || !title) return false;
+    const wanted = titleWithAccessMark(stripAccessTitleMark(title), level);
+    if (wanted === title) return false;
+    try {
+      if (runtime === "dsh") await ctx.sessionController.rename({ sessionId: rawId, title: wanted });
+      else if (runtime === "claude") {
+        await callClaudeHelper("admin.renameTitle", { sessionId: rawId, title: wanted });
+        claudeRowsAt = 0;
+      } else return false;
+      return true;
+    } catch (error) {
+      logWarn("session-manager: \u66F4\u65B0\u4F1A\u8BDD\u6807\u9898\u6807\u8BB0\u5931\u8D25", error);
+      return false;
+    }
+  }
+  async function syncAccessMarks(levels) {
+    const records = await getMainRecords();
+    for (const record of records) await applyAccessMark(record.runtime, record.rawId, record.title, levels.get(record.id) || "none");
+  }
+  async function syncAccessMarkTarget(id, levels) {
+    const level = levels.get(id) || "none";
+    if (id.startsWith("dsh:")) {
+      const rawId = id.slice(4);
+      await applyAccessMark("dsh", rawId, await titleOf(rawId), level);
+      return;
+    }
+    if (id.startsWith("claude:")) {
+      const rows = await claudeAdminRows(true);
+      const row = rows.find(function(item) {
+        return String(item.id) === id;
+      });
+      if (row) await applyAccessMark("claude", String(row.rawId || id.slice(7)), row.title || "", level);
+    }
+  }
+  async function drainAccessMarks() {
+    if (marksBusy || disposed) return;
+    marksBusy = true;
+    try {
+      while (!disposed) {
+        if (pendingMarkTargets.size > 0) {
+          const ids = Array.from(pendingMarkTargets);
+          pendingMarkTargets.clear();
+          const levels = await ledger.levels();
+          for (const id of ids) await syncAccessMarkTarget(id, levels);
+          continue;
+        }
+        if (marksFullQueued) {
+          marksFullQueued = false;
+          await syncAccessMarks(await ledger.levels());
+          continue;
+        }
+        break;
+      }
+    } catch (error) {
+      logWarn("session-manager: \u540C\u6B65\u4F1A\u8BDD\u6807\u9898\u6807\u8BB0\u5931\u8D25", error);
+    } finally {
+      marksBusy = false;
+    }
+  }
   async function syncAll() {
     if (disposed) return;
     if (syncPromise) {
@@ -1495,6 +1568,21 @@ function apply(ctx) {
             logWarn("session-manager: tools/change", error);
           }
         }
+        if (lastLevels === null) {
+          lastLevels = new Map(levels);
+          marksCheckedAt = Date.now();
+          marksFullQueued = true;
+        } else {
+          for (const id of new Set(Array.from(lastLevels.keys()).concat(Array.from(levels.keys())))) {
+            if ((lastLevels.get(id) || "none") !== (levels.get(id) || "none")) pendingMarkTargets.add(id);
+          }
+          lastLevels = new Map(levels);
+        }
+        if (Date.now() - marksCheckedAt > 15e3) {
+          marksCheckedAt = Date.now();
+          marksFullQueued = true;
+        }
+        if (pendingMarkTargets.size > 0 || marksFullQueued) void drainAccessMarks();
       } while (syncQueued && !disposed);
     })().catch((error) => logWarn("session-manager: \u540C\u6B65\u5DE5\u5177\u53EF\u89C1\u6027\u5931\u8D25", error)).finally(() => {
       syncPromise = null;
