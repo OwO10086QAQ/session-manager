@@ -193,6 +193,7 @@
 - **发现并修**：Claude 管理者的 `list` 中 DSH 来源行缺 `last_activity_at` 字段（Claude 行有数字）→ Claude `publicSession` 对无 lastModified 的行显式给 `last_activity_at:null`，并在 release→resume 重新加载后验证 3 行字段都在（DSH 行 null）。测完已把 9989 降回 contact（标题 `C · Claude 实测会话`）。修复后 Node 56 / Claude 10 仍全过。
 - **顺手度优化（2026-12-25 00:30）**：实测初版 `list` 默认 7.7s、`limit:3` 6.6s、`session_workspaces` 7.65s——逐条 `titleOf`（readTitle）~4.0s + 逐条 `observeSession` 活动时间。改 `getMainRecords` 用 `Promise.all(titleOf)`、`lastActivities()` 批量并行，并加 `titleCache` 15s TTL（applyAccessMark/manageRename/manageCreate/manageFork 成功后写回，避免读旧标题）与 DSH `activityCache` 15s TTL。结果：热 `list` 6–10ms、`list_workspaces` 144ms、`session_workspaces` 150ms；冷启动首次 `list` 约 3.3s、activity 冷约 3.8s（15s 内复用）。`readTitleSnapshots` 批量 API 试过没更快（3.66s），已回退保持简单。
 - **注意力优化**：`session_workspaces` 默认 `brief:true`，每会话只回 7 字段（id/title/runtime/live/archived/access/last_activity_at），payload 33→18.2KB（−45%）；`brief:false` 回全量；`session_manage list_workspaces` 仍默认全量。schema/描述同步，Claude 转发保留 brief（单测断言 default true / false）。
+- Claude 9989 contact 真机（release→resume 加载 brief 版后）：默认 `session_workspaces` 返回 brief=true、7 个字段、约 1.65 万字符；`brief:false` 含 `workspace_id` 等、约 3.3 万字符。
 - 测试仍 Node **56** / Claude **10**；`npm run build` / `git diff --check` 通过。
 
 
