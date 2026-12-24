@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { mkdir, mkdtemp, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
-import { apply } from '../src/index.js'
+import { apply, settleStoppedRequests } from '../src/index.js'
 import { Ledger } from '../../core/src/ledger.js'
 import { publishPresence, enqueue, listEnvelopes, readPresence } from '../../core/src/mailbox.js'
 import { ACCESS_TITLE_MARKS, stripAccessTitleMark } from '../../core/src/access-marks.js'
@@ -914,4 +914,36 @@ test('session_manage fork：分叉 DSH 会话、默认标题递增、at_seq 透�
   const no = await h.invoke(h.a, 'session_manage', { action: 'fork', to: 'claude:fork-src' })
   assert.equal(no.status, 'failed')
   assert.match(no.reason, /只支持 DSH/)
+})
+
+test('settleStoppedRequests：stop 后残留 active 请求结算 stopped，waiter 写 receiptSentAt 不重复回执', async () => {
+  const records = new Map([
+    ['r-wait', { id: 'r-wait', to: 'claude:x', status: 'accepted' }],
+    ['r-receipt', { id: 'r-receipt', to: 'claude:x', status: 'accepted' }],
+    ['r-done', { id: 'r-done', to: 'claude:x', status: 'completed' }],
+  ])
+  const ledger = {
+    async updateRequest(id, patch, opts = {}) {
+      const row = records.get(id)
+      if (!row || (opts.ifStatusIn && !opts.ifStatusIn.includes(row.status))) return { changed: false }
+      const next = { ...row, ...patch }
+      records.set(id, next)
+      return { changed: true, request: next }
+    },
+  }
+  let settled
+  const waiters = new Map([['r-wait', { resolve: value => { settled = value } }]])
+  let delivered
+  const n = await settleStoppedRequests('claude:x', [...records.values()], { ledger, waiters, deliverReceiptEntries: async entries => { delivered = entries; return entries.length } })
+  assert.equal(n, 2)
+  assert.equal(records.get('r-wait').status, 'stopped')
+  assert.ok(records.get('r-wait').receiptSentAt)
+  assert.equal(records.get('r-receipt').status, 'stopped')
+  assert.equal(records.get('r-receipt').receiptSentAt, undefined)
+  assert.equal(records.get('r-done').status, 'completed')
+  assert.equal(waiters.has('r-wait'), false)
+  assert.equal(settled.status, 'stopped')
+  assert.equal(delivered.length, 1)
+  assert.equal(delivered[0].request.id, 'r-receipt')
+  assert.equal(delivered[0].status, 'stopped')
 })

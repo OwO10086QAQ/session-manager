@@ -12,7 +12,7 @@
 
 ## 自动化回归
 
-最后运行：`npm run build`（5 个 bundle + 3 个 Claude helper bundle）→ `npm test`（**50 条通过**）→ `npm run test:claude`（**10 条通过**）→ `claude plugin validate packages/claude-session-manager`（通过，仅缺可选 icon 警告）→ `git diff --check`。
+最后运行：`npm run build`（5 个 bundle + 3 个 Claude helper bundle）→ `npm test`（**51 条通过**）→ `npm run test:claude`（**10 条通过**）→ `claude plugin validate packages/claude-session-manager`（通过，仅缺可选 icon 警告）→ `git diff --check`。
 
 | 文件 | 覆盖 |
 |---|---|
@@ -152,7 +152,7 @@
 
 **验证**：
 
-- `npm run build` 生成 5 个原有 bundle + `helper-dist/{rpc,admin-daemon,session-access}.js` → `npm test` **50 条通过** → `npm run test:claude` **10 条通过** → `claude plugin validate packages/claude-session-manager` 通过（仅缺可选 icon 警告）→ `git diff --check`。
+- `npm run build` 生成 5 个原有 bundle + `helper-dist/{rpc,admin-daemon,session-access}.js` → `npm test` **51 条通过** → `npm run test:claude` **10 条通过** → `claude plugin validate packages/claude-session-manager` 通过（仅缺可选 icon 警告）→ `git diff --check`。
 - 真机：装好用户级插件后用 `claude -p --no-session-persistence --debug-file …` 在临时账本下运行；debug 明确 `hooks module session-manager@session-manager-local loaded (worker, tier user)`，并在临时 `presence/claude/` 写出心跳。额外加 `--plugin-dir` 时宿主提示 “Plugin session-manager from --plugin-dir overrides installed version”，不会重复加载。
 - 真机：临时账本 `admin.create` 创建 `sm-bundle-audit`，stop → release → 把插件目录拷贝到 `/tmp`（不带 `node_modules`）后调用 bundled `admin.resume`：修复前报 `Native CLI binary for darwin-arm64 not found`；加 `pathToClaudeCodeExecutable` 后返回 `resumed:true`。验证完成已 `admin.delete` 该临时会话、杀掉临时 daemon 并删除临时目录；未动 9989 会话与其他用户现场。
 - 边界：用户级安装只对新启动/恢复的 Claude 进程生效，不能热挂到已开的终端；`/sess` 心跳判断是 90 秒窗口，极少数插件被卡住但尚未退出的会话可能仍报未加载（只是提示，不改变授权）；`pathToClaudeCodeExecutable` 通过 `which claude` 查找（POSIX），Windows 未验证；bundle 体积随 SDK 增大。
@@ -162,7 +162,14 @@
 - 用户反馈测试消息“好像在排队，要不把排队改成插话”。按 DSH `dsh-agent` README：`followup()` 排 next-turn；`steer()` 提交 next-step input 并唤醒。Claude Code `prompt.submit` 类型：`wait` 缺省或 true 是等空闲，`wait:false` 会 “enters the running turn … at next step”。
 - 改法：DSH `deliverRequest` 与 `drainDshMailbox` 的请求投递由 `targetAgent.followup(relay)` 改 `targetAgent.steer(relay)`（2 处）；Claude 插件 `processMailbox` 的 request/self `host.promptSubmit({ text, asUser:true })` 加 `wait:false`。**回执路径（DSH deliverReceiptEntries / drain receipt 与 Claude 的 receipt promptSubmit）保持 followup/默认 wait，没有改。**
 - 边界：Claude→Claude 走官方 `host.send`（`SessionSendArgs` 只有 to/text），没有 wait/steer 参数，仍排队；DSH→Claude 的 self 路径和 DSH→DSH 请求都已是插话。steer 不会强杀正在进行的工具调用，只在下一个 step 合入。
-- 测试（Node 50 / Claude 10）：harness agent 加 `steer()` 记 `steered` 并同步进 `followups`；‘唯一标题’用例断言请求 `h.b.steered.length===1`、回执 `h.a.steered.length===0`；Claude 自投递用例断言 `submitted[0].wait === false`。原有测试全部通过。
+- 测试（Node 51 / Claude 10）：harness agent 加 `steer()` 记 `steered` 并同步进 `followups`；‘唯一标题’用例断言请求 `h.b.steered.length===1`、回执 `h.a.steered.length===0`；Claude 自投递用例断言 `submitted[0].wait === false`。原有测试全部通过。
+
+### Claude 后台主会话 stop 后请求卡 accepted（2026-12-24 巡检，已修）
+
+- 巡检：`session_manage create runtime=claude` 新建临时 Claude，发 sleep30 请求；`status.running` 后 `session_manage stop` → `stopped:true, settled:true`，1s 后 running false，但 ledger 请求仍 accepted；随后 resume 该会话仍 accepted，永不结算。
+- 根因：DSH `manageStop` 的 Claude 分支在 `admin.stop` 后只 4s 轮询等待，不处理 leftover active 请求。Claude 后台主会话 stop 会杀进程，Claude 插件没机会跑 `settleTurn`（aborted→stopped），所以 pending 请求永不写 stopped。
+- 修：抽出可导出的 `settleStoppedRequests(targetId, requests, { ledger, waiters, deliverReceiptEntries })`；DSH 分支原逻辑改用它；Claude 分支在等待后把 leftover active 请求结算 stopped（写 finishedAt/reason；host waiter 则写 receiptSentAt 并 resolve；否则发 stopped 回执），返回加 `stopped_requests`。
+- 验证：reload DSH 后在仍 accepted 的临时 Claude 再 stop → `stopped_requests:1`；ledger `req-1a82d92a…` accepted→stopped（reason 目标当前轮被停止，receiptSentAt 写入），`pending_requests:0`、running false；delete 成功（revoked_grants 0）。Node 51（新增 settleStoppedRequests 单测）/ Claude 10 全过。
 
 ## 与 v0.3 设计相比的边界 / 未兑现
 

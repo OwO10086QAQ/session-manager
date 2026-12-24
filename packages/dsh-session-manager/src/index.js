@@ -110,6 +110,29 @@ function isMainAgent(agent) {
   return origin !== 'subagent' && origin !== 'side'
 }
 
+export async function settleStoppedRequests(targetId, requests, { ledger, waiters, deliverReceiptEntries, reason = '目标当前轮被停止' }) {
+  const now = Date.now()
+  let stoppedRequests = 0
+  const pendingReceipts = []
+  for (const request of requests) {
+    if (request.to !== targetId || !ACTIVE_REQUEST.has(request.status)) continue
+    const waiter = waiters.get(request.id)
+    const patch = { status: 'stopped', finishedAt: now, reason }
+    if (waiter) patch.receiptSentAt = Date.now()
+    const updated = await ledger.updateRequest(request.id, patch, { ifStatusIn: ['queued', 'anchored', 'accepted'] })
+    if (!updated.changed) continue
+    stoppedRequests += 1
+    if (waiter) {
+      waiters.delete(request.id)
+      waiter.resolve({ kind: 'done', status: 'stopped', reply: undefined, reason })
+    } else {
+      pendingReceipts.push({ request: updated.request || request, status: 'stopped', reply: undefined, reason })
+    }
+  }
+  if (pendingReceipts.length) await deliverReceiptEntries(pendingReceipts)
+  return stoppedRequests
+}
+
 function waitTimeoutMs() {
   const raw = Number(process.env.DSH_SESSION_MANAGER_WAIT_MS)
   if (!Number.isFinite(raw) || raw < 0) return DEFAULT_WAIT_MS
@@ -1409,6 +1432,14 @@ export function apply(ctx) {
           await new Promise(resolve => setTimeout(resolve, 150))
         }
       }
+      // admin.stop on a background main session kills the process; the Claude
+      // plugin may never run settleTurn. Settle anything still active so no
+      // request stays accepted forever (and send the stopped receipt if needed).
+      const leftover = (await ledger.listRequests()).filter(request => request.to === target.id && ACTIVE_REQUEST.has(request.status))
+      if (leftover.length) {
+        const stoppedRequests = await settleStoppedRequests(target.id, leftover, { ledger, waiters, deliverReceiptEntries })
+        if (stoppedRequests) outcome.stopped_requests = stoppedRequests
+      }
       await syncAll()
       return outcome
     }
@@ -1421,24 +1452,7 @@ export function apply(ctx) {
       try { await targetAgent.cancel({ kind: 'user' }) } catch (error) { return fail('停止目标失败：' + errorText(error)) }
       stopped = true
     }
-    const now = Date.now()
-    let stoppedRequests = 0
-    const pendingReceipts = []
-    for (const request of requests) {
-      const waiter = waiters.get(request.id)
-      const patch = { status: 'stopped', finishedAt: now, reason: '目标当前轮被停止' }
-      if (waiter) patch.receiptSentAt = Date.now()
-      const updated = await ledger.updateRequest(request.id, patch, { ifStatusIn: ['queued', 'anchored', 'accepted'] })
-      if (!updated.changed) continue
-      stoppedRequests += 1
-      if (waiter) {
-        waiters.delete(request.id)
-        waiter.resolve({ kind: 'done', status: 'stopped', reply: undefined, reason: '目标当前轮被停止' })
-      } else {
-        pendingReceipts.push({ request: updated.request || request, status: 'stopped', reply: undefined, reason: '目标当前轮被停止' })
-      }
-    }
-    if (pendingReceipts.length) await deliverReceiptEntries(pendingReceipts)
+    const stoppedRequests = await settleStoppedRequests(target.id, requests, { ledger, waiters, deliverReceiptEntries })
     return { status: 'completed', to: target.id, stopped, stopped_requests: stoppedRequests, ...(stopped ? {} : { reason: '目标当前没有运行中的轮次或待办请求。' }) }
   }
 

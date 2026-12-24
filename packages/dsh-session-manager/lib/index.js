@@ -936,6 +936,28 @@ function isMainAgent(agent) {
   const origin = agent?.session?.header?.origin;
   return origin !== "subagent" && origin !== "side";
 }
+async function settleStoppedRequests(targetId, requests, { ledger, waiters, deliverReceiptEntries, reason = "\u76EE\u6807\u5F53\u524D\u8F6E\u88AB\u505C\u6B62" }) {
+  const now = Date.now();
+  let stoppedRequests = 0;
+  const pendingReceipts = [];
+  for (const request of requests) {
+    if (request.to !== targetId || !ACTIVE_REQUEST.has(request.status)) continue;
+    const waiter = waiters.get(request.id);
+    const patch = { status: "stopped", finishedAt: now, reason };
+    if (waiter) patch.receiptSentAt = Date.now();
+    const updated = await ledger.updateRequest(request.id, patch, { ifStatusIn: ["queued", "anchored", "accepted"] });
+    if (!updated.changed) continue;
+    stoppedRequests += 1;
+    if (waiter) {
+      waiters.delete(request.id);
+      waiter.resolve({ kind: "done", status: "stopped", reply: void 0, reason });
+    } else {
+      pendingReceipts.push({ request: updated.request || request, status: "stopped", reply: void 0, reason });
+    }
+  }
+  if (pendingReceipts.length) await deliverReceiptEntries(pendingReceipts);
+  return stoppedRequests;
+}
 function waitTimeoutMs() {
   const raw = Number(process.env.DSH_SESSION_MANAGER_WAIT_MS);
   if (!Number.isFinite(raw) || raw < 0) return DEFAULT_WAIT_MS;
@@ -2285,6 +2307,11 @@ function apply(ctx) {
           await new Promise((resolve2) => setTimeout(resolve2, 150));
         }
       }
+      const leftover = (await ledger.listRequests()).filter((request) => request.to === target.id && ACTIVE_REQUEST.has(request.status));
+      if (leftover.length) {
+        const stoppedRequests2 = await settleStoppedRequests(target.id, leftover, { ledger, waiters, deliverReceiptEntries });
+        if (stoppedRequests2) outcome.stopped_requests = stoppedRequests2;
+      }
       await syncAll();
       return outcome;
     }
@@ -2301,24 +2328,7 @@ function apply(ctx) {
       }
       stopped = true;
     }
-    const now = Date.now();
-    let stoppedRequests = 0;
-    const pendingReceipts = [];
-    for (const request of requests) {
-      const waiter = waiters.get(request.id);
-      const patch = { status: "stopped", finishedAt: now, reason: "\u76EE\u6807\u5F53\u524D\u8F6E\u88AB\u505C\u6B62" };
-      if (waiter) patch.receiptSentAt = Date.now();
-      const updated = await ledger.updateRequest(request.id, patch, { ifStatusIn: ["queued", "anchored", "accepted"] });
-      if (!updated.changed) continue;
-      stoppedRequests += 1;
-      if (waiter) {
-        waiters.delete(request.id);
-        waiter.resolve({ kind: "done", status: "stopped", reply: void 0, reason: "\u76EE\u6807\u5F53\u524D\u8F6E\u88AB\u505C\u6B62" });
-      } else {
-        pendingReceipts.push({ request: updated.request || request, status: "stopped", reply: void 0, reason: "\u76EE\u6807\u5F53\u524D\u8F6E\u88AB\u505C\u6B62" });
-      }
-    }
-    if (pendingReceipts.length) await deliverReceiptEntries(pendingReceipts);
+    const stoppedRequests = await settleStoppedRequests(target.id, requests, { ledger, waiters, deliverReceiptEntries });
     return { status: "completed", to: target.id, stopped, stopped_requests: stoppedRequests, ...stopped ? {} : { reason: "\u76EE\u6807\u5F53\u524D\u6CA1\u6709\u8FD0\u884C\u4E2D\u7684\u8F6E\u6B21\u6216\u5F85\u529E\u8BF7\u6C42\u3002" } };
   }
   async function manageResume(args) {
@@ -2763,5 +2773,6 @@ function apply(ctx) {
 export {
   apply,
   inject,
-  name
+  name,
+  settleStoppedRequests
 };
