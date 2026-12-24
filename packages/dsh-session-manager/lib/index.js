@@ -1081,7 +1081,9 @@ function apply(ctx) {
         workspaceId: workspace?.id ? String(workspace.id) : "",
         workspace: workspace?.title || (header.cwd ? basename(header.cwd) : ""),
         workspacePath: workspace?.path || header.cwd || "",
-        live: Boolean(raw.live || agent),
+        // The real agent registry is authoritative; sessionQuery raw.live can
+        // outlive the agent after a plugin reload (stale ghost).
+        live: Boolean(agent),
         running: agent?.status === "running",
         archived: archived.has(sid)
       });
@@ -1101,7 +1103,7 @@ function apply(ctx) {
           workspaceId: "",
           workspace: cwd ? basename(cwd) : "",
           workspacePath: cwd,
-          live: true,
+          live: presence.live !== false,
           running: false,
           archived: false,
           managed_by_plugin: false
@@ -1260,7 +1262,7 @@ function apply(ctx) {
   function safeJson(value) {
     return JSON.stringify(value);
   }
-  async function sendReceipt(request, status, reply, reason) {
+  function receiptTextFor(request, status, reply, reason) {
     const toTitle = request.toTitle || "\uFF08\u672A\u547D\u540D\u76EE\u6807\uFF09";
     let text = "\u3010\u8DE8\u4F1A\u8BDD\u56DE\u6267 \xB7 \u5BBF\u4E3B\u81EA\u52A8\u6295\u9012\uFF0C\u4E0D\u662F\u65B0\u7684\u7528\u6237\u8BF7\u6C42\u3011\nrequest_id: " + request.id + "\n\u6765\u81EA: " + toTitle + " (" + request.to + ")\n\u72B6\u6001: " + status + "\n";
     if (status === "completed") {
@@ -1269,45 +1271,81 @@ function apply(ctx) {
     } else {
       text += "\n" + (reason ? "\u539F\u56E0: " + reason + "\n" : "") + "\u8FD9\u4E2A\u8BF7\u6C42\u6CA1\u6709\u53EF\u7528\u7684\u6700\u7EC8\u7B54\u590D\uFF0C\u4E0D\u4F1A\u81EA\u52A8\u91CD\u8BD5\u3002";
     }
-    if (request.from.startsWith("claude:")) {
-      try {
-        await enqueue("claude", {
-          kind: "receipt",
-          requestId: request.id,
-          fromId: request.to,
-          toId: request.from,
-          text
-        }, process.env);
-        await ledger.updateRequest(request.id, { receiptSentAt: Date.now() });
-        return true;
-      } catch (error) {
-        logWarn("session-manager: \u65E0\u6CD5\u6295\u9012 Claude \u56DE\u6267 " + request.id, error);
-        return false;
-      }
+    return text;
+  }
+  function mergedReceiptText(entries) {
+    return "\u3010\u8DE8\u4F1A\u8BDD\u56DE\u6267 \xB7 \u5BBF\u4E3B\u81EA\u52A8\u6295\u9012 \xB7 \u5DF2\u5408\u5E76 " + entries.length + " \u6761\uFF0C\u4E0D\u662F\u65B0\u7684\u7528\u6237\u8BF7\u6C42\u3011\n\u540C\u4E00\u4E2A\u53D1\u8D77\u4F1A\u8BDD\u7684 " + entries.length + " \u6761\u8BF7\u6C42\u7ED3\u679C\u5408\u5E76\u5982\u4E0B\uFF08\u4E0D\u7528\u9010\u6761\u56DE\u590D\u201C\u6536\u5230\u201D\uFF09\uFF1A\n\n" + entries.map((entry, index) => "\uFF08" + (index + 1) + "/" + entries.length + "\uFF09\n" + receiptTextFor(entry.request, entry.status, entry.reply, entry.reason)).join("\n\n\u2014\u2014\u2014\u2014\u2014\u2014\u2014\u2014\u2014\u2014\u2014\u2014\n\n");
+  }
+  async function deliverReceiptEntries(entries) {
+    if (!entries.length) return 0;
+    const ready = [];
+    for (const entry of entries) {
+      const fresh = await ledger.getRequest(entry.request.id);
+      if (!fresh || fresh.receiptSentAt) continue;
+      ready.push({ ...entry, request: fresh });
     }
-    const originAgent = ctx.agents.get(rawIdOf(request.from));
-    if (!originAgent || !isMainAgent(originAgent)) return false;
-    const message = {
-      id: randomUUID3(),
-      role: "user",
-      content: [{ type: "text", text }],
-      source: {
-        kind: "session-manager",
-        form: "relay",
-        purpose: "receipt",
-        requestId: request.id,
-        fromSessionId: request.to,
-        fromTitle: toTitle
-      }
-    };
-    try {
-      await originAgent.followup(message);
-      await ledger.updateRequest(request.id, { receiptSentAt: Date.now() });
-      return true;
-    } catch (error) {
-      logWarn("session-manager: \u65E0\u6CD5\u6295\u9012\u56DE\u6267 " + request.id, error);
-      return false;
+    if (!ready.length) return 0;
+    const groups = /* @__PURE__ */ new Map();
+    for (const entry of ready) {
+      const list = groups.get(entry.request.from) || [];
+      list.push(entry);
+      groups.set(entry.request.from, list);
     }
+    let delivered = 0;
+    for (const group of groups.values()) {
+      const first = group[0].request;
+      const ids = group.map((entry) => entry.request.id);
+      const text = group.length === 1 ? receiptTextFor(first, group[0].status, group[0].reply, group[0].reason) : mergedReceiptText(group);
+      let sent = false;
+      if (first.from.startsWith("claude:")) {
+        try {
+          await enqueue("claude", {
+            kind: "receipt",
+            requestId: first.id,
+            requestIds: ids,
+            fromId: first.to,
+            toId: first.from,
+            text
+          }, process.env);
+          sent = true;
+        } catch (error) {
+          logWarn("session-manager: \u65E0\u6CD5\u6295\u9012 Claude \u56DE\u6267 " + ids.join(","), error);
+        }
+      } else {
+        const originAgent = ctx.agents.get(rawIdOf(first.from));
+        if (originAgent && isMainAgent(originAgent)) {
+          const message = {
+            id: randomUUID3(),
+            role: "user",
+            content: [{ type: "text", text }],
+            source: {
+              kind: "session-manager",
+              form: "relay",
+              purpose: "receipt",
+              requestId: first.id,
+              requestIds: ids,
+              fromSessionId: first.to,
+              fromTitle: first.toTitle || "\uFF08\u672A\u547D\u540D\u76EE\u6807\uFF09"
+            }
+          };
+          try {
+            await originAgent.followup(message);
+            sent = true;
+          } catch (error) {
+            logWarn("session-manager: \u65E0\u6CD5\u6295\u9012\u56DE\u6267 " + ids.join(","), error);
+          }
+        }
+      }
+      if (!sent) continue;
+      const at = Date.now();
+      for (const entry of group) await ledger.updateRequest(entry.request.id, { receiptSentAt: at });
+      delivered += group.length;
+    }
+    return delivered;
+  }
+  async function sendReceipt(request, status, reply, reason) {
+    const sent = await deliverReceiptEntries([{ request, status, reply, reason }]);
+    return sent > 0;
   }
   function waitOutcome(id, timeoutMs, signal) {
     return new Promise((resolve2) => {
@@ -1478,21 +1516,21 @@ function apply(ctx) {
     else summary = "\u76EE\u6807\u8F6E\u6B21\u672A\u6B63\u5E38\u5B8C\u6210\uFF08" + asText(reason.kind || "unknown") + "\uFF09";
     const requests = (await ledger.listRequests()).filter((request) => request.to === key && request.anchorTurn === turn && (request.status === "anchored" || request.status === "accepted"));
     const reply = status === "completed" ? lastText.get(sid + "\0" + String(turn)) || "" : void 0;
+    const pendingReceipts = [];
     for (const request of requests) {
-      const updated = await ledger.updateRequest(request.id, {
-        status,
-        finishedAt: Date.now(),
-        reason: summary
-      }, { ifStatusIn: ["anchored", "accepted"] });
-      if (!updated.changed) continue;
       const waiter = waiters.get(request.id);
+      const patch = { status, finishedAt: Date.now(), reason: summary };
+      if (waiter) patch.receiptSentAt = Date.now();
+      const updated = await ledger.updateRequest(request.id, patch, { ifStatusIn: ["anchored", "accepted"] });
+      if (!updated.changed) continue;
       if (waiter) {
         waiters.delete(request.id);
         waiter.resolve({ kind: "done", status, reply, reason: summary });
       } else {
-        await sendReceipt(updated.request || request, status, reply, summary);
+        pendingReceipts.push({ request: updated.request || request, status, reply, reason: summary });
       }
     }
+    if (pendingReceipts.length) await deliverReceiptEntries(pendingReceipts);
     currentTurns.delete(sid);
     for (const mapKey of [...lastText.keys()]) {
       if (mapKey.startsWith(sid + "\0") && mapKey.endsWith("\0" + String(turn))) lastText.delete(mapKey);
@@ -1782,6 +1820,20 @@ function apply(ctx) {
         } catch (error) {
           logWarn("session-manager: \u53D1\u5E03 DSH presence \u5931\u8D25", error);
         }
+      }
+      try {
+        const allPresence = await readPresence("dsh", { env: process.env, maxAgeMs: Number.MAX_SAFE_INTEGER });
+        for (const presence of allPresence) {
+          const id = String(presence.id || "");
+          if (!id || live.has(id)) continue;
+          try {
+            await removePresence("dsh", id, process.env);
+          } catch {
+          }
+          publishedDsh.delete(id);
+        }
+      } catch (error) {
+        logWarn("session-manager: \u6E05\u7406\u8FC7\u671F DSH presence \u5931\u8D25", error);
       }
       for (const id of [...publishedDsh]) {
         if (live.has(id)) continue;
@@ -2197,18 +2249,22 @@ function apply(ctx) {
     }
     const now = Date.now();
     let stoppedRequests = 0;
+    const pendingReceipts = [];
     for (const request of requests) {
-      const updated = await ledger.updateRequest(request.id, { status: "stopped", finishedAt: now, reason: "\u76EE\u6807\u5F53\u524D\u8F6E\u88AB\u505C\u6B62" }, { ifStatusIn: ["queued", "anchored", "accepted"] });
+      const waiter = waiters.get(request.id);
+      const patch = { status: "stopped", finishedAt: now, reason: "\u76EE\u6807\u5F53\u524D\u8F6E\u88AB\u505C\u6B62" };
+      if (waiter) patch.receiptSentAt = Date.now();
+      const updated = await ledger.updateRequest(request.id, patch, { ifStatusIn: ["queued", "anchored", "accepted"] });
       if (!updated.changed) continue;
       stoppedRequests += 1;
-      const waiter = waiters.get(request.id);
       if (waiter) {
         waiters.delete(request.id);
         waiter.resolve({ kind: "done", status: "stopped", reply: void 0, reason: "\u76EE\u6807\u5F53\u524D\u8F6E\u88AB\u505C\u6B62" });
       } else {
-        await sendReceipt(updated.request || request, "stopped", void 0, "\u76EE\u6807\u5F53\u524D\u8F6E\u88AB\u505C\u6B62");
+        pendingReceipts.push({ request: updated.request || request, status: "stopped", reply: void 0, reason: "\u76EE\u6807\u5F53\u524D\u8F6E\u88AB\u505C\u6B62" });
       }
     }
+    if (pendingReceipts.length) await deliverReceiptEntries(pendingReceipts);
     return { status: "completed", to: target.id, stopped, stopped_requests: stoppedRequests, ...stopped ? {} : { reason: "\u76EE\u6807\u5F53\u524D\u6CA1\u6709\u8FD0\u884C\u4E2D\u7684\u8F6E\u6B21\u6216\u5F85\u529E\u8BF7\u6C42\u3002" } };
   }
   async function manageResume(args) {

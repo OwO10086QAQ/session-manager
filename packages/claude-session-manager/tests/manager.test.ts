@@ -445,3 +445,38 @@ test('Claude 管理者 delete：调用 admin.delete，成功后撤授权且不�
   expect(backend.adminCalls.filter(c => c.method === 'admin.delete').length).toBe(1)
   await clock.advance(1200)
 })
+test('同轮多个 Claude 请求完成只发一条合并回执；已有 receiptSentAt 的请求跳过', async ($, on) => {
+  const backend = makeBackend()
+  const current = { id: 'c1' }
+  const sent = []
+  const submitted = []
+  const clock = await startHost($, on, { backend, current, setup(register) {
+    register('session.send', ($, e) => { sent.push(e); return { isDelivered: true } })
+    register('prompt.submit', ($, e) => { submitted.push(e.text); return { text: e.text } })
+  } })
+  backend.grantUser('claude:c1', 'manage')
+  backend.publishPresence({ runtime: 'claude', id: 'claude:c2', rawId: 'c2', title: 'Claude 合并目标', cwd: '/work/c2', live: true })
+  await clock.advance(1200)
+  const outs = []
+  for (const message of ['第一问', '第二问', '第三问']) {
+    outs.push(JSON.parse((await $.tool.call({ tool: TASK_FULL, to: 'Claude 合并目标', message })).result))
+  }
+  for (const out of outs) expect(out.status).toBe('accepted')
+  await clock.advance(1200)
+  expect(sent.length).toBe(3)
+  backend.handle('ledger.updateRequest', { id: outs[0].request_id, patch: { receiptSentAt: 1 } })
+  current.id = 'c2'
+  for (const item of sent) await $.session.receive({ origin: { kind: 'peer-send-message' }, text: item.text })
+  await $.turn.start({ turnId: 't-multi', agentId: undefined })
+  await $.turn.complete({ turnId: 't-multi', reason: 'answer', answer: '合并回答', durationMs: 1, isAborted: false })
+  current.id = 'c1'
+  await clock.advance(1200)
+  expect(submitted.length).toBe(1)
+  expect(submitted[0]).toContain(outs[1].request_id)
+  expect(submitted[0]).toContain(outs[2].request_id)
+  expect(submitted[0]).not.toContain(outs[0].request_id)
+  expect(submitted[0]).toContain('已合并 2 条')
+  expect(backend.getRequest(outs[0].request_id).receiptSentAt).toBe(1)
+  expect(backend.getRequest(outs[1].request_id).receiptSentAt).toBeGreaterThan(0)
+  expect(backend.getRequest(outs[2].request_id).receiptSentAt).toBeGreaterThan(0)
+})

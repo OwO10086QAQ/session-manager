@@ -147,6 +147,13 @@ function receiptText(request, status, reply, reason) {
   return text
 }
 
+function mergedReceiptText(entries) {
+  return '【跨会话回执 · 宿主自动投递 · 已合并 ' + entries.length + ' 条，不是新的用户请求】\n'
+    + '同一个发起会话的 ' + entries.length + ' 条请求结果合并如下（不用逐条回复“收到”）：\n\n'
+    + entries.map((entry, index) => '（' + (index + 1) + '/' + entries.length + '）\n'
+      + receiptText(entry.request, entry.status, entry.reply, entry.reason)).join('\n\n————————————\n\n')
+}
+
 function parseRequest(text) {
   if (typeof text !== 'string' || !text.includes('【跨会话请求 · 来自另一个主会话】')) return null
   const id = /^request_id: (req-[a-zA-Z0-9-]+)\s*$/m.exec(text)
@@ -248,7 +255,7 @@ export function register(on) {
         if (!r?.id || !isKey(r.id)) continue
         const cwd = r.cwd || ''
         out.set(r.id, { id: r.id, rawId: r.rawId || rawIdOf(r.id), title: r.title || null, cwd, runtime: r.runtime || runtime,
-          live: true, running: false, archived: false, managed_by_plugin: false,
+          live: r.live !== false, running: false, archived: false, managed_by_plugin: false,
           workspace: cwd ? basename(cwd) : '', workspacePath: cwd })
       }
     }
@@ -392,16 +399,51 @@ export function register(on) {
     } catch (e) { lastTickError = errorText(e) } finally { ticking = false }
   }
 
+  // One receipt per origin. Read receiptSentAt before sending (dedupe); several
+  // finished requests for the same origin in one settle become one wake-up.
+  async function forwardReceipts(entries) {
+    if (!entries.length) return 0
+    const ready = []
+    for (const entry of entries) {
+      const fresh = await ledger.getRequest(entry.request.id)
+      if (!fresh || fresh.receiptSentAt) continue
+      ready.push({ ...entry, request: fresh })
+    }
+    if (!ready.length) return 0
+    const groups = new Map()
+    for (const entry of ready) {
+      const list = groups.get(entry.request.from) || []
+      list.push(entry)
+      groups.set(entry.request.from, list)
+    }
+    let delivered = 0
+    for (const group of groups.values()) {
+      const first = group[0].request
+      const ids = group.map(entry => entry.request.id)
+      const text = group.length === 1
+        ? receiptText(first, group[0].status, group[0].reply, group[0].reason)
+        : mergedReceiptText(group)
+      try {
+        await enqueue(runtimeOf(first.from), {
+          kind: 'receipt', requestId: first.id, requestIds: ids, fromId: first.to, toId: first.from, text,
+        })
+      } catch { continue }
+      const at = Date.now()
+      for (const entry of group) await ledger.updateRequest(entry.request.id, { receiptSentAt: at })
+      delivered += group.length
+    }
+    return delivered
+  }
+
   async function forwardReceipt(request, status, reply, reason) {
-    const text = receiptText(request, status, reply, reason)
-    await enqueue(runtimeOf(request.from), { kind: 'receipt', requestId: request.id, fromId: request.to, toId: request.from, text })
-    await ledger.updateRequest(request.id, { receiptSentAt: Date.now() })
+    await forwardReceipts([{ request, status, reply, reason }])
   }
 
   async function settleTurn(e) {
     const sid = await host.sessionId()
     const self = sessionKey(sid)
     const st = stateFor(sid)
+    const receipts = []
     for (const id of [...st.pending]) {
       st.pending.delete(id)
       const request = await ledger.getRequest(id)
@@ -415,8 +457,11 @@ export function register(on) {
       if (!updated.changed) continue
       const final = updated.request || request
       if (final.expectReply !== false) {
-        try { await forwardReceipt(final, status, status === 'completed' ? e.answer : undefined, reason) } catch {}
+        receipts.push({ request: final, status, reply: status === 'completed' ? e.answer : undefined, reason })
       }
+    }
+    if (receipts.length) {
+      try { await forwardReceipts(receipts) } catch {}
     }
   }
 

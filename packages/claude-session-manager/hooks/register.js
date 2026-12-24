@@ -167,6 +167,9 @@ function receiptText(request, status, reply, reason) {
   }
   return text;
 }
+function mergedReceiptText(entries) {
+  return "\u3010\u8DE8\u4F1A\u8BDD\u56DE\u6267 \xB7 \u5BBF\u4E3B\u81EA\u52A8\u6295\u9012 \xB7 \u5DF2\u5408\u5E76 " + entries.length + " \u6761\uFF0C\u4E0D\u662F\u65B0\u7684\u7528\u6237\u8BF7\u6C42\u3011\n\u540C\u4E00\u4E2A\u53D1\u8D77\u4F1A\u8BDD\u7684 " + entries.length + " \u6761\u8BF7\u6C42\u7ED3\u679C\u5408\u5E76\u5982\u4E0B\uFF08\u4E0D\u7528\u9010\u6761\u56DE\u590D\u201C\u6536\u5230\u201D\uFF09\uFF1A\n\n" + entries.map((entry, index) => "\uFF08" + (index + 1) + "/" + entries.length + "\uFF09\n" + receiptText(entry.request, entry.status, entry.reply, entry.reason)).join("\n\n\u2014\u2014\u2014\u2014\u2014\u2014\u2014\u2014\u2014\u2014\u2014\u2014\n\n");
+}
 function parseRequest(text) {
   if (typeof text !== "string" || !text.includes("\u3010\u8DE8\u4F1A\u8BDD\u8BF7\u6C42 \xB7 \u6765\u81EA\u53E6\u4E00\u4E2A\u4E3B\u4F1A\u8BDD\u3011")) return null;
   const id = /^request_id: (req-[a-zA-Z0-9-]+)\s*$/m.exec(text);
@@ -277,7 +280,7 @@ function register(on) {
           title: r.title || null,
           cwd,
           runtime: r.runtime || runtime,
-          live: true,
+          live: r.live !== false,
           running: false,
           archived: false,
           managed_by_plugin: false,
@@ -444,15 +447,52 @@ function register(on) {
       ticking = false;
     }
   }
+  async function forwardReceipts(entries) {
+    if (!entries.length) return 0;
+    const ready = [];
+    for (const entry of entries) {
+      const fresh = await ledger.getRequest(entry.request.id);
+      if (!fresh || fresh.receiptSentAt) continue;
+      ready.push({ ...entry, request: fresh });
+    }
+    if (!ready.length) return 0;
+    const groups = /* @__PURE__ */ new Map();
+    for (const entry of ready) {
+      const list = groups.get(entry.request.from) || [];
+      list.push(entry);
+      groups.set(entry.request.from, list);
+    }
+    let delivered = 0;
+    for (const group of groups.values()) {
+      const first = group[0].request;
+      const ids = group.map((entry) => entry.request.id);
+      const text = group.length === 1 ? receiptText(first, group[0].status, group[0].reply, group[0].reason) : mergedReceiptText(group);
+      try {
+        await enqueue(runtimeOf(first.from), {
+          kind: "receipt",
+          requestId: first.id,
+          requestIds: ids,
+          fromId: first.to,
+          toId: first.from,
+          text
+        });
+      } catch {
+        continue;
+      }
+      const at = Date.now();
+      for (const entry of group) await ledger.updateRequest(entry.request.id, { receiptSentAt: at });
+      delivered += group.length;
+    }
+    return delivered;
+  }
   async function forwardReceipt(request, status, reply, reason) {
-    const text = receiptText(request, status, reply, reason);
-    await enqueue(runtimeOf(request.from), { kind: "receipt", requestId: request.id, fromId: request.to, toId: request.from, text });
-    await ledger.updateRequest(request.id, { receiptSentAt: Date.now() });
+    await forwardReceipts([{ request, status, reply, reason }]);
   }
   async function settleTurn(e) {
     const sid = await host.sessionId();
     const self = sessionKey(sid);
     const st = stateFor(sid);
+    const receipts = [];
     for (const id of [...st.pending]) {
       st.pending.delete(id);
       const request = await ledger.getRequest(id);
@@ -473,10 +513,13 @@ function register(on) {
       if (!updated.changed) continue;
       const final = updated.request || request;
       if (final.expectReply !== false) {
-        try {
-          await forwardReceipt(final, status, status === "completed" ? e.answer : void 0, reason);
-        } catch {
-        }
+        receipts.push({ request: final, status, reply: status === "completed" ? e.answer : void 0, reason });
+      }
+    }
+    if (receipts.length) {
+      try {
+        await forwardReceipts(receipts);
+      } catch {
       }
     }
   }

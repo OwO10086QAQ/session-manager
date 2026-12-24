@@ -73,7 +73,7 @@ node packages/dsh-session-manager/lib/access-cli.js revoke dsh:<sessionId>
 cd "/Volumes/1T/AI 空间/session-manager"
 npm install
 npm run build          # 生成 DSH 的 lib、Claude 的 hooks 和 DSH 浏览器 bundle
-npm run test:all       # Node 38 条 + Claude mods 8 条
+npm run test:all       # Node 40 条 + Claude mods 9 条
 node packages/claude-session-manager/scripts/install-short-command.js   # 给当前用户安装 `/sess` 快捷命令
 npm run test:claude    # 需要 PATH 中有支持 mods 的 claude 2.1.287+
 claude plugin validate packages/claude-session-manager
@@ -103,10 +103,12 @@ claude-sdk-resume 29e37fac-e288-48ab-8939-e25491a8e51e  # 直接恢复该 UUID
 
 ## 还没做 / 已知边界
 
-- **删除已开放**：`session_manage action=delete` 对 DSH、Claude 两宿主都实现了（见上表）。不可恢复；Claude 用官方 SDK `deleteSession`；DSH 没有官方 delete API，由插件在 `agent/created` 捕获 `AgentLoop.ownership.liveAgents` 的 dispose 闭包，delete 时 `dispose()` → `detachSession` → 删 JSONL 根下该会话目录 + projcache → 立即删 presence 并撤授权。旧活 Agent（插件重载前已存在、没有捕获 handle）会返回 `needs_user`，要重启 DSH 后才能删。
+- **删除已开放**：`session_manage action=delete` 对 DSH、Claude 两宿主都实现了（见上表）。不可恢复；Claude 用官方 SDK `deleteSession`；DSH 没有官方 delete API，由插件在 `agent/created` 捕获 `AgentLoop.ownership.liveAgents` 的 dispose 闭包，delete 时 `dispose()` → `detachSession` → 删 JSONL 根下该会话目录 + projcache → 立即删 presence 并撤授权。仍在真实 agent registry 里、但没有捕获 dispose handle 的旧活 Agent 会返回 `needs_user`；若只是 raw.live/presence 残留而真实 agent 已不在 registry，list 会显示 `live:false` 且 delete 可直接清理，不必重启 DSH。
 - Claude 管理者经路由对 DSH `resume` 以及 Claude→Claude 生命周期动作目前只有自动化测试，没有与 DSH→Claude 同等的真机正面证据。Claude→DSH 的正向 resume 未做：本次 DSH 测试会话一直在当前 host 内保持活进程，无法得到无主目标。
 - **Claude 插件不是装了就自动『挂』到用户已开的旧终端会话**：插件代码要在该 Claude 会话启动时加载（user-scope 安装后新启动，或 `--plugin-dir`/会话启动参数）。普通已开的 Claude 聊天仍可用官方原生 `SendMessage`；要让 DSH 管理者通过标准 `session_task` / `session_manage` 联系它，需要那个 Claude 会话加载本插件并有心跳。
 - 跨宿主到 Claude 的 `session_task` 先返回 `accepted`，完成或失败后由 Claude mods 自动交回一条可见回执；没有同步阻塞等它整轮结束。DSH 目标在同一进程内可等；超时仍为 `accepted` + 日后回执。
+- **回执去重与合并**：DSH/Claude 发送回执前都先从 ledger fresh 读 `receiptSentAt`，已写过就跳过；`session_task` 同步 waiter 拿到的完成结果也写 `receiptSentAt`，所以不再补一条回执。同一轮完成多个请求（同一 origin）时合并成一条回执（含 `requestIds` 与每条的答复）；单条仍保持原格式。
+- **live 以真实 agent registry 为准**：DSH 的 `list`/`status` 里 `live` 只取 `ctx.agents.get(sid)`，不再用 sessionQuery 的 `raw.live` 或 presence；tickBridge 每轮清理不在 `ctx.agents.list()` 的 DSH presence，Claude 读 presence 尊重 `live:false`。因此 raw.live/presence 残留（真实 Agent 已不在注册表）显示 `live:false` 且 `delete` 可直接清理，不必重启。**仍在真实 registry 但没捕获 dispose handle 的旧 Agent 仍然是 live:true（真实在跑），delete 仍返回 `needs_user`，不假删。**
 - Claude 在线心跳来自插件；管理创建的后台主会话的 `running` 由 `claude agents --json` 状态刷新。外部普通终端会话只体现为 `occupied_by`（没有插件心跳时 `live:false`），不能被派任务；需先用 `resume` 接管（仅在无外部占用该 UUID 时）。未加载本插件的 Claude 历史会话同样不能派任务。
 - Claude 工具不暴露给未授权会话由 `tool.offer` 逐次决定；无授权会话看不到本插件工具定义或提示词。授权后出现、resume 时首个工具清单刷新、撤销后下一次调用被拒均有自动化测试；Claude 界面文字何时消失受宿主缓存影响，别把它当作安全边界。DSH 按 Agent 在下一次模型步重新取工具表。
 - 没有群聊/广播、子 Agent 管理、跨机器通信；不复制 Team 状态，不修改用户全局 Claude 设置。管理创建的执行权限采用用户在设置里指定的默认值/上限；Claude 新目录由 create 自动 mkdir 并写该目录 trust（用户已口头授权 manager 直接开新项目）。其他权限和审批由宿主按所选模式、规则与用户配置决定。

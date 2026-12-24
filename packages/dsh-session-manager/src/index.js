@@ -275,7 +275,9 @@ export function apply(ctx) {
         workspaceId: workspace?.id ? String(workspace.id) : '',
         workspace: workspace?.title || (header.cwd ? basename(header.cwd) : ''),
         workspacePath: workspace?.path || header.cwd || '',
-        live: Boolean(raw.live || agent),
+        // The real agent registry is authoritative; sessionQuery raw.live can
+        // outlive the agent after a plugin reload (stale ghost).
+        live: Boolean(agent),
         running: agent?.status === 'running',
         archived: archived.has(sid),
       })
@@ -298,7 +300,7 @@ export function apply(ctx) {
           workspaceId: '',
           workspace: cwd ? basename(cwd) : '',
           workspacePath: cwd,
-          live: true,
+          live: presence.live !== false,
           running: false,
           archived: false,
           managed_by_plugin: false,
@@ -483,7 +485,7 @@ export function apply(ctx) {
     return JSON.stringify(value)
   }
 
-  async function sendReceipt(request, status, reply, reason) {
+  function receiptTextFor(request, status, reply, reason) {
     const toTitle = request.toTitle || '（未命名目标）'
     let text = '【跨会话回执 · 宿主自动投递，不是新的用户请求】\n'
       + 'request_id: ' + request.id + '\n'
@@ -495,37 +497,73 @@ export function apply(ctx) {
     } else {
       text += '\n' + (reason ? '原因: ' + reason + '\n' : '') + '这个请求没有可用的最终答复，不会自动重试。'
     }
-    if (request.from.startsWith('claude:')) {
-      try {
-        await enqueue('claude', {
-          kind: 'receipt', requestId: request.id, fromId: request.to, toId: request.from, text,
-        }, process.env)
-        await ledger.updateRequest(request.id, { receiptSentAt: Date.now() })
-        return true
-      } catch (error) {
-        logWarn('session-manager: 无法投递 Claude 回执 ' + request.id, error)
-        return false
+    return text
+  }
+
+  function mergedReceiptText(entries) {
+    return '【跨会话回执 · 宿主自动投递 · 已合并 ' + entries.length + ' 条，不是新的用户请求】\n'
+      + '同一个发起会话的 ' + entries.length + ' 条请求结果合并如下（不用逐条回复“收到”）：\n\n'
+      + entries.map((entry, index) => '（' + (index + 1) + '/' + entries.length + '）\n'
+        + receiptTextFor(entry.request, entry.status, entry.reply, entry.reason)).join('\n\n————————————\n\n')
+  }
+
+  // Send one receipt per origin. A fresh ledger read gates already-delivered
+  // requests (receiptSentAt). Several completions from one origin are merged
+  // into a single wake-up instead of sending N separate receipts.
+  async function deliverReceiptEntries(entries) {
+    if (!entries.length) return 0
+    const ready = []
+    for (const entry of entries) {
+      const fresh = await ledger.getRequest(entry.request.id)
+      if (!fresh || fresh.receiptSentAt) continue
+      ready.push({ ...entry, request: fresh })
+    }
+    if (!ready.length) return 0
+    const groups = new Map()
+    for (const entry of ready) {
+      const list = groups.get(entry.request.from) || []
+      list.push(entry)
+      groups.set(entry.request.from, list)
+    }
+    let delivered = 0
+    for (const group of groups.values()) {
+      const first = group[0].request
+      const ids = group.map(entry => entry.request.id)
+      const text = group.length === 1
+        ? receiptTextFor(first, group[0].status, group[0].reply, group[0].reason)
+        : mergedReceiptText(group)
+      let sent = false
+      if (first.from.startsWith('claude:')) {
+        try {
+          await enqueue('claude', {
+            kind: 'receipt', requestId: first.id, requestIds: ids, fromId: first.to, toId: first.from, text,
+          }, process.env)
+          sent = true
+        } catch (error) { logWarn('session-manager: 无法投递 Claude 回执 ' + ids.join(','), error) }
+      } else {
+        const originAgent = ctx.agents.get(rawIdOf(first.from))
+        if (originAgent && isMainAgent(originAgent)) {
+          const message = {
+            id: randomUUID(), role: 'user', content: [{ type: 'text', text }],
+            source: {
+              kind: 'session-manager', form: 'relay', purpose: 'receipt', requestId: first.id, requestIds: ids,
+              fromSessionId: first.to, fromTitle: first.toTitle || '（未命名目标）',
+            },
+          }
+          try { await originAgent.followup(message); sent = true } catch (error) { logWarn('session-manager: 无法投递回执 ' + ids.join(','), error) }
+        }
       }
+      if (!sent) continue
+      const at = Date.now()
+      for (const entry of group) await ledger.updateRequest(entry.request.id, { receiptSentAt: at })
+      delivered += group.length
     }
-    const originAgent = ctx.agents.get(rawIdOf(request.from))
-    if (!originAgent || !isMainAgent(originAgent)) return false
-    const message = {
-      id: randomUUID(),
-      role: 'user',
-      content: [{ type: 'text', text }],
-      source: {
-        kind: 'session-manager', form: 'relay', purpose: 'receipt', requestId: request.id,
-        fromSessionId: request.to, fromTitle: toTitle,
-      },
-    }
-    try {
-      await originAgent.followup(message)
-      await ledger.updateRequest(request.id, { receiptSentAt: Date.now() })
-      return true
-    } catch (error) {
-      logWarn('session-manager: 无法投递回执 ' + request.id, error)
-      return false
-    }
+    return delivered
+  }
+
+  async function sendReceipt(request, status, reply, reason) {
+    const sent = await deliverReceiptEntries([{ request, status, reply, reason }])
+    return sent > 0
   }
 
   function waitOutcome(id, timeoutMs, signal) {
@@ -692,19 +730,23 @@ export function apply(ctx) {
     const requests = (await ledger.listRequests()).filter(request =>
       request.to === key && request.anchorTurn === turn && (request.status === 'anchored' || request.status === 'accepted'))
     const reply = status === 'completed' ? (lastText.get(sid + '\0' + String(turn)) || '') : undefined
+    const pendingReceipts = []
     for (const request of requests) {
-      const updated = await ledger.updateRequest(request.id, {
-        status, finishedAt: Date.now(), reason: summary,
-      }, { ifStatusIn: ['anchored', 'accepted'] })
-      if (!updated.changed) continue
       const waiter = waiters.get(request.id)
+      const patch = { status, finishedAt: Date.now(), reason: summary }
+      // The waiter already receives this result as the synchronous session_task
+      // return value. Mark it so no follow-up receipt wakes the origin again.
+      if (waiter) patch.receiptSentAt = Date.now()
+      const updated = await ledger.updateRequest(request.id, patch, { ifStatusIn: ['anchored', 'accepted'] })
+      if (!updated.changed) continue
       if (waiter) {
         waiters.delete(request.id)
         waiter.resolve({ kind: 'done', status, reply, reason: summary })
       } else {
-        await sendReceipt(updated.request || request, status, reply, summary)
+        pendingReceipts.push({ request: updated.request || request, status, reply, reason: summary })
       }
     }
+    if (pendingReceipts.length) await deliverReceiptEntries(pendingReceipts)
     currentTurns.delete(sid)
     for (const mapKey of [...lastText.keys()]) {
       if (mapKey.startsWith(sid + '\0') && mapKey.endsWith('\0' + String(turn))) lastText.delete(mapKey)
@@ -942,6 +984,19 @@ export function apply(ctx) {
           publishedDsh.add(id)
         } catch (error) { logWarn('session-manager: 发布 DSH presence 失败', error) }
       }
+      // Presence is only a discovery hint. A plugin reload clears publishedDsh
+      // while stale files from a previous process remain (and a stale raw row
+      // may still say live). The host's live agent registry is authoritative:
+      // prune every DSH presence id that is not a current main agent.
+      try {
+        const allPresence = await readPresence('dsh', { env: process.env, maxAgeMs: Number.MAX_SAFE_INTEGER })
+        for (const presence of allPresence) {
+          const id = String(presence.id || '')
+          if (!id || live.has(id)) continue
+          try { await removePresence('dsh', id, process.env) } catch {}
+          publishedDsh.delete(id)
+        }
+      } catch (error) { logWarn('session-manager: 清理过期 DSH presence 失败', error) }
       for (const id of [...publishedDsh]) {
         if (live.has(id)) continue
         try { await removePresence('dsh', id, process.env) } catch {}
@@ -1316,18 +1371,22 @@ export function apply(ctx) {
     }
     const now = Date.now()
     let stoppedRequests = 0
+    const pendingReceipts = []
     for (const request of requests) {
-      const updated = await ledger.updateRequest(request.id, { status: 'stopped', finishedAt: now, reason: '目标当前轮被停止' }, { ifStatusIn: ['queued', 'anchored', 'accepted'] })
+      const waiter = waiters.get(request.id)
+      const patch = { status: 'stopped', finishedAt: now, reason: '目标当前轮被停止' }
+      if (waiter) patch.receiptSentAt = Date.now()
+      const updated = await ledger.updateRequest(request.id, patch, { ifStatusIn: ['queued', 'anchored', 'accepted'] })
       if (!updated.changed) continue
       stoppedRequests += 1
-      const waiter = waiters.get(request.id)
       if (waiter) {
         waiters.delete(request.id)
         waiter.resolve({ kind: 'done', status: 'stopped', reply: undefined, reason: '目标当前轮被停止' })
       } else {
-        await sendReceipt(updated.request || request, 'stopped', undefined, '目标当前轮被停止')
+        pendingReceipts.push({ request: updated.request || request, status: 'stopped', reply: undefined, reason: '目标当前轮被停止' })
       }
     }
+    if (pendingReceipts.length) await deliverReceiptEntries(pendingReceipts)
     return { status: 'completed', to: target.id, stopped, stopped_requests: stoppedRequests, ...(stopped ? {} : { reason: '目标当前没有运行中的轮次或待办请求。' }) }
   }
 
