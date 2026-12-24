@@ -124,6 +124,32 @@ function clipReply(reply) {
 
 function oneLine(text) { return String(text || '').replace(/\s+/g, ' ').trim() }
 
+// Claude Code records a slash command as a normal user-role row whose text is
+// command markup (e.g. <command-name>/reload-plugins</command-name> ...).
+// Host messages also include our own cross-session envelopes and local command
+// output. None of those are a useful human title.
+function isCommandLikeTitle(text) {
+  const t = String(text || '').trim()
+  if (!t) return true
+  if (t.includes('<command-name>') || t.includes('<command-message>') || t.includes('<local-command-caveat>')) return true
+  if (/^<(?:command|local-command|system-reminder)/i.test(t)) return true
+  if (/^\/[A-Za-z][\w:-]*(?:\s|$)/.test(t)) return true
+  return false
+}
+
+/** Pick the first real human prompt from host messages; exported for unit tests. */
+export function pickUserTitle(rows) {
+  if (!Array.isArray(rows)) return ''
+  for (const row of rows) {
+    if (row?.role !== 'user' || typeof row.text !== 'string') continue
+    if (row.text.includes('【跨会话请求') || row.text.includes('【跨会话回执')) continue
+    const text = oneLine(row.text)
+    if (!text || isCommandLikeTitle(text)) continue
+    return text.slice(0, 60)
+  }
+  return ''
+}
+
 function requestText(requestId, fromTitle, fromId, message) {
   return '【跨会话请求 · 来自另一个主会话】\n'
     + 'request_id: ' + requestId + '\n'
@@ -299,20 +325,28 @@ export function register(on) {
     return { ok: true, record: hit }
   }
 
+  // Outgoing request envelopes should show the same real title the target's
+  // session_manage status/list shows. adminRows() is already cached by
+  // resolveTarget()/readAll() in the common task path; otherwise this is one
+  // call at send time. Message-derived titles remain a fallback only.
+  async function senderTitle(sid, fallback = '') {
+    try {
+      const row = (await adminRows()).find(r => r.rawId === sid || r.id === sessionKey(sid))
+      if (row && typeof row.title === 'string' && row.title.trim()) return oneLine(row.title).slice(0, 120)
+    } catch {}
+    const cached = titles.get(sid)
+    if (cached && !isCommandLikeTitle(cached)) return cached
+    if (fallback) return fallback
+    try { return basename(await host.cwd()) || 'Claude 会话' } catch { return 'Claude 会话' }
+  }
+
   async function publish(sid) {
     try {
       const cwd = await host.cwd()
       if (!titles.has(sid)) {
         try {
-          const rows = await host.messages({ last: 30 })
-          if (Array.isArray(rows)) {
-            for (const row of rows) {
-              if (row?.role === 'user' && typeof row.text === 'string' && !row.text.includes('【跨会话')) {
-                const t = oneLine(row.text).slice(0, 60)
-                if (t) { titles.set(sid, t); break }
-              }
-            }
-          }
+          const picked = pickUserTitle(await host.messages({ last: 30 }))
+          if (picked) titles.set(sid, picked)
         } catch {}
       }
       await publishPresence({ runtime: 'claude', id: sessionKey(sid), rawId: sid, title: titles.get(sid) || null, cwd, live: true })
@@ -482,8 +516,7 @@ export function register(on) {
     if (rec.live === false) return { status: 'unreachable', to: rec.id, reason: '目标当前没有活进程。可以先用 session_manage 的 resume 恢复（保留授权），再发任务。' }
     const expectReply = e.expect_reply !== false
     const requestId = 'req-' + randomUUID()
-    let fromTitle = titles.get(auth.sid)
-    if (!fromTitle) { try { fromTitle = basename(await host.cwd()) || 'Claude 会话' } catch { fromTitle = 'Claude 会话' } }
+    const fromTitle = await senderTitle(auth.sid)
     await ledger.createRequest({ id: requestId, from: auth.key, fromTitle, to: rec.id, toTitle: rec.title || '（未命名目标会话）', expectReply })
     try {
       await enqueue(runtimeOf(rec.id), { kind: 'request', requestId, fromId: auth.key, toId: rec.id,
@@ -572,8 +605,7 @@ export function register(on) {
     if (e.message === undefined) return { status: 'completed', ...meta }
     const expectReply = e.expect_reply !== false
     const requestId = 'req-' + randomUUID()
-    let fromTitle = titles.get(auth.sid)
-    if (!fromTitle) { try { fromTitle = basename(await host.cwd()) || 'Claude 会话' } catch { fromTitle = 'Claude 会话' } }
+    const fromTitle = await senderTitle(auth.sid)
     await ledger.createRequest({ id: requestId, from: auth.key, fromTitle, to: created.session.id,
       toTitle: created.session.title || e.title || '（未命名新会话）', expectReply })
     try {
@@ -590,7 +622,7 @@ export function register(on) {
   async function manageOnDsh(e, auth) {
     let fromCwd = ''
     try { fromCwd = await host.cwd() } catch {}
-    const fromTitle = titles.get(auth.sid) || basename(fromCwd) || 'Claude 主会话'
+    const fromTitle = await senderTitle(auth.sid, basename(fromCwd) || 'Claude 主会话')
     try {
       const out = await rpc('relay.manage', { fromId: auth.key, fromTitle, fromCwd, args: withoutHostFields(e) })
       adminRowsAt = 0

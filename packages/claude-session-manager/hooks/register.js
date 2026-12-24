@@ -153,6 +153,25 @@ function clipReply(reply) {
 function oneLine(text) {
   return String(text || "").replace(/\s+/g, " ").trim();
 }
+function isCommandLikeTitle(text) {
+  const t = String(text || "").trim();
+  if (!t) return true;
+  if (t.includes("<command-name>") || t.includes("<command-message>") || t.includes("<local-command-caveat>")) return true;
+  if (/^<(?:command|local-command|system-reminder)/i.test(t)) return true;
+  if (/^\/[A-Za-z][\w:-]*(?:\s|$)/.test(t)) return true;
+  return false;
+}
+function pickUserTitle(rows) {
+  if (!Array.isArray(rows)) return "";
+  for (const row of rows) {
+    if (row?.role !== "user" || typeof row.text !== "string") continue;
+    if (row.text.includes("\u3010\u8DE8\u4F1A\u8BDD\u8BF7\u6C42") || row.text.includes("\u3010\u8DE8\u4F1A\u8BDD\u56DE\u6267")) continue;
+    const text = oneLine(row.text);
+    if (!text || isCommandLikeTitle(text)) continue;
+    return text.slice(0, 60);
+  }
+  return "";
+}
 function requestText(requestId, fromTitle, fromId, message) {
   return "\u3010\u8DE8\u4F1A\u8BDD\u8BF7\u6C42 \xB7 \u6765\u81EA\u53E6\u4E00\u4E2A\u4E3B\u4F1A\u8BDD\u3011\nrequest_id: " + requestId + "\n\u6765\u81EA: " + fromTitle + " (" + fromId + ")\n\u8BF4\u660E: \u8FD9\u4E0D\u662F\u5F53\u524D\u7528\u6237\u7684\u53D1\u8A00\uFF0C\u662F\u53E6\u4E00\u4E2A\u4E3B\u4F1A\u8BDD\u53D1\u6765\u7684\u8BF7\u6C42\uFF1B\u5B8C\u6210\u540E\u7531\u5BBF\u4E3B\u628A\u6700\u7EC8\u7B54\u590D\u56DE\u4F20\u3002\n---\n" + message;
 }
@@ -337,23 +356,28 @@ function register(on) {
     }
     return { ok: true, record: hit };
   }
+  async function senderTitle(sid, fallback = "") {
+    try {
+      const row = (await adminRows()).find((r) => r.rawId === sid || r.id === sessionKey(sid));
+      if (row && typeof row.title === "string" && row.title.trim()) return oneLine(row.title).slice(0, 120);
+    } catch {
+    }
+    const cached = titles.get(sid);
+    if (cached && !isCommandLikeTitle(cached)) return cached;
+    if (fallback) return fallback;
+    try {
+      return basename(await host.cwd()) || "Claude \u4F1A\u8BDD";
+    } catch {
+      return "Claude \u4F1A\u8BDD";
+    }
+  }
   async function publish(sid) {
     try {
       const cwd = await host.cwd();
       if (!titles.has(sid)) {
         try {
-          const rows = await host.messages({ last: 30 });
-          if (Array.isArray(rows)) {
-            for (const row of rows) {
-              if (row?.role === "user" && typeof row.text === "string" && !row.text.includes("\u3010\u8DE8\u4F1A\u8BDD")) {
-                const t = oneLine(row.text).slice(0, 60);
-                if (t) {
-                  titles.set(sid, t);
-                  break;
-                }
-              }
-            }
-          }
+          const picked = pickUserTitle(await host.messages({ last: 30 }));
+          if (picked) titles.set(sid, picked);
         } catch {
         }
       }
@@ -540,14 +564,7 @@ function register(on) {
     if (rec.live === false) return { status: "unreachable", to: rec.id, reason: "\u76EE\u6807\u5F53\u524D\u6CA1\u6709\u6D3B\u8FDB\u7A0B\u3002\u53EF\u4EE5\u5148\u7528 session_manage \u7684 resume \u6062\u590D\uFF08\u4FDD\u7559\u6388\u6743\uFF09\uFF0C\u518D\u53D1\u4EFB\u52A1\u3002" };
     const expectReply = e.expect_reply !== false;
     const requestId = "req-" + randomUUID();
-    let fromTitle = titles.get(auth.sid);
-    if (!fromTitle) {
-      try {
-        fromTitle = basename(await host.cwd()) || "Claude \u4F1A\u8BDD";
-      } catch {
-        fromTitle = "Claude \u4F1A\u8BDD";
-      }
-    }
+    const fromTitle = await senderTitle(auth.sid);
     await ledger.createRequest({ id: requestId, from: auth.key, fromTitle, to: rec.id, toTitle: rec.title || "\uFF08\u672A\u547D\u540D\u76EE\u6807\u4F1A\u8BDD\uFF09", expectReply });
     try {
       await enqueue(runtimeOf(rec.id), {
@@ -653,14 +670,7 @@ function register(on) {
     if (e.message === void 0) return { status: "completed", ...meta };
     const expectReply = e.expect_reply !== false;
     const requestId = "req-" + randomUUID();
-    let fromTitle = titles.get(auth.sid);
-    if (!fromTitle) {
-      try {
-        fromTitle = basename(await host.cwd()) || "Claude \u4F1A\u8BDD";
-      } catch {
-        fromTitle = "Claude \u4F1A\u8BDD";
-      }
-    }
+    const fromTitle = await senderTitle(auth.sid);
     await ledger.createRequest({
       id: requestId,
       from: auth.key,
@@ -695,7 +705,7 @@ function register(on) {
       fromCwd = await host.cwd();
     } catch {
     }
-    const fromTitle = titles.get(auth.sid) || basename(fromCwd) || "Claude \u4E3B\u4F1A\u8BDD";
+    const fromTitle = await senderTitle(auth.sid, basename(fromCwd) || "Claude \u4E3B\u4F1A\u8BDD");
     try {
       const out = await rpc("relay.manage", { fromId: auth.key, fromTitle, fromCwd, args: withoutHostFields(e) });
       adminRowsAt = 0;
@@ -906,5 +916,6 @@ function register(on) {
   });
 }
 export {
+  pickUserTitle,
   register
 };

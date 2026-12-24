@@ -480,3 +480,20 @@ test('同轮多个 Claude 请求完成只发一条合并回执；已有 receiptS
   expect(backend.getRequest(outs[1].request_id).receiptSentAt).toBeGreaterThan(0)
   expect(backend.getRequest(outs[2].request_id).receiptSentAt).toBeGreaterThan(0)
 })
+
+test('session_task 的 fromTitle 优先用真实 Claude 会话标题，不用 /reload-plugins 命令文本或工作区名', async ($, on) => {
+  const backend = makeBackend()
+  backend.grantUser('claude:c1', 'contact')
+  backend.adminSessions.push(
+    { rawId: 'c1', id: 'claude:c1', title: 'C · 你好', cwd: '/work/c1', runtime: 'claude', live: true, running: false, archived: false, managed_by_plugin: false, workspace: 'c1', workspacePath: '/work/c1' },
+    { rawId: 'c2', id: 'claude:c2', title: 'Claude 目标', cwd: '/work/c2', runtime: 'claude', live: true, running: false, archived: false, managed_by_plugin: false, workspace: 'c2', workspacePath: '/work/c2' },
+  )
+  const clock = await startHost($, on, { backend, current: { id: 'c1' }, cwd: '/work/c1' })
+  await clock.advance(1200)
+  const raw = await $.tool.call({ tool: TASK_FULL, to: 'Claude 目标', message: '请回复一句话' })
+  const out = JSON.parse(raw.result)
+  if (out.status !== 'accepted') throw new Error('task handler: ' + JSON.stringify(out))
+  const request = backend.getRequest(out.request_id)
+  if (!request) throw new Error('request not recorded')
+  expect(request.fromTitle).toBe('C · 你好')
+})

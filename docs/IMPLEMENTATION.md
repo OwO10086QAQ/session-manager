@@ -12,7 +12,7 @@
 
 ## 自动化回归
 
-最后运行：`npm run build`（5 个 bundle）→ `npm test`（**41 条通过**）→ `npm run test:claude`（**9 条通过**）→ `claude plugin validate packages/claude-session-manager`（通过，仅缺可选 icon 警告）→ `git diff --check`。
+最后运行：`npm run build`（5 个 bundle + 3 个 Claude helper bundle）→ `npm test`（**50 条通过**）→ `npm run test:claude`（**10 条通过**）→ `claude plugin validate packages/claude-session-manager`（通过，仅缺可选 icon 警告）→ `git diff --check`。
 
 | 文件 | 覆盖 |
 |---|---|
@@ -21,10 +21,11 @@
 | `packages/dsh-session-manager/test/plugin.test.js` | 15 条：默认零工具→热显形→撤回；重名不发送；超时 accepted + 一次回执；expect_reply=false；DSH 创建选项与停止/归档；跨宿主邮箱；Claude 管理者经邮箱路由 DSH 管理（实时重验、用户设置上限、access 不越级、首条请求回执、收回后拒绝）；同源用户 access API；用户默认创建权限设置接口（默认 full、切换三档、校验非法值）；授权快照只查授权来源标题、改档校验不枚举全部会话；给未注册的绝对目录自动新建 DSH 工作区并建会话，未知名字不误建；回执 receiptSentAt 去重与同轮多请求合并；stale live 以真实 agent registry 为准、清理孤儿 presence 后无需重启即可 delete；session_manage fork 的分叉、标题递增、at_seq、Claude 拒绝 |
 | `packages/core/test/access-marks.test.js` | 2 条：管理/联络标题前缀可加、可换档、可剥掉且不重复；只剥开头，不动名字里的同字 |
 | `packages/dsh-team-autonomy/test/team-autonomy.test.js` | 3 条：根可自决、子不可见不可调、省略 enabled 只读状态 |
-| `packages/claude-session-manager/tests/manager.test.ts` | 9 条：offer 按授权；恢复后首次提供带 `breakPromptCache`；同宿主 send 与自发 `prompt.submit`；Claude 管理者 list/create 与首条回执；Claude/DSH 生命周期路由且不透传宿主附加字段；默认权限来自插件设置、显式不得高于用户上限、access 默认 none 且不越级；delete 调 admin.delete 后撤授权且不能删自己；同轮多个 Claude 请求合并一条回执且 receiptSentAt 已有则跳过 |
+| `packages/claude-session-manager/tests/manager.test.ts` | 10 条（新增 fromTitle 用真实 Claude 标题而非 /reload-plugins 命令文本）：offer 按授权；恢复后首次提供带 `breakPromptCache`；同宿主 send 与自发 `prompt.submit`；Claude 管理者 list/create 与首条回执；Claude/DSH 生命周期路由且不透传宿主附加字段；默认权限来自插件设置、显式不得高于用户上限、access 默认 none 且不越级；delete 调 admin.delete 后撤授权且不能删自己；同轮多个 Claude 请求合并一条回执且 receiptSentAt 已有则跳过 |
 | `packages/claude-session-manager/test/claude-sdk-resume.test.js` | 3 条：仅生成 resume 调用/拒绝新会话参数；`sdk-ts` 只进子 claude 环境、argv 为 `--resume`；非法参数在启动前退出 2 |
 | `packages/claude-session-manager/test/session-access.test.js` | 3 条：未加载插件时 `/sess c` 明确警告“授权已保存但本会话不会出现工具”；有 presence 心跳时正常；`/sess n` 收回不误报 |
 | `packages/claude-session-manager/test/installed-helper.test.js` | 3 条：模拟只拷贝插件目录（无 node_modules、无兄弟 core）仍能读写账本；三个 helper-dist 入口无相对源码导入；安装副本中的 `/sess` 可独立运行并警告未加载插件 |
+| `packages/claude-session-manager/test/title.test.js` | 3 条：pickUserTitle 跳过 `/reload-plugins` 的 command 标记、`/sess` 等斜杠命令、local-command/system-reminder 和跨会话信封，只取真实用户文字；无真实文字返回空串 |
 | `packages/claude-session-manager/test/session-activity.test.js` | 3 条：Claude 活动索引只认同 sessionId 且 PID 活的记录，孤儿/坏文件不影响；目录不存在返回空、本进程 PID 认作存活；条目读不了时抛错，不能当作无占用放行 |
 | `packages/claude-session-manager/test/background-cli.test.js` | 3 条：后台主会话参数带 --bg/--name/--plugin-dir 与 per-session --settings `{"crossSessionInbound":"accept"}`、不带 --session-id；default 不再传 CLI 不识别的 mode；解析 --bg short id、只认 background 行、busy=working/busy |
 
@@ -147,9 +148,11 @@
 2. **安装后自包含**：Claude Code 安装会复制插件目录，脱离工作区 `node_modules` 后原来的 `helper/*.js` 相对导入 core 与 `@anthropic-ai/claude-agent-sdk` 会失败（实测拷贝后 `rpc.js` 报 `ERR_MODULE_NOT_FOUND`）。`scripts/build.mjs` 现在额外把 `rpc.js`、`admin-daemon.js`、`session-access.js` 打成 `helper-dist/*` 自包含 bundle（core 与 SDK 全内联）；`hooks/register.js` 改用 `helper-dist/rpc.js`。`admin-daemon` 在 SDK `startup` 的 options 里把 `pathToClaudeCodeExecutable` 设为本机 `claude`（可被 `CLAUDE_CODE_PATH` 覆盖），防止 bundled SDK 找不到自己的可选原生二进制。
 3. **/sess 不再误导**：`session-access.js` 在显示非「无」档位时读取 claude presence 心跳；90 秒内没有当前会话心跳，就明确打印「未检测到 session-manager 插件在本会话中运行（没有在线心跳）。授权已保存，但本会话不会出现 session_task/session_manage 工具」以及 `--plugin-dir` 兜底提示。无参数查看也会做同样判断；`/sess n` 收回不会误报。
 
+**随后现场发现的 fromTitle 问题**：`9989` 在 `/reload-plugins` 后发来的 `req-ca925d1a…` 中，DSH 收到的 `fromTitle` 是 `<command-name>/reload-plugins</command-name> <command-messag`，但 `session_manage status` 的 `session.title` 仍是正常旧标题。原因是 `publish()` 在 `titles` 为空时把 `host.messages({last:30})` 里第一条非跨会话 `user` 文本当标题，slash command 在 Claude 记录里也是 user-role 文本。修复：`pickUserTitle()` 跳过 command-name / command-message / local-command / system-reminder 标记、以 `/命令` 开头的斜杠命令和跨会话信封；`publish()` 使用它。发请求的 `fromTitle` 改由 `senderTitle()` 优先读 admin list 的真实会话标题（与 `session_manage status` 一致），其次才是合格的消息缓存或工作区名兜底。加 `title.test.js` 3 条与 manager 测试 1 条。
+
 **验证**：
 
-- `npm run build` 生成 5 个原有 bundle + `helper-dist/{rpc,admin-daemon,session-access}.js` → `npm test` **47 条通过**（原 41 + 6 新断言）→ `npm run test:claude` **9 条通过** → `claude plugin validate packages/claude-session-manager` 通过（仅缺可选 icon 警告）→ `git diff --check`。
+- `npm run build` 生成 5 个原有 bundle + `helper-dist/{rpc,admin-daemon,session-access}.js` → `npm test` **50 条通过** → `npm run test:claude` **10 条通过** → `claude plugin validate packages/claude-session-manager` 通过（仅缺可选 icon 警告）→ `git diff --check`。
 - 真机：装好用户级插件后用 `claude -p --no-session-persistence --debug-file …` 在临时账本下运行；debug 明确 `hooks module session-manager@session-manager-local loaded (worker, tier user)`，并在临时 `presence/claude/` 写出心跳。额外加 `--plugin-dir` 时宿主提示 “Plugin session-manager from --plugin-dir overrides installed version”，不会重复加载。
 - 真机：临时账本 `admin.create` 创建 `sm-bundle-audit`，stop → release → 把插件目录拷贝到 `/tmp`（不带 `node_modules`）后调用 bundled `admin.resume`：修复前报 `Native CLI binary for darwin-arm64 not found`；加 `pathToClaudeCodeExecutable` 后返回 `resumed:true`。验证完成已 `admin.delete` 该临时会话、杀掉临时 daemon 并删除临时目录；未动 9989 会话与其他用户现场。
 - 边界：用户级安装只对新启动/恢复的 Claude 进程生效，不能热挂到已开的终端；`/sess` 心跳判断是 90 秒窗口，极少数插件被卡住但尚未退出的会话可能仍报未加载（只是提示，不改变授权）；`pathToClaudeCodeExecutable` 通过 `which claude` 查找（POSIX），Windows 未验证；bundle 体积随 SDK 增大。
