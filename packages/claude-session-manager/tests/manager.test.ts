@@ -121,6 +121,7 @@ function makeBackend() {
             requested: a, actual: { runtime: 'claude', cwd: a.cwd, title: session.title, pending_verification: 'test' }, init: null }
         }
         case 'admin.stop': adminCalls.push({ method, args: a }); return { status: 'completed', to: 'claude:' + a.sessionId, stopped: true }
+        case 'admin.release': adminCalls.push({ method, args: a }); return { status: 'completed', to: 'claude:' + a.sessionId, released: true }
         case 'admin.resume': adminCalls.push({ method, args: a }); return { status: 'completed', to: 'claude:' + a.sessionId, resumed: true }
         case 'admin.archive': adminCalls.push({ method, args: a }); return { status: 'completed', to: 'claude:' + a.sessionId, archived: true }
         case 'admin.unarchive': adminCalls.push({ method, args: a }); return { status: 'completed', to: 'claude:' + a.sessionId, archived: false }
@@ -311,13 +312,18 @@ test('Claude 管理者：Claude 目标走本机 admin，DSH 目标经 relay 路�
   backend.adminSessions.push({ rawId: 'target', id: 'claude:target', title: 'Claude 生命周期目标', cwd: '/work/target',
     runtime: 'claude', live: true, running: true, archived: false, managed_by_plugin: true,
     workspace: 'target', workspacePath: '/work/target' })
-  for (const action of ['stop', 'resume', 'archive', 'unarchive']) {
+  for (const action of ['stop', 'release', 'resume', 'archive', 'unarchive']) {
     const out = JSON.parse((await $.tool.call({ tool: MANAGE_FULL, action, to: 'claude:target' })).result)
     expect(out.to).toBe('claude:target')
   }
   expect(backend.adminCalls.filter(c => c.method !== 'admin.list').map(c => c.method)).toEqual([
-    'admin.stop', 'admin.resume', 'admin.archive', 'admin.unarchive'])
+    'admin.stop', 'admin.release', 'admin.resume', 'admin.archive', 'admin.unarchive'])
   expect(backend.adminCalls.find(c => c.method === 'admin.stop').args).toEqual({ sessionId: 'target' })
+  expect(backend.adminCalls.find(c => c.method === 'admin.release').args).toEqual({ sessionId: 'target' })
+  const beforeSelf = backend.adminCalls.filter(c => c.method !== 'admin.list').length
+  const selfRelease = JSON.parse((await $.tool.call({ tool: MANAGE_FULL, action: 'release', to: 'claude:c1' })).result)
+  expect(selfRelease.status).toBe('needs_user')
+  expect(backend.adminCalls.filter(c => c.method !== 'admin.list').length).toBe(beforeSelf)
 
   backend.publishPresence({ runtime: 'dsh', id: 'dsh:d1', rawId: 'd1', title: 'DSH 会话', cwd: '/work/d1', live: true })
   const callsBefore = backend.adminCalls.filter(c => c.method !== 'admin.list').length

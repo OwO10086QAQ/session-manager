@@ -154,7 +154,7 @@ function parseRequest(text) {
 }
 
 const taskDescription = '向另一个主会话（DSH 或 Claude Code，可跨工作区）发一条具体请求或告知。to 用稳定 ID 或唯一标题；结果模糊会返回 candidates 且不发送。expect_reply 默认 true：接受后不用轮询、不重发，宿主会在目标完成这一轮后自动给发起会话投递一次可见回执。expect_reply=false 只投递，不等待答复。'
-const manageDescription = '管理已授权给你的主会话（DSH 或 Claude Code）；一次只做一个 action。list/status/grant/revoke/list_access 可跨宿主；create/stop/resume/archive/unarchive 也可对任一宿主执行，路由由宿主插件自动处理。create 省略 runtime 就在当前宿主创建，runtime 可指定 dsh 或 claude；可设 workspace、title、model、reasoning_effort，并可附首条 message。还可选 access=none|contact|manage（默认 none）：新会话建好后由你转授，不能高于自己的档位；没授权它不会自动拿到工具。Claude 没有与 DSH 同义的 mode/provider，目标为 Claude 时传了会返回 unsupported。create 的默认执行权限与上限由用户的插件设置「管理会话创建的会话的默认权限」决定，默认完全权限（DSH danger-full-access / Claude bypassPermissions），也可设为工作区可写（workspace-write / acceptEdits）或只读（read-only / plan）。不比较管理者自己的权限，也不再向另一 agent 询问审批。省略 permission 用设置值；显式 permission 可更低或等同该设置上限，超过会 needs_user 并提示用户去设置调整；权限模式沿用保守上限映射，不会默默越级。stop 只停本插件持有或可控的当前轮，不碰外部活终端；resume 只在无活进程时且单主；archive/unarchive 是目标宿主官方可逆归档；delete 本版不支持。grant 不能超过自己且不能给自己；revoke 只动自己发出的授权；不能改已有会话设置。'
+const manageDescription = '管理已授权给你的主会话（DSH 或 Claude Code）；一次只做一个 action。list/status/grant/revoke/list_access 可跨宿主；create/stop/resume/archive/unarchive 也可对任一宿主执行，路由由宿主插件自动处理；release 只操作由 Claude 管理进程持有的 Claude 会话。create 省略 runtime 就在当前宿主创建，runtime 可指定 dsh 或 claude；可设 workspace、title、model、reasoning_effort，并可附首条 message。还可选 access=none|contact|manage（默认 none）：新会话建好后由你转授，不能高于自己的档位；没授权它不会自动拿到工具。Claude 没有与 DSH 同义的 mode/provider，目标为 Claude 时传了会返回 unsupported。create 的默认执行权限与上限由用户的插件设置「管理会话创建的会话的默认权限」决定，默认完全权限（DSH danger-full-access / Claude bypassPermissions），也可设为工作区可写（workspace-write / acceptEdits）或只读（read-only / plan）。不比较管理者自己的权限，也不再向另一 agent 询问审批。省略 permission 用设置值；显式 permission 可更低或等同该设置上限，超过会 needs_user 并提示用户去设置调整；权限模式沿用保守上限映射，不会默默越级。stop 只停本插件持有或可控的当前轮，不碰外部活终端；release 只对由本插件持有且当前不忙、没有待办请求的 Claude 会话生效：关闭该 SDK 进程并交还，磁盘记录、UUID 与授权保留，之后终端可以 resume；resume 只在无其他活进程（含普通 Claude 终端的活动索引）时恢复；archive/unarchive 是目标宿主官方可逆归档；delete 本版不支持。grant 不能超过自己且不能给自己；revoke 只动自己发出的授权；不能改已有会话设置。'
 
 const taskSchema = {
   type: 'object',
@@ -171,7 +171,7 @@ const taskSchema = {
 const manageSchema = {
   type: 'object',
   properties: {
-    action: { type: 'string', enum: ['list', 'status', 'create', 'stop', 'resume', 'archive', 'unarchive', 'delete', 'grant', 'revoke', 'list_access'] },
+    action: { type: 'string', enum: ['list', 'status', 'create', 'stop', 'release', 'resume', 'archive', 'unarchive', 'delete', 'grant', 'revoke', 'list_access'] },
     to: { type: 'string', description: '目标主会话的稳定 ID 或唯一标题（大多数 action 必填）。' },
     workspace: { type: 'string', description: '工作区名或目录：按标题匹配目标时限定；list 时筛选；create 时指定新会话所在位置。' },
     query: { type: 'string', description: 'list：按标题、ID 或工作区筛选的子串。' },
@@ -552,6 +552,7 @@ export function register(on) {
     const target = await resolveTarget(e)
     if (!target.ok) return target.out
     const rec = target.record
+    if (action === 'release' && rec.id === auth.key) return { status: 'needs_user', to: rec.id, released: false, reason: '不能 release 当前正在处理这个调用的会话本身；请从另一个管理会话操作。' }
     if (rec.runtime === 'dsh') return await manageOnDsh({ ...e, to: rec.id }, auth)
     if (rec.runtime !== 'claude') return { status: 'unsupported', to: rec.id, reason: '不支持的 runtime。' }
     try {
@@ -617,7 +618,7 @@ export function register(on) {
       if (e.runtime === 'dsh') return await manageOnDsh(e, auth)
       return await manageCreateClaude(e, auth)
     }
-    if (['stop', 'resume', 'archive', 'unarchive'].includes(action)) return await manageLifecycle(e, auth)
+    if (['stop', 'release', 'resume', 'archive', 'unarchive'].includes(action)) return await manageLifecycle(e, auth)
     return fail('未知 action。')
   }
 

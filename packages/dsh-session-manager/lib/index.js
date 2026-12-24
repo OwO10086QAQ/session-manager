@@ -1514,7 +1514,7 @@ function apply(ctx) {
       const wanted = env.args.runtime === void 0 ? "dsh" : String(env.args.runtime).toLowerCase();
       if (wanted !== "dsh") return { status: "unsupported", reason: "Claude \u7BA1\u7406\u8005\u8BF7 DSH \u5BBF\u4E3B\u521B\u5EFA\u7684 runtime \u5FC5\u987B\u662F dsh\uFF1B\u6CA1\u6709\u6267\u884C\u3002" };
     }
-    if (["stop", "resume", "archive", "unarchive"].includes(action)) {
+    if (["stop", "release", "resume", "archive", "unarchive"].includes(action)) {
       const probe = await resolveTarget({ to: env.args.to, workspace: env.args.workspace });
       if (!probe.ok) return probe.out;
       if (probe.record.runtime !== "dsh") return { status: "unsupported", to: probe.record.id, reason: "\u8FD9\u4E2A\u8DE8\u5BBF\u4E3B\u8BF7\u6C42\u53EA\u80FD\u8BA9 DSH \u7BA1\u7406 DSH \u4F1A\u8BDD\uFF1BClaude \u4F1A\u8BDD\u4ECD\u7531 Claude \u7BA1\u7406\u63D2\u4EF6\u64CD\u4F5C\u3002" };
@@ -2114,6 +2114,23 @@ function apply(ctx) {
     if (code === "session/not-found") return { status: "unreachable", to: target.id, reason: "\u627E\u4E0D\u5230\u4F1A\u8BDD\uFF1A" + String(reason) };
     return { status: "failed", to: target.id, reason: "\u6062\u590D\u5931\u8D25\uFF1A" + String(reason) };
   }
+  async function manageRelease(args) {
+    if (typeof args.to !== "string" || !args.to.trim()) return fail("\u7F3A\u5C11 to\u3002");
+    const resolved = await resolveTarget({ to: args.to, workspace: args.workspace });
+    if (!resolved.ok) return resolved.out;
+    const target = resolved.record;
+    if (target.runtime === "claude") {
+      try {
+        const outcome = await callClaudeHelper("admin.release", { sessionId: target.rawId });
+        claudeRowsAt = 0;
+        await syncAll();
+        return outcome;
+      } catch (error) {
+        return fail("\u4EA4\u8FD8 Claude \u4F1A\u8BDD\u5931\u8D25\uFF1A" + errorText(error));
+      }
+    }
+    return { status: "unsupported", to: target.id, released: false, reason: "release \u53EA\u9002\u7528\u4E8E\u7531 Claude \u7BA1\u7406\u8FDB\u7A0B\u6301\u6709\u4E14\u53EF\u4EA4\u8FD8\u7684 Claude \u4F1A\u8BDD\uFF1BDSH \u4F1A\u8BDD\u6CA1\u6709\u8FD9\u79CD SDK \u6301\u6709\u5173\u7CFB\uFF0C\u672A\u6267\u884C\u3002" };
+  }
   async function manageArchive(args, unarchive) {
     if (typeof args.to !== "string" || !args.to.trim()) return fail("\u7F3A\u5C11 to\u3002");
     const resolved = await resolveTarget({ to: args.to, workspace: args.workspace });
@@ -2210,6 +2227,7 @@ function apply(ctx) {
       status: ["action", "to", "workspace"],
       create: ["action", "runtime", "workspace", "title", "mode", "permission", "model", "provider", "reasoning_effort", "message", "expect_reply", "access"],
       stop: ["action", "to", "workspace"],
+      release: ["action", "to", "workspace"],
       resume: ["action", "to", "workspace"],
       archive: ["action", "to", "workspace"],
       unarchive: ["action", "to", "workspace"],
@@ -2234,6 +2252,8 @@ function apply(ctx) {
         return await manageCreate(args, auth, exec);
       case "stop":
         return await manageStop(args);
+      case "release":
+        return await manageRelease(args);
       case "resume":
         return await manageResume(args);
       case "archive":
@@ -2282,11 +2302,11 @@ function apply(ctx) {
   };
   const sessionManage = {
     name: "session_manage",
-    description: "\u7BA1\u7406\u5DF2\u6388\u6743\u7ED9\u4F60\u7684\u4E3B\u4F1A\u8BDD\uFF08DSH \u6216\u5DF2\u63A5\u5165\u7684 Claude Code\uFF09\uFF1B\u4E00\u6B21\u53EA\u505A\u4E00\u4E2A action\u3002list \u53EF\u6309 query/workspace/runtime \u67E5\u4E3B\u4F1A\u8BDD\uFF08include_archived \u53EF\u542B\u5F52\u6863\uFF09\uFF1Bstatus(to)\uFF1Bcreate \u7684 runtime \u53EF\u4E3A dsh \u6216 claude\uFF08\u9ED8\u8BA4 dsh\uFF09\uFF0C\u4E00\u6B21\u7ED9 workspace\u3001title\u3001mode\u3001permission\u3001model\u3001provider\u3001reasoning_effort\uFF0C\u5E76\u53EF\u5728\u540C\u4E00\u8C03\u7528\u91CC\u9644 message \u53D1\u9996\u6761\u8BF7\u6C42\u3002create \u8FD8\u53EF\u9009 access=none|contact|manage\uFF08\u9ED8\u8BA4 none\uFF09\uFF1A\u4F1A\u8BDD\u5EFA\u597D\u540E\u7531\u4F60\u8F6C\u6388\uFF0C\u4E0D\u80FD\u9AD8\u4E8E\u81EA\u5DF1\uFF1B\u65B0\u5EFA\u672C\u8EAB\u4E0D\u4F1A\u81EA\u52A8\u83B7\u5F97\u5DE5\u5177\u3002create \u7684\u9ED8\u8BA4\u6267\u884C\u6743\u9650\u4E0E\u4E0A\u9650\u7531\u7528\u6237\u7684\u63D2\u4EF6\u8BBE\u7F6E\u300C\u7BA1\u7406\u4F1A\u8BDD\u521B\u5EFA\u7684\u4F1A\u8BDD\u7684\u9ED8\u8BA4\u6743\u9650\u300D\u51B3\u5B9A\uFF08\u9ED8\u8BA4 full\uFF1ADSH \u5B8C\u5168\u6743\u9650 / Claude bypassPermissions\uFF1B\u4E5F\u53EF\u8BBE\u4E3A\u5DE5\u4F5C\u533A\u53EF\u5199\u6216\u53EA\u8BFB\uFF09\uFF1B\u4E0D\u6BD4\u8F83\u7BA1\u7406\u8005\u81EA\u5DF1\u7684\u6743\u9650\u3002\u7701\u7565 permission \u7528\u8BE5\u8BBE\u7F6E\uFF1B\u663E\u5F0F permission \u53EF\u66F4\u4F4E\u6216\u7B49\u540C\u4E0A\u9650\uFF0C\u8D85\u8FC7\u4F1A needs_user \u5E76\u63D0\u793A\u7528\u6237\u53BB\u8BBE\u7F6E\u8C03\u6574\u3002mode/provider \u5728 Claude \u65E0\u540C\u4E49\u80FD\u529B\u65F6\u8FD4\u56DE unsupported\u3002stop/resume/archive/unarchive \u5DF2\u63A5\u5165\u4E24\u5BBF\u4E3B\uFF1Bstop \u53EA\u505C\u5F53\u524D\u8F6E\uFF0CClaude \u53EA\u80FD\u505C\u672C\u63D2\u4EF6\u6301\u6709\u7684\u4F1A\u8BDD\uFF0C\u5916\u90E8\u7EC8\u7AEF\u6301\u6709\u5C31\u4E0D\u62A2\uFF1Bresume \u53EA\u5728\u5355\u4E3B\u65F6\u6062\u590D\uFF1Bdelete \u672C\u7248\u4E0D\u652F\u6301\uFF1Bgrant(to,level=contact|manage)\u3001revoke(to) \u53EA\u52A8\u81EA\u5DF1\u53D1\u51FA\u7684\u6388\u6743\uFF0Clist_access \u53EF\u8DE8\u5BBF\u4E3B\u3002\u4E0D\u80FD\u6539\u5DF2\u6709\u4F1A\u8BDD\u7684\u8BBE\u7F6E\u3002",
+    description: "\u7BA1\u7406\u5DF2\u6388\u6743\u7ED9\u4F60\u7684\u4E3B\u4F1A\u8BDD\uFF08DSH \u6216\u5DF2\u63A5\u5165\u7684 Claude Code\uFF09\uFF1B\u4E00\u6B21\u53EA\u505A\u4E00\u4E2A action\u3002list \u53EF\u6309 query/workspace/runtime \u67E5\u4E3B\u4F1A\u8BDD\uFF08include_archived \u53EF\u542B\u5F52\u6863\uFF09\uFF1Bstatus(to)\uFF1Bcreate \u7684 runtime \u53EF\u4E3A dsh \u6216 claude\uFF08\u9ED8\u8BA4 dsh\uFF09\uFF0C\u4E00\u6B21\u7ED9 workspace\u3001title\u3001mode\u3001permission\u3001model\u3001provider\u3001reasoning_effort\uFF0C\u5E76\u53EF\u5728\u540C\u4E00\u8C03\u7528\u91CC\u9644 message \u53D1\u9996\u6761\u8BF7\u6C42\u3002create \u8FD8\u53EF\u9009 access=none|contact|manage\uFF08\u9ED8\u8BA4 none\uFF09\uFF1A\u4F1A\u8BDD\u5EFA\u597D\u540E\u7531\u4F60\u8F6C\u6388\uFF0C\u4E0D\u80FD\u9AD8\u4E8E\u81EA\u5DF1\uFF1B\u65B0\u5EFA\u672C\u8EAB\u4E0D\u4F1A\u81EA\u52A8\u83B7\u5F97\u5DE5\u5177\u3002create \u7684\u9ED8\u8BA4\u6267\u884C\u6743\u9650\u4E0E\u4E0A\u9650\u7531\u7528\u6237\u7684\u63D2\u4EF6\u8BBE\u7F6E\u300C\u7BA1\u7406\u4F1A\u8BDD\u521B\u5EFA\u7684\u4F1A\u8BDD\u7684\u9ED8\u8BA4\u6743\u9650\u300D\u51B3\u5B9A\uFF08\u9ED8\u8BA4 full\uFF1ADSH \u5B8C\u5168\u6743\u9650 / Claude bypassPermissions\uFF1B\u4E5F\u53EF\u8BBE\u4E3A\u5DE5\u4F5C\u533A\u53EF\u5199\u6216\u53EA\u8BFB\uFF09\uFF1B\u4E0D\u6BD4\u8F83\u7BA1\u7406\u8005\u81EA\u5DF1\u7684\u6743\u9650\u3002\u7701\u7565 permission \u7528\u8BE5\u8BBE\u7F6E\uFF1B\u663E\u5F0F permission \u53EF\u66F4\u4F4E\u6216\u7B49\u540C\u4E0A\u9650\uFF0C\u8D85\u8FC7\u4F1A needs_user \u5E76\u63D0\u793A\u7528\u6237\u53BB\u8BBE\u7F6E\u8C03\u6574\u3002mode/provider \u5728 Claude \u65E0\u540C\u4E49\u80FD\u529B\u65F6\u8FD4\u56DE unsupported\u3002stop/resume/archive/unarchive \u5DF2\u63A5\u5165\u4E24\u5BBF\u4E3B\uFF1Bstop \u53EA\u505C\u5F53\u524D\u8F6E\uFF0CClaude \u53EA\u80FD\u505C\u672C\u63D2\u4EF6\u6301\u6709\u7684\u4F1A\u8BDD\uFF0C\u5916\u90E8\u7EC8\u7AEF\u6301\u6709\u5C31\u4E0D\u62A2\uFF1Brelease \u4EC5\u5BF9\u7531 Claude \u7BA1\u7406\u8FDB\u7A0B\u6301\u6709\u4E14\u4E0D\u5FD9\u3001\u6CA1\u6709\u5F85\u529E\u8BF7\u6C42\u7684 Claude \u4F1A\u8BDD\u751F\u6548\uFF08\u5173\u95ED SDK \u8FDB\u7A0B\u5E76\u4EA4\u8FD8\uFF0C\u8BB0\u5F55\u3001UUID\u3001\u6388\u6743\u4FDD\u7559\uFF0C\u4E4B\u540E\u7EC8\u7AEF\u53EF resume\uFF09\uFF0CDSH \u4F1A\u8BDD\u4E0D\u652F\u6301 release\uFF1Bresume \u53EA\u5728\u65E0\u5176\u4ED6\u6D3B\u8FDB\u7A0B\uFF08\u542B\u666E\u901A Claude \u7EC8\u7AEF\u7684\u6D3B\u52A8\u7D22\u5F15\uFF09\u65F6\u5355\u4E3B\u6062\u590D\uFF1Bdelete \u672C\u7248\u4E0D\u652F\u6301\uFF1Bgrant(to,level=contact|manage)\u3001revoke(to) \u53EA\u52A8\u81EA\u5DF1\u53D1\u51FA\u7684\u6388\u6743\uFF0Clist_access \u53EF\u8DE8\u5BBF\u4E3B\u3002\u4E0D\u80FD\u6539\u5DF2\u6709\u4F1A\u8BDD\u7684\u8BBE\u7F6E\u3002",
     parameters: {
       type: "object",
       properties: {
-        action: { type: "string", enum: ["list", "status", "create", "stop", "resume", "archive", "unarchive", "delete", "grant", "revoke", "list_access"] },
+        action: { type: "string", enum: ["list", "status", "create", "stop", "release", "resume", "archive", "unarchive", "delete", "grant", "revoke", "list_access"] },
         to: { type: "string", description: "\u76EE\u6807\u4E3B\u4F1A\u8BDD\u7684\u7A33\u5B9A ID \u6216\u552F\u4E00\u6807\u9898\uFF08\u5927\u591A\u6570 action \u5FC5\u586B\uFF09\u3002" },
         workspace: { type: "string", description: "\u5DE5\u4F5C\u533A\u540D\u6216\u8DEF\u5F84\uFF1A\u6309\u6807\u9898\u5339\u914D\u76EE\u6807\u65F6\u4F5C\u9650\u5B9A\uFF1Blist \u65F6\u4F5C\u7B5B\u9009\uFF1Bcreate \u65F6\u6307\u5B9A\u65B0\u4F1A\u8BDD\u6240\u5728\u5DE5\u4F5C\u533A\u3002" },
         query: { type: "string", description: "list\uFF1A\u6309\u6807\u9898\u3001ID \u6216\u5DE5\u4F5C\u533A\u7B5B\u9009\u7684\u5B50\u4E32\u3002" },

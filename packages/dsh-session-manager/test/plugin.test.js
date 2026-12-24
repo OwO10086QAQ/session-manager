@@ -349,6 +349,9 @@ test('expect_reply=false 投递即 delivered；管理动作可转授、按来源
 
   const unsupported = await h.invoke(h.a, 'session_manage', { action: 'delete', to: 'dsh:b' })
   assert.equal(unsupported.status, 'unsupported')
+  const releaseDsh = await h.invoke(h.a, 'session_manage', { action: 'release', to: 'dsh:b' })
+  assert.equal(releaseDsh.status, 'unsupported')
+  assert.equal(releaseDsh.released, false)
 })
 
 test('create 的默认执行权限由用户插件设置控制、不能超过上限；access 转授独立于执行权限', async t => {

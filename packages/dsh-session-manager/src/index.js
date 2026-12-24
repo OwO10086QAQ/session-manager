@@ -725,7 +725,7 @@ export function apply(ctx) {
       const wanted = env.args.runtime === undefined ? 'dsh' : String(env.args.runtime).toLowerCase()
       if (wanted !== 'dsh') return { status: 'unsupported', reason: 'Claude 管理者请 DSH 宿主创建的 runtime 必须是 dsh；没有执行。' }
     }
-    if (['stop', 'resume', 'archive', 'unarchive'].includes(action)) {
+    if (['stop', 'release', 'resume', 'archive', 'unarchive'].includes(action)) {
       const probe = await resolveTarget({ to: env.args.to, workspace: env.args.workspace })
       if (!probe.ok) return probe.out
       if (probe.record.runtime !== 'dsh') return { status: 'unsupported', to: probe.record.id, reason: '这个跨宿主请求只能让 DSH 管理 DSH 会话；Claude 会话仍由 Claude 管理插件操作。' }
@@ -1230,6 +1230,22 @@ export function apply(ctx) {
     return { status: 'failed', to: target.id, reason: '恢复失败：' + String(reason) }
   }
 
+  async function manageRelease(args) {
+    if (typeof args.to !== 'string' || !args.to.trim()) return fail('缺少 to。')
+    const resolved = await resolveTarget({ to: args.to, workspace: args.workspace })
+    if (!resolved.ok) return resolved.out
+    const target = resolved.record
+    if (target.runtime === 'claude') {
+      try {
+        const outcome = await callClaudeHelper('admin.release', { sessionId: target.rawId })
+        claudeRowsAt = 0
+        await syncAll()
+        return outcome
+      } catch (error) { return fail('交还 Claude 会话失败：' + errorText(error)) }
+    }
+    return { status: 'unsupported', to: target.id, released: false, reason: 'release 只适用于由 Claude 管理进程持有且可交还的 Claude 会话；DSH 会话没有这种 SDK 持有关系，未执行。' }
+  }
+
   async function manageArchive(args, unarchive) {
     if (typeof args.to !== 'string' || !args.to.trim()) return fail('缺少 to。')
     const resolved = await resolveTarget({ to: args.to, workspace: args.workspace })
@@ -1322,6 +1338,7 @@ export function apply(ctx) {
       status: ['action', 'to', 'workspace'],
       create: ['action', 'runtime', 'workspace', 'title', 'mode', 'permission', 'model', 'provider', 'reasoning_effort', 'message', 'expect_reply', 'access'],
       stop: ['action', 'to', 'workspace'],
+      release: ['action', 'to', 'workspace'],
       resume: ['action', 'to', 'workspace'],
       archive: ['action', 'to', 'workspace'],
       unarchive: ['action', 'to', 'workspace'],
@@ -1342,6 +1359,7 @@ export function apply(ctx) {
       case 'status': return await manageStatus(args)
       case 'create': return await manageCreate(args, auth, exec)
       case 'stop': return await manageStop(args)
+      case 'release': return await manageRelease(args)
       case 'resume': return await manageResume(args)
       case 'archive': return await manageArchive(args, false)
       case 'unarchive': return await manageArchive(args, true)
@@ -1379,11 +1397,11 @@ export function apply(ctx) {
 
   const sessionManage = {
     name: 'session_manage',
-    description: '管理已授权给你的主会话（DSH 或已接入的 Claude Code）；一次只做一个 action。list 可按 query/workspace/runtime 查主会话（include_archived 可含归档）；status(to)；create 的 runtime 可为 dsh 或 claude（默认 dsh），一次给 workspace、title、mode、permission、model、provider、reasoning_effort，并可在同一调用里附 message 发首条请求。create 还可选 access=none|contact|manage（默认 none）：会话建好后由你转授，不能高于自己；新建本身不会自动获得工具。create 的默认执行权限与上限由用户的插件设置「管理会话创建的会话的默认权限」决定（默认 full：DSH 完全权限 / Claude bypassPermissions；也可设为工作区可写或只读）；不比较管理者自己的权限。省略 permission 用该设置；显式 permission 可更低或等同上限，超过会 needs_user 并提示用户去设置调整。mode/provider 在 Claude 无同义能力时返回 unsupported。stop/resume/archive/unarchive 已接入两宿主；stop 只停当前轮，Claude 只能停本插件持有的会话，外部终端持有就不抢；resume 只在单主时恢复；delete 本版不支持；grant(to,level=contact|manage)、revoke(to) 只动自己发出的授权，list_access 可跨宿主。不能改已有会话的设置。',
+    description: '管理已授权给你的主会话（DSH 或已接入的 Claude Code）；一次只做一个 action。list 可按 query/workspace/runtime 查主会话（include_archived 可含归档）；status(to)；create 的 runtime 可为 dsh 或 claude（默认 dsh），一次给 workspace、title、mode、permission、model、provider、reasoning_effort，并可在同一调用里附 message 发首条请求。create 还可选 access=none|contact|manage（默认 none）：会话建好后由你转授，不能高于自己；新建本身不会自动获得工具。create 的默认执行权限与上限由用户的插件设置「管理会话创建的会话的默认权限」决定（默认 full：DSH 完全权限 / Claude bypassPermissions；也可设为工作区可写或只读）；不比较管理者自己的权限。省略 permission 用该设置；显式 permission 可更低或等同上限，超过会 needs_user 并提示用户去设置调整。mode/provider 在 Claude 无同义能力时返回 unsupported。stop/resume/archive/unarchive 已接入两宿主；stop 只停当前轮，Claude 只能停本插件持有的会话，外部终端持有就不抢；release 仅对由 Claude 管理进程持有且不忙、没有待办请求的 Claude 会话生效（关闭 SDK 进程并交还，记录、UUID、授权保留，之后终端可 resume），DSH 会话不支持 release；resume 只在无其他活进程（含普通 Claude 终端的活动索引）时单主恢复；delete 本版不支持；grant(to,level=contact|manage)、revoke(to) 只动自己发出的授权，list_access 可跨宿主。不能改已有会话的设置。',
     parameters: {
       type: 'object',
       properties: {
-        action: { type: 'string', enum: ['list', 'status', 'create', 'stop', 'resume', 'archive', 'unarchive', 'delete', 'grant', 'revoke', 'list_access'] },
+        action: { type: 'string', enum: ['list', 'status', 'create', 'stop', 'release', 'resume', 'archive', 'unarchive', 'delete', 'grant', 'revoke', 'list_access'] },
         to: { type: 'string', description: '目标主会话的稳定 ID 或唯一标题（大多数 action 必填）。' },
         workspace: { type: 'string', description: '工作区名或路径：按标题匹配目标时作限定；list 时作筛选；create 时指定新会话所在工作区。' },
         query: { type: 'string', description: 'list：按标题、ID 或工作区筛选的子串。' },

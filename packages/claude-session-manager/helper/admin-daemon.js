@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url'
 import { randomUUID } from 'node:crypto'
 import { Ledger, defaultLedgerPath } from '../../core/src/ledger.js'
 import { readPresence, removePresence } from '../../core/src/mailbox.js'
+import { activeSessionOwners } from './session-activity.js'
 
 // A long-lived, small Node helper. Claude mods cannot import Node or the SDK;
 // they talk JSON-lines over a user-only Unix socket to this process. It keeps
@@ -50,6 +51,23 @@ function titleOf(info) {
 
 async function livePresence() {
   try { return await readPresence('claude') } catch { return [] }
+}
+
+// A normal terminal Claude process does not publish our plugin presence. Claude
+// Code keeps a per-process sessions/<pid>.json activity index; only an entry
+// whose PID is still alive is an owner. Stale files (e.g. after SIGKILL) stay
+// harmless and do not block resume.
+async function externalOwners(sid) {
+  return await activeSessionOwners(sid)
+}
+
+function ownerInfo(owners) {
+  return owners.map(o => ({ pid: o.pid, entrypoint: o.entrypoint || null, kind: o.kind || null, status: o.status || null }))
+}
+
+function ownerReason(owners) {
+  const who = owners.map(o => 'PID ' + o.pid + (o.entrypoint ? ' (' + o.entrypoint + ')' : '')).join('、')
+  return '该 Claude 会话仍被外部 Claude 进程占用（' + who + '）；请先退出那个终端会话，再恢复。'
 }
 
 function describeHeld(st) {
@@ -176,6 +194,9 @@ async function pump(st, q) {
   } catch (e) {
     st.error = String(e?.message || e)
     st.busy = false
+  } finally {
+    st.exited = true
+    st.busy = false
   }
 }
 
@@ -189,6 +210,28 @@ async function stop(a) {
   return { status: 'completed', to: keyOf(sid), stopped: true, settled: !st.busy }
 }
 
+async function release(a) {
+  const sid = rawOf(String(a.sessionId || ''))
+  const st = held.get(sid)
+  if (!st) {
+    let owners = []
+    try { owners = await externalOwners(sid) } catch {}
+    return { status: 'completed', to: keyOf(sid), released: false,
+      reason: '本插件当前没有持有这个 Claude 会话，没有做改动。' + (owners.length ? ' 它目前由外部 Claude 进程占用（' + owners.map(o => 'PID ' + o.pid).join('、') + '）。' : '') }
+  }
+  if (st.busy) return { status: 'needs_user', to: keyOf(sid), released: false, reason: '目标正在运行一轮；请先 session_manage action=stop，停稳后再 release。' }
+  const activeRequests = (await new Ledger().listRequests()).filter(r => r.to === keyOf(sid) && ACTIVE.has(r.status))
+  if (activeRequests.length) return { status: 'needs_user', to: keyOf(sid), released: false, pending_requests: activeRequests.length, reason: '目标还有未完成的跨会话请求；请先等它们结束或 stop，再 release。' }
+  try { st.q.close() } catch (e) { throw new AdminError('RELEASE_FAILED', '交还 Claude 会话失败：' + String(e?.message || e)) }
+  const deadline = Date.now() + 5000
+  while (!st.exited && Date.now() < deadline) await sleep(50)
+  if (!st.exited) return { status: 'failed', to: keyOf(sid), released: false, reason: '已请求关闭 SDK 进程，但 5 秒内没有确认退出；仍保留为持有，未声称可交还。可稍后重试 release。' }
+  held.delete(sid)
+  try { await removePresence('claude', keyOf(sid)) } catch {}
+  listCache = null
+  return { status: 'completed', to: keyOf(sid), released: true, note: '已关闭本插件持有的 Claude SDK 进程并交还会话；会话记录、UUID 与授权保留。现在可在终端用 claude --resume ' + sid + ' 接手。' }
+}
+
 async function resume(a) {
   const sid = rawOf(String(a.sessionId || ''))
   if (held.has(sid)) return { status: 'failed', to: keyOf(sid), reason: '该 Claude 会话已在本插件中活着，不能重复恢复。' }
@@ -197,6 +240,9 @@ async function resume(a) {
   if (info.archived) return { status: 'needs_user', to: keyOf(sid), reason: '目标已归档；请先 unarchive 再 resume。' }
   const pres = await livePresence()
   if (pres.some(p => rawOf(String(p.rawId || p.id || '')) === sid)) return { status: 'needs_user', to: keyOf(sid), reason: '该 Claude 会话还有别的活进程（presence 仍有效），不能并发恢复。' }
+  let owners
+  try { owners = await externalOwners(sid) } catch (e) { return { status: 'needs_user', to: keyOf(sid), reason: '无法读取 Claude 活动索引，不能确认是否有外部终端占用；未恢复：' + String(e?.message || e) } }
+  if (owners.length) return { status: 'needs_user', to: keyOf(sid), reason: ownerReason(owners), occupied_by: ownerInfo(owners) }
   const options = { resume: sid, cwd: info.cwd, plugins: [{ type: 'local', path: ROOT }] }
   const warm = await startup({ options, initializeTimeoutMs: 30000 })
   const q = warm.query((async function* idle() { await new Promise(() => {}) })())
@@ -234,6 +280,11 @@ async function archive(a, undo) {
   if (st?.busy || activeRequests.length) return { status: 'needs_user', to: keyOf(sid), reason: '目标有正在进行的轮次或待办请求；不静默停止或归档。请先决定是否 stop。', pending_requests: activeRequests.length }
   const pres = await livePresence()
   if (!st && pres.some(p => rawOf(String(p.rawId || p.id || '')) === sid)) return { status: 'needs_user', to: keyOf(sid), reason: '有另一个活 Claude 进程正在使用该会话，不能从旁归档。' }
+  if (!st) {
+    let owners
+    try { owners = await externalOwners(sid) } catch (e) { return { status: 'needs_user', to: keyOf(sid), reason: '无法读取 Claude 活动索引，不能确认是否有外部终端占用；未归档：' + String(e?.message || e) } }
+    if (owners.length) return { status: 'needs_user', to: keyOf(sid), reason: ownerReason(owners), occupied_by: ownerInfo(owners) }
+  }
   try { await archiveSession(sid, info.cwd ? { dir: info.cwd } : undefined) } catch (e) { throw new AdminError('ARCHIVE_FAILED', 'Claude 官方 archiveSession 失败：' + String(e?.message || e)) }
   if (st) st.archived = true
   listCache = null
@@ -244,6 +295,7 @@ async function handle(method, args) {
   if (method === 'admin.list') return list()
   if (method === 'admin.create') return create(args)
   if (method === 'admin.stop') return stop(args)
+  if (method === 'admin.release') return release(args)
   if (method === 'admin.resume') return resume(args)
   if (method === 'admin.archive') return archive(args, false)
   if (method === 'admin.unarchive') return archive(args, true)

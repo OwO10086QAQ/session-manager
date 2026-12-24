@@ -12,7 +12,7 @@
 
 ## 自动化回归
 
-最后运行：`npm run build`（5 个 bundle）→ `npm test`（**28 条通过**）→ `npm run test:claude`（**7 条通过**）→ `claude plugin validate packages/claude-session-manager`（通过，仅缺可选 icon 警告）→ `git diff --check`。
+最后运行：`npm run build`（5 个 bundle）→ `npm test`（**31 条通过**）→ `npm run test:claude`（**7 条通过**）→ `claude plugin validate packages/claude-session-manager`（通过，仅缺可选 icon 警告）→ `git diff --check`。
 
 | 文件 | 覆盖 |
 |---|---|
@@ -22,6 +22,7 @@
 | `packages/dsh-team-autonomy/test/team-autonomy.test.js` | 3 条：根可自决、子不可见不可调、省略 enabled 只读状态 |
 | `packages/claude-session-manager/tests/manager.test.ts` | 7 条：offer 按授权；恢复后首次提供带 `breakPromptCache`；同宿主 send 与自发 `prompt.submit`；Claude 管理者 list/create 与首条回执；Claude/DSH 生命周期路由且不透传宿主附加字段；默认权限来自插件设置、显式不得高于用户上限、access 默认 none 且不越级 |
 | `packages/claude-session-manager/test/claude-sdk-resume.test.js` | 3 条：仅生成 resume 调用/拒绝新会话参数；`sdk-ts` 只进子 claude 环境、argv 为 `--resume`；非法参数在启动前退出 2 |
+| `packages/claude-session-manager/test/session-activity.test.js` | 3 条：Claude 活动索引只认同 sessionId 且 PID 活的记录，孤儿/坏文件不影响；目录不存在返回空、本进程 PID 认作存活；条目读不了时抛错，不能当作无占用放行 |
 
 ## 真机验证（2026-12-24，DSH 0.3.0-rc.5 desktop；Claude Code 2.1.357）
 
@@ -68,13 +69,20 @@
 - 伪终端真机：cwd `/Volumes/1T/AI 空间`，运行 `claude-sdk-resume --resume --ax-screen-reader`，选择器显示 `1. 继续上一轮只读咨询… — HEAD · 905.1KB` 与 `Select with numbers [1-1]`；确认后立即杀探针，无残留进程。原会话 `29e37fac-e288-48ab-8939-e25491a8e51e` 仍为 926777B / mtime 1798051145，`9989b0a1-eff0-4537-9e07-1a591b4d1153`（你好）为 186946B / mtime 1798089417，调查前后相同。
 - 边界：这是依赖 Claude Code 2.1.358 当前 sdk-* 过滤行为的非官方入口，升级可能失效；它列出的所有 SDK 会话会混入内部会话，且 env 可能影响遥测/agent 登记，所以只用于查看/恢复。B（DSH 内查看器）本轮不做；以后 GUI 可用官方 SDK `listSessions()` 做索引、读 Claude 原 transcript，并把选中 UUID 交给 `claude-sdk-resume <id>`，不依赖内部账本/缓存。
 
+### 外部占用检测与 `release`（隔离真机）
+
+- 活动索引实测：Claude Code 2.1.358 为普通终端写 `~/.claude/sessions/<pid>.json`（含 sessionId/cwd/entrypoint/PID）；只读识别到当前用户的活终端会话，已死的探针残留不识别。入口 `resume`/`archive` 在启动或改写前查同 sessionId 且 PID 仍活的记录；读索引错误时返回 `needs_user`，不盲进。
+- 用临时账本启一个 admin daemon，`admin.create` 在临时目录创建 Claude 会话 `464c86ad-ebdd-4f57-8d11-e442cfb0132f`，经请求邮箱完成首轮并落盘。`admin.release` 返回 `released:true`；随后活动索引无活的 owner，`admin.list` 仍能列出该会话且 `managed_by_plugin:false`/`live:false`。
+- 人为写入一个活 PID（本测试进程）的 `sessions/sm-release-probe-<pid>.json` 指向同一 sessionId 后，`admin.resume` 返回 `needs_user` 且 `occupied_by` 有 `{pid, entrypoint:"cli", kind:"interactive"}`；删掉这个伪占用后 `resume` 成功（`resumed:true`），再次 `release` 成功，最后 `archive` 成功。临时 daemon/socket/目录/伪占用文件已清理，测试 transcript 保留且已归档；未触碰「你好」。
+- 范围说明：真机走的是 DSH/Claude 会调用的同一 `admin.release` 协议；Claude mods 的 `session_manage release` 路由与自 release 拒绝已有自动测试，DSH 的 `session_manage release` 对 DSH 目标 `unsupported` 有自动测试。外部占用读取依赖 Claude Code 当前内部活动索引（非官方稳定 API）：活 PID 误报仅会多拦、不冒险；检查与启动之间仍没有跨进程锁，存在极短竞态窗口。
+
 ## 与 v0.3 设计相比的边界 / 未兑现
 
 1. **删除未开放**：DSH 没有确认可用的官方删除入口；Claude SDK 虽有 `deleteSession`，但不可逆且必须先让用户在宿主确认。两边 `delete` 都明确 `unsupported`，没有删除任何会话 JSONL/索引冒充。归档用官方可逆接口，不再用插件软归档。
 2. **Claude 侧尚未 user-scope 安装**：只在受控会话以 `claude --plugin-dir ...` 验证（`-p` 也仅作可控测试）。正常启动的 Claude 会话要在启动时加载本插件才会参与标准收发；未加载的普通会话仍可使用 Claude 原生 SendMessage，但不能冒充本插件的标准会话。
 3. **Claude 独立图形入口未做**：DSH 的模型菜单/设置页可管理两边主会话共同的授权；Claude 宿主内没有单独 UI，必要时可从 DSH 设置页授权。
 4. **`resume` / 部分 Claude→Claude 生命周期以自动化测试为准**：没有全部做成与 DSH→Claude 等同的真机证据。创建权限采用用户设置作为默认值/上限与保守映射，不是 Claude 模式与 DSH 权限的完全等价（见 README 权限边界）。
-5. **运行状态含义有限**：DSH 目标用真实 agent 状态；Claude 检查官方 SDK 索引/本插件 daemon 是否持有，外部普通 Claude 会话只有插件心跳时只能确认 live，不能确认 running。跨宿主 `session_task` 先 accepted，完成后靠自动回执。
+5. **运行状态含义有限**：DSH 目标用真实 agent 状态；Claude 检查官方 SDK 索引/本插件 daemon 是否持有，外部普通 Claude 会话只有插件心跳时只能确认 live，不能确认 running。`resume` / `archive` 另查 Claude 活动索引并校验 PID，发现活的外部 owner 就拒绝；检测依赖 Claude Code 当前内部索引，不是跨进程锁，检查与启动间存在极短竞态窗口。
 6. **Claude 工具可见性**：未授权会话由 tool.offer 隐藏，无提示词/工具可见；授权后出现、恢复后首刷、撤销后下一调用拒均有测试/实测。宿主界面里旧工具文字何时消失由 Claude 缓存决定，不能承诺字面即时，也不作为权限边界。
 7. **Claude admin helper** 是本机 Node 子进程 + 本机会话 socket；Claude 进程需要 `node`。它不改用户的全局 Claude 设置；新建会话的 `workspaceTrust` 是对该次 SDK 会话的明确授权参数，其它工具审批仍按所选 `permissionMode` 和 Claude 规则执行。
 
@@ -85,6 +93,7 @@
 - `packages/dsh-session-manager/src/index.js`：DSH 工具、动态可见性、官方适配、跨宿主转发与 Claude admin 调用。
 - `packages/dsh-session-manager/src/access-api.js` + `src/client.js`：用户 access API、模型菜单面板与设置页总览。
 - `packages/dsh-session-manager/lib/access-cli.js`：本机用户授权 CLI。
-- `packages/claude-session-manager/src/register.js`：Claude mods；`helper/rpc.js`：本地 helper；`helper/admin-daemon.js`：WarmQuery 管理者。
+- `packages/claude-session-manager/src/register.js`：Claude mods；`helper/rpc.js`：本地 helper；`helper/admin-daemon.js`：WarmQuery 管理者、占用检测与 release。
+- `packages/claude-session-manager/helper/session-activity.js`：读取 Claude 活动索引，只认同 sessionId 且 PID 仍活的 owner。
 - `bin/claude-sdk-resume.js`：Claude 原生 `/resume` 的可见性入口（仅 resume，临时子进程环境）。
 - `packages/dsh-team-autonomy/src/index.js`：独立 `team_mode`。
