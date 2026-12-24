@@ -68,7 +68,7 @@ async function harness({ waitMs = 1200, callerPermission = 'workspace-write', de
     dir, ledger, ledgerPath, agents: new Map(), sessions: new Map(), titles: new Map(),
     sessionMode: new Map(), sessionPermission: new Map(), archived: new Set(),
     workspaces: [{ id: 'ws-a', title: '工作区甲', path: '/work/a', sessionIds: [] }, { id: 'ws-b', title: '工作区乙', path: '/work/b', sessionIds: [] }],
-    handlers: new Map(), cleanups: [], registry: null, createCalls: 0, nextId: 1,
+    handlers: new Map(), cleanups: [], registry: null, createCalls: 0, forkCalls: [], nextId: 1,
     routes: new Map(),
     sessionController: {}, permissionPresets: {}, agentPresets: {}, workspaceRegistry: {}, sessionQuery: {}, agentsService: {},
     agentLoop: { ownership: { liveAgents: new Set() } },
@@ -167,6 +167,16 @@ async function harness({ waitMs = 1200, callerPermission = 'workspace-write', de
     agent.setSelection(next)
   }
   h.sessionController.rename = async ({ sessionId, title }) => { h.titles.set(String(sessionId), title); return { title } }
+  h.sessionController.fork = async ({ sessionId, atSeq }) => {
+    h.forkCalls.push({ sessionId: String(sessionId), atSeq })
+    const source = h.sessions.get(String(sessionId))
+    if (!source) throw new Error('session/not-found: ' + sessionId)
+    const id = 'fork-' + h.nextId++
+    makeAgent(h, id, { title: h.titles.get(String(sessionId)) || '', cwd: source.header.cwd })
+    const ws = h.workspaces.find(w => w.sessionIds.includes(String(sessionId)))
+    if (ws && !ws.sessionIds.includes(id)) ws.sessionIds.push(id)
+    return { sessionId: id }
+  }
 
   const ctx = {
     agents: h.agentsService,
@@ -836,6 +846,7 @@ test('回执去重+合并：receiptSentAt 已有跳过，同 origin 多条完成
   assert.ok(!text.includes(outs[0].request_id), '已有 receiptSentAt 的请求不应再回执')
   assert.equal(h.a.followups.length, 1)
   for (const out of outs) assert.equal((await h.ledger.getRequest(out.request_id)).status, 'completed')
+  await until(async () => (await h.ledger.getRequest(outs[1].request_id)).receiptSentAt > 0, '合并回执写入 receiptSentAt')
   assert.equal((await h.ledger.getRequest(outs[1].request_id)).receiptSentAt > 0, true)
   assert.equal((await h.ledger.getRequest(outs[0].request_id)).receiptSentAt, 123)
 })
@@ -862,4 +873,42 @@ test('stale live：无真实 Agent 的旧记录不显示 live，孤儿 presence 
   const done = await h.invoke(h.a, 'session_manage', { action: 'delete', to: 'dsh:ghost' })
   assert.equal(done.status, 'completed')
   assert.equal(done.deleted, true)
+})
+
+test('session_manage fork：分叉 DSH 会话、默认标题递增、at_seq 透传、Claude 目标拒绝', async t => {
+  const h = await harness()
+  t.after(() => h.cleanup())
+  await h.ledger.grantByUser('dsh:a', 'manage')
+  await until(() => !!h.tool(h.a, 'session_manage'), '管理工具')
+  const first = await h.invoke(h.a, 'session_manage', { action: 'fork', to: 'dsh:b' })
+  assert.equal(first.status, 'completed')
+  assert.equal(first.from, 'dsh:b')
+  assert.match(first.session_id, /^dsh:fork-/)
+  assert.equal(first.title, '乙目标 (1)')
+  assert.equal(h.forkCalls.length, 1)
+  assert.equal(h.forkCalls[0].sessionId, 'b')
+  assert.equal(h.forkCalls[0].atSeq, undefined)
+  const raw = first.session_id.slice(4)
+  assert.equal(h.titles.get(raw), '乙目标 (1)')
+  assert.ok(h.workspaces.find(w => w.id === 'ws-b').sessionIds.includes(raw))
+
+  const second = await h.invoke(h.a, 'session_manage', { action: 'fork', to: 'dsh:b', at_seq: 7, title: ' 分支丙 ' })
+  assert.equal(second.status, 'completed')
+  assert.equal(second.title, '分支丙')
+  assert.equal(second.at_seq, 7)
+  assert.equal(h.forkCalls[1].atSeq, 7)
+  assert.equal(h.titles.get(second.session_id.slice(4)), '分支丙')
+
+  const third = await h.invoke(h.a, 'session_manage', { action: 'fork', to: 'dsh:b' })
+  assert.equal(third.title, '乙目标 (2)')
+  assert.equal(h.titles.get(third.session_id.slice(4)), '乙目标 (2)')
+
+  const bad = await h.invoke(h.a, 'session_manage', { action: 'fork', to: 'dsh:b', at_seq: -1 })
+  assert.equal(bad.status, 'failed')
+  assert.equal(h.forkCalls.length, 3)
+
+  await publishPresence({ runtime: 'claude', id: 'claude:fork-src', rawId: 'fork-src', title: 'Claude 分支源', cwd: '/work/b', live: true }, process.env)
+  const no = await h.invoke(h.a, 'session_manage', { action: 'fork', to: 'claude:fork-src' })
+  assert.equal(no.status, 'failed')
+  assert.match(no.reason, /只支持 DSH/)
 })

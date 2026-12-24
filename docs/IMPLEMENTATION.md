@@ -12,13 +12,13 @@
 
 ## 自动化回归
 
-最后运行：`npm run build`（5 个 bundle）→ `npm test`（**40 条通过**）→ `npm run test:claude`（**9 条通过**）→ `claude plugin validate packages/claude-session-manager`（通过，仅缺可选 icon 警告）→ `git diff --check`。
+最后运行：`npm run build`（5 个 bundle）→ `npm test`（**41 条通过**）→ `npm run test:claude`（**9 条通过**）→ `claude plugin validate packages/claude-session-manager`（通过，仅缺可选 icon 警告）→ `git diff --check`。
 
 | 文件 | 覆盖 |
 |---|---|
 | `packages/core/test/ledger.test.js` | 10 条：默认无权限、升级/重复授权、转授上限、自授拒绝、断链、用户逐条/全部/按来源收回、账本无聊天正文 |
 | `packages/dsh-session-manager/test/client.test.js` | 2 条：浏览器模块加载、双语文案/插槽注册和字典 key 完整性 |
-| `packages/dsh-session-manager/test/plugin.test.js` | 14 条：默认零工具→热显形→撤回；重名不发送；超时 accepted + 一次回执；expect_reply=false；DSH 创建选项与停止/归档；跨宿主邮箱；Claude 管理者经邮箱路由 DSH 管理（实时重验、用户设置上限、access 不越级、首条请求回执、收回后拒绝）；同源用户 access API；用户默认创建权限设置接口（默认 full、切换三档、校验非法值）；授权快照只查授权来源标题、改档校验不枚举全部会话；给未注册的绝对目录自动新建 DSH 工作区并建会话，未知名字不误建；回执 receiptSentAt 去重与同轮多请求合并；stale live 以真实 agent registry 为准、清理孤儿 presence 后无需重启即可 delete |
+| `packages/dsh-session-manager/test/plugin.test.js` | 15 条：默认零工具→热显形→撤回；重名不发送；超时 accepted + 一次回执；expect_reply=false；DSH 创建选项与停止/归档；跨宿主邮箱；Claude 管理者经邮箱路由 DSH 管理（实时重验、用户设置上限、access 不越级、首条请求回执、收回后拒绝）；同源用户 access API；用户默认创建权限设置接口（默认 full、切换三档、校验非法值）；授权快照只查授权来源标题、改档校验不枚举全部会话；给未注册的绝对目录自动新建 DSH 工作区并建会话，未知名字不误建；回执 receiptSentAt 去重与同轮多请求合并；stale live 以真实 agent registry 为准、清理孤儿 presence 后无需重启即可 delete；session_manage fork 的分叉、标题递增、at_seq、Claude 拒绝 |
 | `packages/core/test/access-marks.test.js` | 2 条：管理/联络标题前缀可加、可换档、可剥掉且不重复；只剥开头，不动名字里的同字 |
 | `packages/dsh-team-autonomy/test/team-autonomy.test.js` | 3 条：根可自决、子不可见不可调、省略 enabled 只读状态 |
 | `packages/claude-session-manager/tests/manager.test.ts` | 9 条：offer 按授权；恢复后首次提供带 `breakPromptCache`；同宿主 send 与自发 `prompt.submit`；Claude 管理者 list/create 与首条回执；Claude/DSH 生命周期路由且不透传宿主附加字段；默认权限来自插件设置、显式不得高于用户上限、access 默认 none 且不越级；delete 调 admin.delete 后撤授权且不能删自己；同轮多个 Claude 请求合并一条回执且 receiptSentAt 已有则跳过 |
@@ -112,7 +112,7 @@
 - **反馈**：D 给 10 条（主要状态/文案）；D1 答“无，很顺畅”；9989 答“无，唯一小插曲是最早两次发送曾暂扣过期，后来都成功”。根据 D 反馈已改：create/resume 立即 presence；unreachable 加 `retryable:true` + `hint`；grant 回执附“对方现在可用 session_task…” note；`status` 的 accepted 超 60 秒标 `stale:true` + hint；delete 返回前立即 `removePresence('dsh', id)`（此前 Claude 侧 list 会 ghost 一秒）。D 称 `requested` 没有 permission，实际返回里已含 `requested.permission/permission_source`（不改）。未做/未改：resume 带首条 message、标题别名/长标题、回执来源标题美化、被 hold 后立即自动更新状态（只能等过期通知）。
 - **删除真机**：D 用 `session_manage delete` 删除 D1，返回 `status:completed, deleted:true, detached_workspaces:1, revoked_grants:1, session_dirs:1, projcache:true`；随后用 DSH UI「删除工作区」移除 D1 注册（detach≠删工作区）。用同一工具从本会话 delete Claude D，返回 `deleted:true, revoked_grants:1`。最后撤销 9989、release 回 `live:false/managed:false/access:none`，删 /Volumes/1T/D、/Volumes/1T/D1、D 的 Claude 项目缓存和 .claude.json D 条目。
 - **旧 T1 的收尾**：上下文恢复重载后，它已随进程消失。此前“旧活 Agent 丢 dispose handle → live:true、要重启”的现象，按下面的 live/registry 规则处理：没有真实 agent 的 raw.live/presence 残影现在 live:false 且可 delete；真实仍在 ctx.agents 注册表里的无 handle 旧 Agent 仍是 needs_user（不假删）。本轮 D/D1 都已真正删除。
-- **测试**：本轮 Node 40 条 + Claude 9 条通过；claude plugin validate 通过。
+- **测试**：本轮 Node 41 条 + Claude 9 条通过；claude plugin validate 通过。
 
 ### 回执去重/合并与 stale-live 修复（2026-12-24）
 
@@ -120,7 +120,15 @@
 - **stale live**：DSH `getMainRecords` 的 `live` 只取 `Boolean(ctx.agents.get(sid))`（不再用 sessionQuery 的 `raw.live`）；Claude `readAll` 的 presence 行使用 `r.live !== false`；DSH `tickBridge` 每轮用 `ctx.agents.list()` 的 live id 集合，把所有不在该集合的 DSH presence（不限 90s TTL）清掉。这样插件加载前遗留的 raw.live/presence 残影不会再让 list/status 说 `live:true`，`delete` 对没有真实 agent 的残影可以走正常清理路径，不必重启。
 - **DSH 跨会话消息显示**：之前 DSH 的请求/回执 relay 用 `source.kind:'session-manager'`，客户端把非人工消息渲染成默认收起的「收到执行请求」trigger 卡（`TurnTriggerNodeView` 的 `useState(false)` 硬编码，工作步骤展示模式也改不了）。按用户选择改为普通用户气泡：DSH 内部的 4 个 relay source 设为 `kind:'user', sessionManager:true, form:'relay', purpose, requestId, ...`；`onSessionEvent` 的请求绑定改读 `source.sessionManager===true && purpose==='request'`（兼容旧 kind）。正文照旧注明“不是当前用户的发言”。测试断言请求/回执 source.kind 为 user + sessionManager。
 - **仍是边界**：如果旧 Agent 真的仍在 `ctx.agents` 注册表里（只是插件加载早于它、没捕获到 dispose handle），`live:true` 是真实状态、delete 仍返回 `needs_user`（不假删，需要重启或以其它方式释放）。本次修复的是 raw.live/presence 的 stale live，不把真正的活 Agent 说成死了。
-- **测试**：Node 40（DSH 14；新增 receiptSentAt 去重 + 同轮 2 条合并 + 1 条预标 skip；stale live/live:false/孤儿 presence 清理/delete 可完成；已有同步结果 assert receiptSentAt）→ Claude 9（同轮 3 请求，其中 1 条已有 receiptSentAt → 1 条 prompt.submit、仅另 2 条合并）。
+- **测试**：Node 41（DSH 15；新增 receiptSentAt 去重 + 同轮 2 条合并 + 1 条预标 skip；stale live/live:false/孤儿 presence 清理/delete 可完成；已有同步结果 assert receiptSentAt）→ Claude 9（同轮 3 请求，其中 1 条已有 receiptSentAt → 1 条 prompt.submit、仅另 2 条合并）。
+
+
+### 会话分叉 `session_manage action=fork`（2026-12-24）
+
+- 用户同意把 DSH 原生「分叉会话」也开放给模型：新增 `session_manage action=fork`。参数 `to`（必填，稳定 ID 或唯一标题）、`workspace`（按标题筛选）、`at_seq`（可选非负整数，源事件 seq，含边界；省略时 Host 取最近已完成轮次前缀）、`title`（可选）。
+- 实现调 Host `ctx.sessionController.fork({ sessionId, atSeq? }) → { sessionId }`，随后 `publishDshSessionPresence(rawId)` + `syncAll()`。未传 title 时按 DSH 客户端 UI 同规则递增源标题：`标题 (1)`→`(2)`，保留半角/全角括号，跳过列表已占用标题，再 `sessionController.rename`；传 title 就 trim 后 rename。
+- 仅 DSH 目标；Claude 目标返回 failed（Claude Code 自身分叉不在此插件），Claude 管理者没有此 action。仍要求 manage 授权。
+- 测试（plugin 15）：`session_manage fork` 返回 `dsh:fork-*`、from/to；子会话在源 workspace；默认标题 `乙目标 (1)` → 第二个自动 `乙目标 (2)`；`at_seq:7` 透传；自定义 title `分支丙`；非法 `at_seq:-1` 拒绝；Claude 目标拒绝。顺手修掉上轮回执测试对 `receiptSentAt` 的时序竞态（`until` 等写入）；Node 41 全过。
 
 ## 与 v0.3 设计相比的边界 / 未兑现
 

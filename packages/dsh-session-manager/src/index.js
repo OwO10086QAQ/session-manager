@@ -1338,6 +1338,56 @@ export function apply(ctx) {
     return { status: 'completed', ...meta }
   }
 
+  function incrementedForkTitle(title) {
+    const ascii = /^(.*?)\((\d+)\)$/u.exec(title)
+    if (ascii?.[1] !== undefined && ascii[2] !== undefined) return ascii[1] + '(' + (BigInt(ascii[2]) + 1n) + ')'
+    const fullWidth = /^(.*?)（(\d+)）$/u.exec(title)
+    if (fullWidth?.[1] !== undefined && fullWidth[2] !== undefined) return fullWidth[1] + '（' + (BigInt(fullWidth[2]) + 1n) + '）'
+    return title + ' (1)'
+  }
+
+  async function manageFork(args) {
+    if (typeof args.to !== 'string' || !args.to.trim()) return fail('缺少 to。')
+    const resolved = await resolveTarget({ to: args.to, workspace: args.workspace })
+    if (!resolved.ok) return resolved.out
+    const target = resolved.record
+    if (target.runtime !== 'dsh') return fail('action=fork 目前只支持 DSH 会话（Claude Code 的分叉入口在 Claude Code 里）。')
+    let atSeq
+    if (args.at_seq !== undefined) {
+      if (!Number.isSafeInteger(args.at_seq) || args.at_seq < 0) return fail('at_seq 必须是非负安全整数。')
+      atSeq = args.at_seq
+    }
+    if (args.title !== undefined && (typeof args.title !== 'string' || !args.title.trim())) return fail('title 必须是非空字符串。')
+    let forked
+    try {
+      forked = await ctx.sessionController.fork({
+        sessionId: target.rawId,
+        ...(atSeq === undefined ? {} : { atSeq }),
+      })
+    } catch (error) { return fail('分叉会话失败：' + errorText(error)) }
+    const rawId = String(forked?.sessionId || '')
+    if (!rawId) return { status: 'failed', reason: '宿主分叉接口没有返回 sessionId。' }
+    const id = sessionKey(rawId)
+    let actualTitle = ''
+    try {
+      let wanted = args.title === undefined ? '' : args.title.trim()
+      if (!wanted && target.title) {
+        const taken = new Set((await getMainRecords()).filter(record => record.runtime === 'dsh' && record.title).map(record => record.title))
+        wanted = incrementedForkTitle(target.title)
+        while (taken.has(wanted)) wanted = incrementedForkTitle(wanted)
+      }
+      if (wanted) {
+        const renamed = await ctx.sessionController.rename({ sessionId: rawId, title: wanted })
+        actualTitle = renamed?.title ?? wanted
+      } else actualTitle = await titleOf(rawId)
+    } catch (error) {
+      return { status: 'failed', reason: '分叉会话已创建，但设置标题失败：' + errorText(error), session_id: id, from: target.id }
+    }
+    await publishDshSessionPresence(rawId)
+    await syncAll()
+    return { status: 'completed', from: target.id, session_id: id, to: id, title: actualTitle || null, ...(atSeq === undefined ? {} : { at_seq: atSeq }) }
+  }
+
   async function manageStop(args) {
     if (typeof args.to !== 'string' || !args.to.trim()) return fail('缺少 to。')
     const resolved = await resolveTarget({ to: args.to, workspace: args.workspace })
@@ -1599,6 +1649,7 @@ export function apply(ctx) {
     const allowedByAction = {
       list: ['action', 'query', 'workspace', 'runtime', 'include_archived'],
       status: ['action', 'to', 'workspace'],
+      fork: ['action', 'to', 'workspace', 'title', 'at_seq'],
       create: ['action', 'runtime', 'workspace', 'title', 'mode', 'permission', 'model', 'provider', 'reasoning_effort', 'message', 'expect_reply', 'access'],
       stop: ['action', 'to', 'workspace'],
       release: ['action', 'to', 'workspace'],
@@ -1617,6 +1668,7 @@ export function apply(ctx) {
     switch (action) {
       case 'list': return await manageList(args, auth)
       case 'status': return await manageStatus(args)
+      case 'fork': return await manageFork(args)
       case 'create': return await manageCreate(args, auth, exec)
       case 'stop': return await manageStop(args)
       case 'release': return await manageRelease(args)
@@ -1658,17 +1710,18 @@ export function apply(ctx) {
 
   const sessionManage = {
     name: 'session_manage',
-    description: '管理已授权给你的主会话（DSH 或已接入的 Claude Code）；一次只做一个 action。list 可按 query/workspace/runtime 查主会话（include_archived 可含归档）；status(to)；create 的 runtime 可为 dsh 或 claude（默认 dsh），一次给 workspace、title、mode、permission、model、provider、reasoning_effort，并可在同一调用里附 message 发首条请求。create 还可选 access=none|contact|manage（默认 none）：会话建好后由你转授，不能高于自己；新建本身不会自动获得工具。create 的默认执行权限与上限由用户的插件设置「管理会话创建的会话的默认权限」决定（默认 full：DSH 完全权限 / Claude bypassPermissions；也可设为工作区可写或只读）；不比较管理者自己的权限。省略 permission 用该设置；显式 permission 可更低或等同上限，超过会 needs_user 并提示用户去设置调整。mode/provider 在 Claude 无同义能力时返回 unsupported。stop/resume/archive/unarchive/delete 已接入两宿主；Claude 的 create 使用 Claude Code 官方后台主会话（cli 来源），新目录会自动创建并接受该目录的 Workspace trust，新会话会出现在普通 /resume；DSH 的 create 给未注册绝对路径会先 mkdir 再建工作区。stop 对 SDK 持有的会话只停当前轮，对上述后台主会话停止该后台进程但保留对话（可 resume），都不碰外部活终端；release 仅对由 Claude 管理进程持有且不忙、没有待办请求的 Claude 会话生效（停止/关闭它并交还，记录、UUID、授权保留，之后终端可 resume），DSH 会话不支持 release；resume 对后台主会话用同一 UUID 恢复，其他情况只在无其他活进程（含普通 Claude 终端的活动索引）时单主恢复；delete 永久删除目标会话（不可恢复）：先停住活动轮次，再释放活 Agent、移出工作区、删会话存储/投影缓存并撤销测试授权；不能删除自己，正在外部终端占用的 Claude 会话会和退。grant(to,level=contact|manage)、revoke(to) 只动自己发出的授权，list_access 可跨宿主。不能改已有会话的设置。',
+    description: '管理已授权给你的主会话（DSH 或已接入的 Claude Code）；一次只做一个 action。list 可按 query/workspace/runtime 查主会话（include_archived 可含归档）；status(to)；fork(to, at_seq?, title?) 分叉一个 DSH 会话：默认切在最近已完成轮次，at_seq 可指定源事件 seq（含边界）；省略 title 时按源标题 (1) 递增；create 的 runtime 可为 dsh 或 claude（默认 dsh），一次给 workspace、title、mode、permission、model、provider、reasoning_effort，并可在同一调用里附 message 发首条请求。create 还可选 access=none|contact|manage（默认 none）：会话建好后由你转授，不能高于自己；新建本身不会自动获得工具。create 的默认执行权限与上限由用户的插件设置「管理会话创建的会话的默认权限」决定（默认 full：DSH 完全权限 / Claude bypassPermissions；也可设为工作区可写或只读）；不比较管理者自己的权限。省略 permission 用该设置；显式 permission 可更低或等同上限，超过会 needs_user 并提示用户去设置调整。mode/provider 在 Claude 无同义能力时返回 unsupported。stop/resume/archive/unarchive/delete 已接入两宿主；Claude 的 create 使用 Claude Code 官方后台主会话（cli 来源），新目录会自动创建并接受该目录的 Workspace trust，新会话会出现在普通 /resume；DSH 的 create 给未注册绝对路径会先 mkdir 再建工作区。stop 对 SDK 持有的会话只停当前轮，对上述后台主会话停止该后台进程但保留对话（可 resume），都不碰外部活终端；release 仅对由 Claude 管理进程持有且不忙、没有待办请求的 Claude 会话生效（停止/关闭它并交还，记录、UUID、授权保留，之后终端可 resume），DSH 会话不支持 release；resume 对后台主会话用同一 UUID 恢复，其他情况只在无其他活进程（含普通 Claude 终端的活动索引）时单主恢复；delete 永久删除目标会话（不可恢复）：先停住活动轮次，再释放活 Agent、移出工作区、删会话存储/投影缓存并撤销测试授权；不能删除自己，正在外部终端占用的 Claude 会话会和退。grant(to,level=contact|manage)、revoke(to) 只动自己发出的授权，list_access 可跨宿主。不能改已有会话的设置。',
     parameters: {
       type: 'object',
       properties: {
-        action: { type: 'string', enum: ['list', 'status', 'create', 'stop', 'release', 'resume', 'archive', 'unarchive', 'delete', 'grant', 'revoke', 'list_access'] },
+        action: { type: 'string', enum: ['list', 'status', 'create', 'fork', 'stop', 'release', 'resume', 'archive', 'unarchive', 'delete', 'grant', 'revoke', 'list_access'] },
         to: { type: 'string', description: '目标主会话的稳定 ID 或唯一标题（大多数 action 必填）。' },
         workspace: { type: 'string', description: '工作区名或路径：按标题匹配目标时作限定；list 时作筛选；create 时指定新会话所在工作区。create DSH 时，给一个已存在但未注册的绝对目录路径会先新建并注册该 DSH 工作区。' },
         query: { type: 'string', description: 'list：按标题、ID 或工作区筛选的子串。' },
         runtime: { type: 'string', description: 'list：dsh、claude 或 all；create：dsh 或 claude（省略用本宿主）。' },
         include_archived: { type: 'boolean', description: 'list：是否也列出已归档会话。' },
-        title: { type: 'string', description: 'create：新会话标题。' },
+        title: { type: 'string', description: 'create/fork：新会话标题；fork 省略时自动按源标题递增（如「标题 (1)」）。' },
+        at_seq: { type: 'integer', minimum: 0, description: 'fork：可选，源会话某个事件的 seq（含边界）。省略时取最近已完成轮次；分叉可含正在进行的轮次（宿主会补 closers）。' },
         mode: { type: 'string', description: 'create：DSH 的 agent preset / 模式 id；Claude 无独立同义 mode。' },
         permission: { type: 'string', description: 'create：执行权限（DSH preset 名或 Claude permissionMode）。省略时使用用户在插件设置中选择的默认创建权限（默认 full：DSH danger-full-access / Claude bypassPermissions；workspace→workspace-write/acceptEdits，readonly→read-only/plan）。显式值可低于或同于这类设置的保守上限，超过会 needs_user；只看该设置上限，不比较管理者自己的权限。' },
         model: { type: 'string', description: 'create：新会话模型。' },
