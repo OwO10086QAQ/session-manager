@@ -16,6 +16,11 @@ const RUNTIMES = ['dsh', 'claude']
 const LEVELS = ['contact', 'manage']
 let host = null
 let localUuidCounter = 0
+let adminRowsCache = []
+let adminRowsAt = 0
+let adminWarningAt = 0
+let adminListError = ''
+const ADMIN_LIST_TTL_MS = 1500
 function basename(p) {
   const s = String(p || '').replace(/[\\/]+$/, '')
   const i = Math.max(s.lastIndexOf('/'), s.lastIndexOf('\\'))
@@ -29,7 +34,7 @@ function randomUUID() {
 async function rpc(method, args = {}) {
   if (!host) throw new Error('Claude host API unavailable')
   const out = await host.processRun(['node', host.pluginRoot + '/helper/rpc.js'], {
-    stdin: JSON.stringify({ method, args }), timeoutMs: 15000,
+    stdin: JSON.stringify({ method, args }), timeoutMs: method.startsWith('admin.') || method === 'relay.manage' ? 70000 : 15000,
   })
   if (out.exitCode !== 0) throw new Error('ledger helper exit ' + out.exitCode + ': ' + String(out.stderr || '').slice(0, 300))
   let answer
@@ -64,6 +69,20 @@ async function claim(runtime, path) {
     discard: () => rpc('mailbox.discard', { workPath: held.workPath }),
     release: () => rpc('mailbox.release', { workPath: held.workPath, originalPath: path }),
   }
+}
+
+async function adminRows(force = false) {
+  const now = Date.now()
+  if (!force && adminRowsAt && now - adminRowsAt < ADMIN_LIST_TTL_MS) return adminRowsCache
+  try {
+    const result = await rpc('admin.list', {})
+    adminRowsCache = Array.isArray(result?.sessions) ? result.sessions : []
+    adminListError = ''
+  } catch (error) {
+    if (now - adminWarningAt > 30000) { adminListError = errorText(error); adminWarningAt = now }
+  }
+  adminRowsAt = now
+  return adminRowsCache
 }
 
 
@@ -114,7 +133,7 @@ function parseRequest(text) {
 }
 
 const taskDescription = '向另一个主会话（DSH 或 Claude Code，可跨工作区）发一条具体请求或告知。to 用稳定 ID 或唯一标题；结果模糊会返回 candidates 且不发送。expect_reply 默认 true：接受后不用轮询、不重发，宿主会在目标完成这一轮后自动给发起会话投递一次可见回执。expect_reply=false 只投递，不等待答复。'
-const manageDescription = '管理已授权给你的主会话（DSH 或 Claude Code）；一次只做一个 action。list 可按 query/workspace/runtime 查主会话；status(to)；create 一次设置工作区、标题、模式、权限、模型、provider、推理等级并可附首条请求；stop 只停当前一轮；resume 恢复没有活进程的会话；archive/unarchive；delete；grant(to,level=contact|manage) 转授不能超过自己且不能给自己；revoke(to) 只动自己发出的授权；list_access。宿主未实现的动作会明确返回 unsupported，不能改已有会话的设置。'
+const manageDescription = '管理已授权给你的主会话（DSH 或 Claude Code）；一次只做一个 action。list/status/grant/revoke/list_access 可跨宿主；create/stop/resume/archive/unarchive 也可对任一宿主执行，路由由宿主插件自动处理。create 省略 runtime 就在当前宿主创建，runtime 可指定 dsh 或 claude；可设 workspace、title、model、reasoning_effort，并可附首条 message。Claude 没有与 DSH 同义的 mode/provider，目标为 Claude 时传了会返回 unsupported；Claude 管理者跨宿主创建 DSH 会话时，无法比较两宿主权限，只允许显式 permission=read-only（省略时若 DSH 默认超出只读边界会 needs_user），Claude 目标则只可由管理者指定 plan，其他请用户开。stop 只停本插件持有或可控的当前轮，不碰外部活终端；resume 只在无活进程时且单主；archive/unarchive 是目标宿主官方可逆归档；delete 本版不支持。grant 不能超过自己且不能给自己；revoke 只动自己发出的授权；不能改已有会话设置。'
 
 const taskSchema = {
   type: 'object',
@@ -135,11 +154,11 @@ const manageSchema = {
     to: { type: 'string', description: '目标主会话的稳定 ID 或唯一标题（大多数 action 必填）。' },
     workspace: { type: 'string', description: '工作区名或目录：按标题匹配目标时限定；list 时筛选；create 时指定新会话所在位置。' },
     query: { type: 'string', description: 'list：按标题、ID 或工作区筛选的子串。' },
-    runtime: { type: 'string', description: 'list/create：dsh 或 claude；其他 runtime 返回 unsupported。' },
+    runtime: { type: 'string', description: 'list/create：dsh 或 claude；create 省略时在当前宿主创建。' },
     include_archived: { type: 'boolean', description: 'list：是否也列出已归档会话。' },
     title: { type: 'string', description: 'create：新会话标题。' },
     mode: { type: 'string', description: 'create：该宿主的模式/agent preset。' },
-    permission: { type: 'string', description: 'create：执行权限 preset；不能高于调用者自己的执行权限。' },
+    permission: { type: 'string', description: 'create：Claude 目标只可指定 plan；跨宿主创建 DSH 目标只可显式给 read-only；省略时用目标宿主默认，超出安全边界会 needs_user。' },
     model: { type: 'string', description: 'create：新会话模型。' },
     provider: { type: 'string', description: 'create：模型 provider（换 provider 时通常需同时给 model）。' },
     reasoning_effort: { type: 'string', description: 'create：推理等级。' },
@@ -158,6 +177,12 @@ const RESERVED = new Set(['tool', 'tool_use_id', 'consent'])
 function onlyKnownFields(args, allowed) {
   for (const key of Object.keys(args || {})) if (!RESERVED.has(key) && !allowed.has(key)) return key
   return null
+}
+
+function withoutHostFields(args) {
+  const out = {}
+  for (const [key, value] of Object.entries(args || {})) if (!RESERVED.has(key)) out[key] = value
+  return out
 }
 
 export function register(on) {
@@ -185,17 +210,34 @@ export function register(on) {
 
   function publicSession(rec, level) {
     return { id: rec.id, title: rec.title || null, cwd: rec.cwd || '', runtime: rec.runtime,
-      workspace: rec.cwd ? basename(rec.cwd) : '', live: true, access: level }
+      workspace: rec.cwd ? basename(rec.cwd) : '', workspace_path: rec.workspacePath || rec.cwd || '',
+      live: rec.live !== false, running: Boolean(rec.running), archived: Boolean(rec.archived),
+      managed_by_plugin: Boolean(rec.managed_by_plugin), access: level }
   }
 
   async function readAll() {
-    const out = []
+    const out = new Map()
     for (const runtime of RUNTIMES) {
       let rows = []
       try { rows = await readPresence(runtime) } catch {}
-      for (const r of rows) out.push({ id: r.id, rawId: r.rawId || rawIdOf(r.id), title: r.title || null, cwd: r.cwd || '', runtime: r.runtime || runtime })
+      for (const r of rows) {
+        if (!r?.id || !isKey(r.id)) continue
+        const cwd = r.cwd || ''
+        out.set(r.id, { id: r.id, rawId: r.rawId || rawIdOf(r.id), title: r.title || null, cwd, runtime: r.runtime || runtime,
+          live: true, running: false, archived: false, managed_by_plugin: false,
+          workspace: cwd ? basename(cwd) : '', workspacePath: cwd })
+      }
     }
-    return out
+    for (const row of await adminRows()) {
+      if (!row?.id || typeof row.id !== 'string' || !row.id.startsWith('claude:')) continue
+      const prior = out.get(row.id)
+      const cwd = row.cwd || prior?.cwd || ''
+      out.set(row.id, { ...prior, ...row, id: row.id, rawId: row.rawId || prior?.rawId || rawIdOf(row.id),
+        title: row.title || prior?.title || null, cwd, runtime: 'claude',
+        live: Boolean(row.live || prior?.live), running: Boolean(row.running || prior?.running), archived: Boolean(row.archived),
+        managed_by_plugin: Boolean(row.managed_by_plugin), workspace: cwd ? basename(cwd) : '', workspacePath: row.workspacePath || cwd })
+    }
+    return [...out.values()]
   }
 
   function workspaceMatches(rec, query) {
@@ -315,7 +357,10 @@ export function register(on) {
       const st = stateFor(sid)
       await publish(sid)
       const level = await ledger.levelOf(sessionKey(sid))
-      if (st.lastLevelSeen !== undefined && st.lastLevelSeen !== level) await invalidateOffers()
+      // Also invalidate on the first tick after session.start: MCP tools may
+      // not be ready when session.start calls invalidate, and the first model
+      // step of a resumed session was observed to check old withheld offers.
+      if (st.lastLevelSeen !== level) await invalidateOffers()
       st.lastLevelSeen = level
       await processMailbox(sid)
       lastTickError = ''
@@ -363,6 +408,8 @@ export function register(on) {
     const rec = target.record
     if (rec.id === auth.key) return fail('不能把 session_task 发给自己；请直接执行。')
     if (!isKey(rec.id)) return fail('目标 ID 无法识别。')
+    if (rec.archived) return { status: 'unreachable', to: rec.id, reason: '目标已归档；归档会话不接新任务。' }
+    if (rec.live === false) return { status: 'unreachable', to: rec.id, reason: '目标当前没有活进程。可以先用 session_manage 的 resume 恢复（保留授权），再发任务。' }
     const expectReply = e.expect_reply !== false
     const requestId = 'req-' + randomUUID()
     let fromTitle = titles.get(auth.sid)
@@ -379,6 +426,105 @@ export function register(on) {
       note: expectReply ? '请求已接受；不用轮询，完成后宿主会自动给本会话投递一次可见回执。' : '请求已接受，不要求答复。' }
   }
 
+  async function createCwdFor(workspace) {
+    if (workspace === undefined) {
+      try { const cwd = await host.cwd(); if (typeof cwd === 'string' && cwd.startsWith('/')) return { ok: true, cwd } } catch {}
+      return { ok: false, out: fail('无法读取当前会话的工作区；请给 workspace 绝对路径。') }
+    }
+    if (typeof workspace !== 'string' || !workspace.trim()) return { ok: false, out: fail('workspace 必须是非空路径或工作区名。') }
+    const value = workspace.trim()
+    if (value.startsWith('/')) return { ok: true, cwd: value }
+    const q = norm(value)
+    const rows = await readAll()
+    const seen = new Set()
+    const matching = rows.filter(r => {
+      if (!r.cwd || seen.has(r.cwd)) return false
+      const hit = [r.cwd, basename(r.cwd), r.workspacePath].some(v => q && norm(v).includes(q))
+      if (hit) seen.add(r.cwd)
+      return hit
+    })
+    if (!matching.length) return { ok: false, out: fail('找不到工作区「' + value + '」；请用已存在目录的绝对路径。') }
+    if (seen.size > 1) return { ok: false, out: { status: 'needs_user', reason: 'workspace 匹配多个目录；请给绝对路径。没有创建会话。', candidates: [...seen].slice(0, 8) } }
+    return { ok: true, cwd: matching[0].cwd }
+  }
+
+  async function manageCreateClaude(e, auth) {
+    if (e.mode !== undefined) return { status: 'unsupported', reason: 'Claude Code 没有与 DSH agent preset 同义的独立模式；没有创建会话。执行权限用 permission（permissionMode）。' }
+    if (e.provider !== undefined) return { status: 'unsupported', reason: 'Claude Code 的会话创建不接收 DSH 式的 provider 参数；没有创建会话。' }
+    if (e.runtime !== undefined && e.runtime !== 'claude') return { status: 'unsupported', reason: 'Claude 管理插件本版只在 Claude 宿主执行 create（省略 runtime 即 Claude）；没有创建 DSH 会话。' }
+    if (e.message !== undefined && (typeof e.message !== 'string' || !e.message.trim())) return fail('message 不能为空字符串。')
+    if (e.expect_reply !== undefined && typeof e.expect_reply !== 'boolean') return fail('expect_reply 必须是 true 或 false。')
+    for (const key of ['title', 'model', 'reasoning_effort']) {
+      if (e[key] !== undefined && (typeof e[key] !== 'string' || !e[key].trim())) return fail(key + ' 必须是非空字符串。')
+    }
+    let permissionMode
+    if (e.permission !== undefined) {
+      if (typeof e.permission !== 'string' || !e.permission.trim()) return fail('permission 必须是非空字符串。')
+      permissionMode = e.permission.trim()
+      if (permissionMode !== 'plan') {
+        return { status: 'needs_user', requested_permission: permissionMode,
+          reason: 'Claude mods 没有取得当前会话执行权限的受支持入口，不能证明 permissionMode「' + permissionMode + '」不越过你（管理者）的权限。只有更受限的 plan 可由管理者直接指定；省略 permission 会用 Claude 默认；其他模式请由用户开新会话。没有创建会话。' }
+      }
+    }
+    const cwdRes = await createCwdFor(e.workspace)
+    if (!cwdRes.ok) return cwdRes.out
+    const payload = { cwd: cwdRes.cwd }
+    if (e.title !== undefined) payload.title = e.title.trim()
+    if (e.model !== undefined) payload.model = e.model.trim()
+    if (e.reasoning_effort !== undefined) payload.effort = e.reasoning_effort.trim()
+    if (permissionMode !== undefined) payload.permissionMode = permissionMode
+    let created
+    try { created = await rpc('admin.create', payload) } catch (err) { return fail('创建 Claude 会话失败：' + errorText(err)) }
+    if (!created || created.status !== 'completed' || !created.session?.id) return created || fail('Claude admin 没有返回新会话。')
+    adminRowsAt = 0
+    const requested = { runtime: 'claude', workspace: cwdRes.cwd }
+    for (const key of ['title', 'permission', 'model', 'reasoning_effort']) if (e[key] !== undefined) requested[key] = e[key]
+    const meta = { session_id: created.session.id, requested,
+      actual: { ...created.actual, runtime: 'claude', cwd: created.actual?.cwd || cwdRes.cwd }, init: created.init || null }
+    if (e.message === undefined) return { status: 'completed', ...meta }
+    const expectReply = e.expect_reply !== false
+    const requestId = 'req-' + randomUUID()
+    let fromTitle = titles.get(auth.sid)
+    if (!fromTitle) { try { fromTitle = basename(await host.cwd()) || 'Claude 会话' } catch { fromTitle = 'Claude 会话' } }
+    await ledger.createRequest({ id: requestId, from: auth.key, fromTitle, to: created.session.id,
+      toTitle: created.session.title || e.title || '（未命名新会话）', expectReply })
+    try {
+      await enqueue('claude', { kind: 'request', requestId, fromId: auth.key, toId: created.session.id,
+        text: requestText(requestId, fromTitle, auth.key, e.message) })
+    } catch (err) {
+      await ledger.updateRequest(requestId, { status: 'failed', finishedAt: Date.now(), reason: '入队失败：' + errorText(err) })
+      return { status: 'failed', ...meta, request_id: requestId, reason: '会话已创建，但首条请求入队失败：' + errorText(err) }
+    }
+    return { status: 'accepted', ...meta, request_id: requestId, to: created.session.id,
+      note: '新 Claude 会话已创建并附上首条请求；不用轮询，完成后宿主会自动投递一次可见回执。' }
+  }
+
+  async function manageOnDsh(e, auth) {
+    let fromCwd = ''
+    try { fromCwd = await host.cwd() } catch {}
+    const fromTitle = titles.get(auth.sid) || basename(fromCwd) || 'Claude 主会话'
+    try {
+      const out = await rpc('relay.manage', { fromId: auth.key, fromTitle, fromCwd, args: withoutHostFields(e) })
+      adminRowsAt = 0
+      return out
+    } catch (err) { return { status: 'failed', reason: '经 DSH 管理失败：' + errorText(err) } }
+  }
+
+  async function manageLifecycle(e, auth) {
+    const action = e.action
+    const target = await resolveTarget(e)
+    if (!target.ok) return target.out
+    const rec = target.record
+    if (rec.runtime === 'dsh') return await manageOnDsh({ ...e, to: rec.id }, auth)
+    if (rec.runtime !== 'claude') return { status: 'unsupported', to: rec.id, reason: '不支持的 runtime。' }
+    try {
+      const out = await rpc('admin.' + action, { sessionId: rec.rawId })
+      adminRowsAt = 0
+      if (out && typeof out === 'object' && !out.to) out.to = rec.id
+      return out
+    } catch (err) { return { status: 'failed', to: rec.id, reason: 'Claude ' + action + ' 失败：' + errorText(err) } }
+  }
+
   async function manageHandler(e) {
     const bad = onlyKnownFields(e, MANAGE_FIELDS)
     if (bad) return fail('未知参数：' + bad)
@@ -386,15 +532,16 @@ export function register(on) {
     if (typeof action !== 'string') return fail('缺少 action。')
     const auth = await authz('manage')
     if (!auth) return fail('当前 Claude 会话没有「管理」授权。')
-    if (action === 'delete') return { status: 'unsupported', reason: 'Claude 侧尚未接入官方删除会话入口；本插件不删除会话文件、索引或日志。' }
+    if (action === 'delete') return { status: 'unsupported', reason: 'Claude SDK 的 deleteSession 是不可逆删除，必须先取得本机用户明确确认；本版未接入。没有删除会话文件、索引或日志。归档是可逆动作。' }
     if (action === 'list') {
       let rows = await readAll()
       if (e.runtime !== undefined) {
         if (e.runtime !== 'dsh' && e.runtime !== 'claude') return { status: 'unsupported', reason: 'runtime 只能是 dsh 或 claude。' }
         rows = rows.filter(r => r.runtime === e.runtime)
       }
+      if (e.include_archived !== true) rows = rows.filter(r => !r.archived)
       if (e.workspace !== undefined) rows = rows.filter(r => workspaceMatches(r, e.workspace))
-      if (e.query !== undefined) { const q = norm(e.query); rows = rows.filter(r => [r.id, r.title, r.cwd, r.runtime].some(v => norm(v).includes(q))) }
+      if (e.query !== undefined) { const q = norm(e.query); rows = rows.filter(r => [r.id, r.title, r.cwd, r.workspacePath, r.runtime].some(v => norm(v).includes(q))) }
       const levels = await ledger.levels()
       const sessions = rows.slice(0, 50).map(r => publicSession(r, levels.get(r.id) || 'none'))
       return { status: 'completed', your_access: auth.level, sessions, total: rows.length, ...(rows.length > 50 ? { truncated: true } : {}) }
@@ -429,9 +576,11 @@ export function register(on) {
         return { status: 'completed', to: rec.id, revoked: out.revoked }
       } catch (err) { return fail(errorText(err)) }
     }
-    if (['create', 'stop', 'resume', 'archive', 'unarchive'].includes(action)) {
-      return { status: 'unsupported', reason: 'Claude 侧这一版只接入了跨会话发请求与共同的 list/status/授权账本；' + action + ' 尚未接入官方接口，没有执行任何操作。' }
+    if (action === 'create') {
+      if (e.runtime === 'dsh') return await manageOnDsh(e, auth)
+      return await manageCreateClaude(e, auth)
     }
+    if (['stop', 'resume', 'archive', 'unarchive'].includes(action)) return await manageLifecycle(e, auth)
     return fail('未知 action。')
   }
 
@@ -453,6 +602,9 @@ export function register(on) {
         await $.tool.register({ name: MANAGE, description: manageDescription, inputSchema: manageSchema, isDeferred: false })
       }
     } catch (err) { lastTickError = errorText(err) }
+    // A resumed session may reuse the previously sent tool list. Ask the engine
+    // to re-evaluate offers from the ledger before its first model step.
+    try { await invalidateOffers() } catch {}
     try {
       const sid = await $.session.id()
       lastId = sid
@@ -478,7 +630,10 @@ export function register(on) {
         if (e.for === 'list') {
           const previous = st.offered.get(leaf)
           st.offered.set(leaf, offered)
-          if (previous !== undefined && previous !== offered) return { isOffered: offered, breakPromptCache: true }
+          // The first evaluation in this process can differ from a list persisted
+          // in an earlier CLI process (resume after grant or revoke). The outer
+          // result must carry breakPromptCache or the change waits for compaction.
+          if (previous === undefined || previous !== offered) return { isOffered: offered, breakPromptCache: true }
         }
       }
     } catch {}

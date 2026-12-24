@@ -1,7 +1,11 @@
 import { randomUUID } from 'node:crypto'
 import { basename } from 'node:path'
+import { execFile } from 'node:child_process'
+import { stat } from 'node:fs/promises'
+import { fileURLToPath } from 'node:url'
 import { Ledger, defaultLedgerPath } from '../../core/src/ledger.js'
 import { enqueue, listEnvelopes, claim, readPresence, publishPresence, removePresence } from '../../core/src/mailbox.js'
+import { attachAccessRoutes } from './access-api.js'
 
 export const name = 'dsh-session-manager'
 export const inject = [
@@ -17,6 +21,8 @@ const TASK_NAMES = ['session_task']
 const MANAGE_NAMES = ['session_task', 'session_manage']
 const MAX_REPLY = 12000
 const DEFAULT_WAIT_MS = 120000
+const CLAUDE_HELPER = fileURLToPath(new URL('../../claude-session-manager/helper/rpc.js', import.meta.url))
+const CLAUDE_PERMISSION_MODES = ['default', 'acceptEdits', 'bypassPermissions', 'plan', 'dontAsk', 'auto']
 
 function fail(reason) {
   return { status: 'failed', reason }
@@ -25,6 +31,34 @@ function fail(reason) {
 function errorText(error) {
   const text = String(error?.message ?? error ?? '未知错误')
   return text.length > 400 ? text.slice(0, 400) + '…' : text
+}
+
+function callClaudeHelper(method, args = {}) {
+  return new Promise((resolve, reject) => {
+    const child = execFile(process.execPath, [CLAUDE_HELPER], {
+      timeout: 70000, maxBuffer: 8 * 1024 * 1024, encoding: 'utf8',
+    }, (error, stdout, stderr) => {
+      if (error) {
+        const wrapped = new Error('Claude helper 失败：' + errorText(error) + (stderr ? ' ' + String(stderr).trim().slice(0, 300) : ''))
+        if (error.code) wrapped.code = error.code
+        reject(wrapped)
+        return
+      }
+      let answer
+      try { answer = JSON.parse(String(stdout).trim()) } catch {
+        reject(new Error('Claude helper 返回了无法解析的内容。'))
+        return
+      }
+      if (!answer || !answer.ok) {
+        const refused = new Error(answer?.error?.message || 'Claude helper 调用失败。')
+        if (answer?.error?.code) refused.code = answer.error.code
+        reject(refused)
+        return
+      }
+      resolve(answer.value)
+    })
+    child.stdin.end(JSON.stringify({ method, args }))
+  })
 }
 
 function asText(value) {
@@ -100,8 +134,11 @@ function publicSession(record, access) {
   return {
     id: record.id,
     title: record.title || '（未命名）',
+    cwd: record.cwd || record.workspacePath || '',
     runtime: record.runtime || 'dsh',
     workspace: record.workspace || '',
+    workspace_path: record.workspacePath || record.cwd || '',
+    managed_by_plugin: Boolean(record.managed_by_plugin),
     live: record.live,
     running: record.running,
     archived: record.archived,
@@ -140,6 +177,28 @@ export function apply(ctx) {
         else ctx.logger.warn(message, error)
       }
     } catch {}
+  }
+
+  let claudeRowsCache = []
+  let claudeRowsAt = 0
+  let claudeWarningAt = 0
+
+  async function claudeAdminRows(force = false) {
+    if (process.env.DSH_SESSION_MANAGER_DISABLE_CLAUDE === '1') return []
+    const now = Date.now()
+    if (!force && now - claudeRowsAt < 1500) return claudeRowsCache
+    try {
+      const result = await callClaudeHelper('admin.list', {})
+      claudeRowsCache = Array.isArray(result?.sessions) ? result.sessions : []
+      claudeRowsAt = now
+      return claudeRowsCache
+    } catch (error) {
+      if (now - claudeWarningAt > 30000) {
+        logWarn('session-manager: 读取 Claude 会话列表失败，继续使用已知记录', error)
+        claudeWarningAt = now
+      }
+      return claudeRowsCache
+    }
   }
 
   async function titleOf(rawId) {
@@ -185,16 +244,16 @@ export function apply(ctx) {
         archived: archived.has(sid),
       })
     }
-    // Claude Code publishes one fresh presence file per live main session.
-    // These are discoverable but only have the capabilities the Claude mods
-    // host actually implements; in particular DSH cannot stop or resume them.
+    // Claude has two complementary sources: the SDK daemon's official session
+    // index (including saved and archived sessions) and fresh presence files
+    // from a user's normal interactive Claude process. Merge them by stable id.
+    const claudeById = new Map()
     try {
       const presences = await readPresence('claude', { env: process.env })
       for (const presence of presences) {
         if (!presence?.id || !String(presence.id).startsWith('claude:')) continue
-        if (records.some(record => record.id === presence.id)) continue
         const cwd = presence.cwd || ''
-        records.push({
+        claudeById.set(String(presence.id), {
           rawId: String(presence.rawId || presence.id.slice(7)),
           id: String(presence.id),
           title: presence.title || '',
@@ -206,11 +265,35 @@ export function apply(ctx) {
           live: true,
           running: false,
           archived: false,
+          managed_by_plugin: false,
         })
       }
     } catch (error) {
       logWarn('session-manager: 读取 Claude presence 失败', error)
     }
+    for (const row of await claudeAdminRows()) {
+      if (!row?.id || !String(row.id).startsWith('claude:')) continue
+      const id = String(row.id)
+      const prior = claudeById.get(id)
+      const cwd = row.cwd || prior?.cwd || ''
+      claudeById.set(id, {
+        ...prior,
+        ...row,
+        rawId: String(row.rawId || prior?.rawId || id.slice(7)),
+        id,
+        title: row.title || prior?.title || '',
+        cwd,
+        runtime: 'claude',
+        workspaceId: '',
+        workspace: row.workspace || (cwd ? basename(cwd) : ''),
+        workspacePath: row.workspacePath || cwd,
+        live: Boolean(row.live || prior?.live),
+        running: Boolean(row.running || prior?.running),
+        archived: Boolean(row.archived),
+        managed_by_plugin: Boolean(row.managed_by_plugin),
+      })
+    }
+    records.push(...claudeById.values())
     return records
   }
 
@@ -359,8 +442,8 @@ export function apply(ctx) {
     })
   }
 
-  async function deliverRequest({ agent, target, message, expectReply, signal }) {
-    const actorKey = sessionKey(agent.session.id)
+  async function deliverRequest({ agent, target, message, expectReply, signal, actorKey: actorKeyOverride, fromTitle: fromTitleOverride, acceptImmediately = false }) {
+    const actorKey = actorKeyOverride || sessionKey(agent.session.id)
     const currentLevel = await ledger.levelOf(actorKey)
     if (currentLevel !== 'contact' && currentLevel !== 'manage') {
       return fail('当前会话没有「联络」或「管理」授权，未发送。')
@@ -370,7 +453,7 @@ export function apply(ctx) {
     if (target.runtime !== 'claude' && (!targetAgent || !isMainAgent(targetAgent))) {
       return { status: 'unreachable', reason: '目标当前没有活进程，未发送。', to: target.id }
     }
-    const fromTitle = (await titleOf(agent.session.id)) || '（未命名发起会话）'
+    const fromTitle = fromTitleOverride || (await titleOf(agent.session.id)) || '（未命名发起会话）'
     const requestId = 'req-' + randomUUID()
     await ledger.createRequest({
       id: requestId,
@@ -413,6 +496,10 @@ export function apply(ctx) {
     } catch (error) {
       await ledger.updateRequest(requestId, { status: 'failed', finishedAt: Date.now(), reason: '投递失败：' + errorText(error) })
       return fail('投递失败：' + errorText(error))
+    }
+    if (acceptImmediately && expectReply) {
+      await ledger.updateRequest(requestId, { status: 'accepted' }, { ifStatusIn: ['queued'] })
+      return { status: 'accepted', request_id: requestId, to: target.id, note: '请求已交给目标继续处理；不用轮询，完成后宿主会通过回执回到发起会话。' }
     }
     if (!expectReply) {
       await ledger.updateRequest(requestId, { status: 'delivered', finishedAt: Date.now() })
@@ -550,6 +637,29 @@ export function apply(ctx) {
   let bridgeBusy = false
   const publishedDsh = new Set()
 
+  async function handleRemoteManagerAction(env) {
+    if (typeof env.callId !== 'string' || !String(env.fromId || '').startsWith('claude:')) {
+      return fail('跨宿主管理请求缺少有效的发起会话或调用 ID。')
+    }
+    if (await ledger.levelOf(env.fromId) !== 'manage') {
+      return { status: 'failed', reason: '发起会话已没有有效的「管理」授权；未执行这个跨宿主管理请求。' }
+    }
+    if (!isPlainObject(env.args) || typeof env.args.action !== 'string') return fail('跨宿主管理请求的参数无效。')
+    const action = env.args.action
+    if (action === 'create') {
+      const wanted = env.args.runtime === undefined ? 'dsh' : String(env.args.runtime).toLowerCase()
+      if (wanted !== 'dsh') return { status: 'unsupported', reason: 'Claude 管理者请 DSH 宿主创建的 runtime 必须是 dsh；没有执行。' }
+    }
+    if (['stop', 'resume', 'archive', 'unarchive'].includes(action)) {
+      const probe = await resolveTarget({ to: env.args.to, workspace: env.args.workspace })
+      if (!probe.ok) return probe.out
+      if (probe.record.runtime !== 'dsh') return { status: 'unsupported', to: probe.record.id, reason: '这个跨宿主请求只能让 DSH 管理 DSH 会话；Claude 会话仍由 Claude 管理插件操作。' }
+    }
+    let fromTitle = typeof env.fromTitle === 'string' ? env.fromTitle : ''
+    try { fromTitle = (await getMainRecords()).find(record => record.id === env.fromId)?.title || fromTitle } catch {}
+    return await manageHandler(env.args, { remote: { fromId: env.fromId, fromCwd: typeof env.fromCwd === 'string' ? env.fromCwd : '', fromTitle: fromTitle || 'Claude 主会话' } })
+  }
+
   // Background transport glue. It never creates a model turn: it only writes
   // this host's presence and drains envelopes addressed to live DSH sessions.
   async function drainDshMailbox() {
@@ -557,6 +667,27 @@ export function apply(ctx) {
     try { items = await listEnvelopes('dsh', process.env) } catch { return }
     for (const item of items) {
       const env = item.envelope
+      if (env && env.kind === 'manager_action') {
+        const hold = await claim('dsh', item.path)
+        if (!hold) continue
+        let result
+        try {
+          if (!Number.isFinite(env.expiresAt) || Date.now() <= env.expiresAt) {
+            if (Number.isFinite(env.expiresAt) && Date.now() > env.expiresAt) result = { status: 'failed', reason: '跨宿主管理请求已过期，未执行。' }
+            else result = await handleRemoteManagerAction(env)
+          } else result = { status: 'failed', reason: '跨宿主管理请求已过期，未执行。' }
+        } catch (error) { result = fail('DSH 处理跨宿主管理请求失败：' + errorText(error)) }
+        try {
+          if (typeof env.callId === 'string' && String(env.fromId || '').startsWith('claude:')) {
+            await enqueue('claude', { kind: 'manager_result', callId: env.callId, toId: env.fromId, result }, process.env)
+          }
+          await hold.discard()
+        } catch (error) {
+          try { await hold.release() } catch {}
+          logWarn('session-manager: 回传跨宿主管理结果失败 ' + String(env.callId || ''), error)
+        }
+        continue
+      }
       if (!env || (env.kind !== 'request' && env.kind !== 'receipt')) continue
       if (env.kind === 'request' && !String(env.toId || '').startsWith('dsh:')) continue
       if (env.kind === 'receipt' && !String(env.toId || '').startsWith('dsh:')) continue
@@ -632,15 +763,19 @@ export function apply(ctx) {
 
   async function authorized(exec, minimum) {
     const agent = exec?.agent
-    if (!agent || !agent.session?.id) return { error: fail('没有可识别的调用会话。') }
-    if (!isMainAgent(agent)) return { error: fail('只有主会话可以使用会话管理；子 Agent 不继承此授权。') }
-    const actorKey = sessionKey(agent.session.id)
+    const remote = !agent && exec?.remote?.fromId ? exec.remote : null
+    if (!agent || !agent.session?.id) {
+      if (!remote) return { error: fail('没有可识别的调用会话。') }
+      if (!String(remote.fromId).startsWith('claude:')) return { error: fail('只有 Claude 或 DSH 的主会话可以使用会话管理。') }
+    }
+    if (agent && !isMainAgent(agent)) return { error: fail('只有主会话可以使用会话管理；子 Agent 不继承此授权。') }
+    const actorKey = agent ? sessionKey(agent.session.id) : String(remote.fromId)
     const level = await ledger.levelOf(actorKey)
     const ok = minimum === 'manage' ? level === 'manage' : (level === 'contact' || level === 'manage')
     if (!ok) {
       return { error: fail('当前会话没有' + (minimum === 'manage' ? '「管理」' : '「联络」或「管理」') + '授权。需要用户授权，或由有效管理会话转授。') }
     }
-    return { agent, actorKey, level }
+    return { agent: agent || null, actorKey, level, ...(remote ? { remote } : {}) }
   }
 
   async function taskHandler(args, exec) {
@@ -658,6 +793,7 @@ export function apply(ctx) {
     const target = resolved.record
     if (target.id === auth.actorKey) return fail('不能把 session_task 发给自己；请直接执行。')
     if (target.archived) return { status: 'unreachable', reason: '目标已归档；归档会话不接新任务。', to: target.id }
+    if (!target.live) return { status: 'unreachable', to: target.id, reason: '目标当前没有活进程。可以先用 session_manage 的 resume 恢复（保留授权），再发任务。' }
     if (target.runtime !== 'claude' && (!ctx.agents.get(target.rawId) || !isMainAgent(ctx.agents.get(target.rawId)))) {
       return { status: 'unreachable', to: target.id, reason: '目标当前没有活进程。可以先用 session_manage 的 resume 恢复（保留授权），再发任务。' }
     }
@@ -675,7 +811,7 @@ export function apply(ctx) {
     if (args.workspace !== undefined) records = records.filter(record => workspaceMatches(record, args.workspace))
     if (args.query !== undefined) {
       const q = norm(args.query)
-      records = records.filter(record => [record.id, record.title, record.workspace, record.cwd].some(value => norm(value).includes(q)))
+      records = records.filter(record => [record.id, record.title, record.workspace, record.workspacePath, record.cwd].some(value => norm(value).includes(q)))
     }
     const levels = await ledger.levels()
     const total = records.length
@@ -703,16 +839,100 @@ export function apply(ctx) {
     }
   }
 
+  async function resolveClaudeCreateCwd(workspaceArg, agent) {
+    if (workspaceArg !== undefined && workspaceArg.trim().startsWith('/')) {
+      const cwd = workspaceArg.trim()
+      try {
+        if (!(await stat(cwd)).isDirectory()) return { ok: false, out: fail('workspace 不是目录：' + cwd) }
+      } catch { return { ok: false, out: fail('workspace 目录不存在：' + cwd) } }
+      return { ok: true, cwd, workspaceTitle: basename(cwd), workspaceId: '' }
+    }
+    const resolved = await resolveWorkspaceForCreate(workspaceArg, agent)
+    if (!resolved.ok) return resolved
+    return {
+      ok: true, cwd: resolved.workspace.path,
+      workspaceTitle: resolved.workspace.title || basename(resolved.workspace.path),
+      workspaceId: String(resolved.workspace.id),
+    }
+  }
+
+  function claudePermissionAllowedFromDsh(callerSpec, requested) {
+    if (requested === 'plan') return true
+    if (requested === 'bypassPermissions') return callerSpec?.sandbox === 'danger-full-access' && callerSpec?.approval === 'never'
+    return false
+  }
+
+  async function manageCreateClaude(args, auth, exec) {
+    if (args.mode !== undefined) {
+      return { status: 'unsupported', reason: 'Claude Code 没有与 DSH agent preset 同义的独立模式；没有创建会话。执行权限请用 permission 传 Claude permissionMode。' }
+    }
+    if (args.provider !== undefined) {
+      return { status: 'unsupported', reason: 'Claude Code 的会话创建不接收 DSH 式的 provider 参数；没有创建会话。' }
+    }
+    const cwdRes = await resolveClaudeCreateCwd(args.workspace, auth.agent)
+    if (!cwdRes.ok) return cwdRes.out
+    if (args.permission !== undefined) {
+      const mode = args.permission.trim()
+      if (!CLAUDE_PERMISSION_MODES.includes(mode)) {
+        return { status: 'unsupported', reason: 'Claude 没有这个 permissionMode：' + mode + '。可选：' + CLAUDE_PERMISSION_MODES.join(', ') + '。没有创建会话。' }
+      }
+      const callerName = ctx.permissionPresets.current(auth.agent.session)
+      let callerSpec
+      try { callerSpec = ctx.permissionPresets.resolve(callerName) } catch {
+        return { status: 'needs_user', reason: '无法确定当前 DSH 会话的执行权限边界，不能证明新建 Claude 会话的 permissionMode 不越权；未创建。' }
+      }
+      if (!claudePermissionAllowedFromDsh(callerSpec, mode)) {
+        return { status: 'needs_user', reason: 'Claude permissionMode「' + mode + '」与本机 DSH 当前执行权限「' + callerName + '」的审批语义不能可靠比较；不能借新建会话来绕过当前权限。可以省略 permission 使用 Claude 默认，或由用户创建该会话。' , requested_permission: mode, caller_permission: callerName }
+      }
+    }
+    const payload = { cwd: cwdRes.cwd }
+    if (args.title !== undefined) payload.title = args.title.trim()
+    if (args.model !== undefined) payload.model = args.model.trim()
+    if (args.reasoning_effort !== undefined) payload.effort = args.reasoning_effort.trim()
+    if (args.permission !== undefined) payload.permissionMode = args.permission.trim()
+    let created
+    try { created = await callClaudeHelper('admin.create', payload) } catch (error) {
+      return { status: 'failed', reason: '创建 Claude 会话失败：' + errorText(error) }
+    }
+    if (created?.status !== 'completed' || !created.session?.id) return created || fail('Claude admin 没有返回新会话。')
+    claudeRowsAt = 0
+    const requested = { runtime: 'claude', workspace: cwdRes.cwd }
+    for (const field of ['title', 'permission', 'model', 'reasoning_effort']) {
+      if (args[field] !== undefined) requested[field] = args[field]
+    }
+    const actual = { ...created.actual, runtime: 'claude', cwd: created.actual?.cwd || cwdRes.cwd }
+    const meta = { session_id: created.session.id, requested, actual, init: created.init || null }
+    if (args.message !== undefined) {
+      const target = {
+        ...created.session, rawId: created.session.rawId || created.session.id.slice(7), id: created.session.id,
+        title: created.session.title || args.title || '', cwd: cwdRes.cwd, runtime: 'claude',
+        workspace: cwdRes.workspaceTitle, workspacePath: cwdRes.cwd, live: true, running: false, archived: false,
+      }
+      const outcome = await deliverRequest({ agent: auth.agent, target, message: args.message, expectReply: args.expect_reply !== false, signal: exec.signal })
+      await syncAll()
+      return { ...meta, ...outcome }
+    }
+    await syncAll()
+    return { status: 'completed', ...meta }
+  }
+
   async function manageCreate(args, auth, exec) {
-    if (args.runtime !== undefined && String(args.runtime).toLowerCase() !== 'dsh') {
-      return { status: 'unsupported', reason: '当前 profile 只接入 DSH；尚未安装 runtime ' + String(args.runtime) + ' 的适配器。' }
+    const wantedRuntime = args.runtime === undefined ? 'dsh' : String(args.runtime).toLowerCase()
+    if (wantedRuntime !== 'dsh' && wantedRuntime !== 'claude') {
+      return { status: 'unsupported', reason: 'runtime 只能是 dsh 或 claude，没有创建会话。' }
+    }
+    if (auth.remote && wantedRuntime !== 'dsh') {
+      return { status: 'unsupported', reason: 'Claude 管理者请 DSH 宿主创建的 runtime 必须是 dsh；没有创建会话。' }
     }
     for (const field of ['title', 'mode', 'permission', 'model', 'provider', 'reasoning_effort', 'message', 'workspace']) {
       if (args[field] !== undefined && typeof args[field] !== 'string') return fail(field + ' 必须是字符串。')
     }
     if (args.expect_reply !== undefined && typeof args.expect_reply !== 'boolean') return fail('expect_reply 必须是 true 或 false。')
     if (args.message !== undefined && !args.message.trim()) return fail('message 不能为空字符串。')
-    const wsRes = await resolveWorkspaceForCreate(args.workspace, auth.agent)
+    if (wantedRuntime === 'claude') return await manageCreateClaude(args, auth, exec)
+    const wsRes = await resolveWorkspaceForCreate(args.workspace, auth.remote
+      ? { session: { id: '', header: { cwd: auth.remote.fromCwd || '' } } }
+      : auth.agent)
     if (!wsRes.ok) return wsRes.out
     const workspace = wsRes.workspace
 
@@ -733,20 +953,31 @@ export function apply(ctx) {
     if (!names.includes(requestedPermission)) {
       return fail('没有这个执行权限 preset：' + requestedPermission + '。可选：' + names.join(', '))
     }
-    const callerPermission = ctx.permissionPresets.current(auth.agent.session)
-    let callerSpec
-    try { callerSpec = ctx.permissionPresets.resolve(callerPermission) } catch {
-      return { status: 'needs_user', reason: '无法确定当前会话的执行权限边界（当前值 ' + callerPermission + '），不能安全创建新会话。' }
+    let callerPermission
+      let callerSpec
+    if (auth.remote) {
+      // Claude mods do not expose its current permission mode. Never compare
+      // incomparable host permissions: only the narrow DSH read-only + ask
+      // boundary is provably safe for a manager on the other host.
+      callerPermission = '只读 + 需审批（跨宿主最低边界）'
+      callerSpec = { sandbox: 'read-only', approval: 'ask' }
+    } else {
+      callerPermission = ctx.permissionPresets.current(auth.agent.session)
+      try { callerSpec = ctx.permissionPresets.resolve(callerPermission) } catch {
+        return { status: 'needs_user', reason: '无法确定当前会话的执行权限边界（当前值 ' + callerPermission + '），不能安全创建新会话。' }
+      }
     }
     let requestedSpec
     try { requestedSpec = ctx.permissionPresets.resolve(requestedPermission) } catch (error) {
       return { status: 'needs_user', reason: '无法解析执行权限 ' + requestedPermission + '：' + errorText(error) }
     }
     if (!permissionWithin(callerSpec, requestedSpec)) {
+      const remoteReason = 'Claude 管理者跨宿主创建 DSH 会话时，只允许与 DSH「只读 + 需审批」等价或更受限的执行权限（例如 permission=read-only）；无法从 Claude 的权限模式证明更高权限不越级。'
+        + (args.permission === undefined ? ' 这次没有指定 permission，DSH 默认值 ' + requestedPermission + ' 超出该边界；请显式降低 permission，或由用户在本机创建会话。' : ' 请求的 preset ' + requestedPermission + ' 超出该边界。')
       return {
         status: 'needs_user',
-        reason: '请求的执行权限（' + requestedPermission + '）高于当前会话自己的执行权限（' + callerPermission + '）；不能借新建会话提权。可以先降低 permission，或由用户调整后重试。',
-        caller_permission: callerPermission, requested_permission: requestedPermission,
+        reason: auth.remote ? remoteReason : '请求的执行权限（' + requestedPermission + '）高于当前会话自己的执行权限（' + callerPermission + '）；不能借新建会话提权。可以先降低 permission，或由用户调整后重试。',
+        ...(auth.remote ? { remote_permission_boundary: 'read-only + ask' } : { caller_permission: callerPermission }), requested_permission: requestedPermission,
       }
     }
 
@@ -830,7 +1061,10 @@ export function apply(ctx) {
         workspace: workspace.title || basename(workspace.path), workspaceId: String(workspace.id),
         workspacePath: workspace.path, live: true, running: false, archived: false,
       }
-      const outcome = await deliverRequest({ agent: auth.agent, target: record, message: args.message, expectReply: args.expect_reply !== false, signal: exec.signal })
+      const outcome = auth.remote
+        ? await deliverRequest({ agent: null, target: record, message: args.message, expectReply: args.expect_reply !== false,
+            actorKey: auth.actorKey, fromTitle: auth.remote.fromTitle, acceptImmediately: true })
+        : await deliverRequest({ agent: auth.agent, target: record, message: args.message, expectReply: args.expect_reply !== false, signal: exec.signal })
       if (outcome.status === 'completed') {
         const refreshed = await titleOf(rawId)
         if (refreshed) { actual.title = refreshed; meta.actual = actual }
@@ -848,7 +1082,21 @@ export function apply(ctx) {
     if (!resolved.ok) return resolved.out
     const target = resolved.record
     if (target.runtime === 'claude') {
-      return { status: 'unsupported', to: target.id, reason: 'DSH 侧尚未接入停止 Claude Code 会话当前轮的受支持接口；没有执行任何操作。' }
+      let outcome
+      try { outcome = await callClaudeHelper('admin.stop', { sessionId: target.rawId }); claudeRowsAt = 0 } catch (error) {
+        return fail('停止 Claude 会话失败：' + errorText(error))
+      }
+      outcome = { ...outcome, to: target.id }
+      if (outcome.status === 'completed' && outcome.stopped) {
+        const deadline = Date.now() + 4000
+        while (Date.now() < deadline) {
+          const pending = (await ledger.listRequests()).filter(request => request.to === target.id && ACTIVE_REQUEST.has(request.status))
+          if (!pending.length) break
+          await new Promise(resolve => setTimeout(resolve, 150))
+        }
+      }
+      await syncAll()
+      return outcome
     }
     const targetAgent = ctx.agents.get(target.rawId)
     if (!targetAgent) return { status: 'completed', to: target.id, stopped: false, reason: '目标当前没有活进程。' }
@@ -882,7 +1130,12 @@ export function apply(ctx) {
     if (!resolved.ok) return resolved.out
     const target = resolved.record
     if (target.runtime === 'claude') {
-      return { status: 'unsupported', to: target.id, reason: 'DSH 侧尚未接入恢复 Claude Code 会话的接口；没有执行任何操作。' }
+      try {
+        const outcome = await callClaudeHelper('admin.resume', { sessionId: target.rawId })
+        claudeRowsAt = 0
+        await syncAll()
+        return outcome
+      } catch (error) { return fail('恢复 Claude 会话失败：' + errorText(error)) }
     }
     if (target.archived) return { status: 'needs_user', to: target.id, reason: '目标已归档；请先 session_manage action=unarchive，再 resume。' }
     if (ctx.agents.get(target.rawId) || target.live) return { status: 'failed', to: target.id, reason: '该会话已有活进程（可能有人正在用），不能重复恢复。' }
@@ -905,7 +1158,12 @@ export function apply(ctx) {
     if (!resolved.ok) return resolved.out
     const target = resolved.record
     if (target.runtime === 'claude') {
-      return { status: 'unsupported', to: target.id, reason: 'DSH 侧尚未接入 Claude Code 的归档接口；没有执行任何操作。' }
+      try {
+        const outcome = await callClaudeHelper(unarchive ? 'admin.unarchive' : 'admin.archive', { sessionId: target.rawId })
+        claudeRowsAt = 0
+        await syncAll()
+        return outcome
+      } catch (error) { return fail((unarchive ? '取消归档' : '归档') + ' Claude 会话失败：' + errorText(error)) }
     }
     if (unarchive) {
       if (!target.archived) return { status: 'completed', to: target.id, archived: false, note: '目标本来没有归档。' }
@@ -999,7 +1257,7 @@ export function apply(ctx) {
     if (extra.length) return fail('action ' + action + ' 不接受的字段：' + extra.join(', '))
     if (args.workspace !== undefined && typeof args.workspace !== 'string') return fail('workspace 必须是工作区名或路径字符串。')
     if (args.action === 'delete') {
-      return { status: 'unsupported', reason: '当前 DSH 宿主没有已确认的官方删除会话接口；本插件不删除会话文件、索引或日志。归档是另一个可逆动作。' }
+      return { status: 'unsupported', reason: '本版未接入 delete：DSH 没有已确认的官方删除入口，Claude SDK 虽有 deleteSession 但不可逆且必须先取得本机用户确认。没有删除任何会话文件、索引或日志；归档是另一个可逆动作。' }
     }
     switch (action) {
       case 'list': return await manageList(args, auth)
@@ -1043,7 +1301,7 @@ export function apply(ctx) {
 
   const sessionManage = {
     name: 'session_manage',
-    description: '管理已授权给你的主会话（DSH 或已接入的 Claude Code）；一次只做一个 action。list 可按 query/workspace/runtime 查主会话（include_archived 可含归档）；status(to)；create 只支持 DSH，可一次给 workspace、title、mode、permission、model、provider、reasoning_effort，并可附 message 发首条请求；stop/resume/archive/unarchive 的 Claude 侧尚未接入，会明确返回 unsupported；delete 当前不支持；grant(to,level=contact|manage)、revoke(to) 只动自己发出的授权、list_access 均可跨宿主。不能改已有会话的设置。',
+    description: '管理已授权给你的主会话（DSH 或已接入的 Claude Code）；一次只做一个 action。list 可按 query/workspace/runtime 查主会话（include_archived 可含归档）；status(to)；create 的 runtime 可为 dsh 或 claude（默认 dsh），一次给 workspace、title、mode、permission、model、provider、reasoning_effort，并可附 message 发首条请求；mode/provider 在 Claude 无同义能力时返回 unsupported。stop/resume/archive/unarchive 已接入两宿主；stop 只停当前轮，Claude 只能停本插件持有的会话，外部终端持有就不抢；resume 只在单主时恢复；delete 本版不支持；grant(to,level=contact|manage)、revoke(to) 只动自己发出的授权，list_access 可跨宿主。不能改已有会话的设置。',
     parameters: {
       type: 'object',
       properties: {
@@ -1051,11 +1309,11 @@ export function apply(ctx) {
         to: { type: 'string', description: '目标主会话的稳定 ID 或唯一标题（大多数 action 必填）。' },
         workspace: { type: 'string', description: '工作区名或路径：按标题匹配目标时作限定；list 时作筛选；create 时指定新会话所在工作区。' },
         query: { type: 'string', description: 'list：按标题、ID 或工作区筛选的子串。' },
-        runtime: { type: 'string', description: 'list：dsh、claude 或 all；create：目前只支持 dsh，其他 runtime 返回 unsupported。' },
+        runtime: { type: 'string', description: 'list：dsh、claude 或 all；create：dsh 或 claude（省略用本宿主）。' },
         include_archived: { type: 'boolean', description: 'list：是否也列出已归档会话。' },
         title: { type: 'string', description: 'create：新会话标题。' },
-        mode: { type: 'string', description: 'create：DSH 的 agent preset / 模式 id。' },
-        permission: { type: 'string', description: 'create：执行权限 preset；不能高于调用者自己的执行权限。' },
+        mode: { type: 'string', description: 'create：DSH 的 agent preset / 模式 id；Claude 无独立同义 mode。' },
+        permission: { type: 'string', description: 'create：执行权限（DSH preset 名或 Claude permissionMode）；不能高于调用者；Claude 管理者只可指定 plan，DSH 全权调用者可指定 bypassPermissions，其他情形会 needs_user。' },
         model: { type: 'string', description: 'create：新会话模型。' },
         provider: { type: 'string', description: 'create：模型 provider（换 provider 时需同时给 model）。' },
         reasoning_effort: { type: 'string', description: 'create：推理等级。' },
@@ -1090,6 +1348,7 @@ export function apply(ctx) {
   }
 
   ctx.effect(() => ctx.tools.include(registry), 'session-manager: scoped session tools')
+  attachAccessRoutes(ctx, { ledger, getMainRecords, syncAll })
 
   ctx.on('agent/created', ({ agent }) => { if (!disposed) void syncAll() })
   ctx.on('session/event', (session, event) => {

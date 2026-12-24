@@ -262,6 +262,65 @@ export class Ledger {
     })
   }
 
+  /**
+   * User-owned overrides. The model-facing tools can only change grants they
+   * themselves issued; these methods back the explicit local user controls.
+   * They are intentionally idempotent so a stale settings row is harmless.
+   */
+  async revokeAnyByUser({ grantId }) {
+    if (typeof grantId !== 'string' || grantId.length === 0) {
+      throw ledgerError('BAD_REQUEST', 'grantId is required')
+    }
+    return this.#mutate(state => {
+      const now = this.now()
+      let revoked = 0
+      for (const grant of state.grants) {
+        if (grant.revokedAt || grant.id !== grantId) continue
+        grant.revokedAt = now
+        grant.revokeReason = 'revoked-by-user'
+        revoked += 1
+      }
+      return { write: revoked > 0, value: { revoked } }
+    })
+  }
+
+  /** Choosing "none" removes every source, not just the direct user record. */
+  async revokeAllByUser({ target }) {
+    if (typeof target !== 'string' || target.length === 0) {
+      throw ledgerError('BAD_REQUEST', 'target is required')
+    }
+    return this.#mutate(state => {
+      const now = this.now()
+      let revoked = 0
+      for (const grant of state.grants) {
+        if (grant.revokedAt || grant.target !== target) continue
+        grant.revokedAt = now
+        grant.revokeReason = 'revoked-by-user'
+        revoked += 1
+      }
+      return { write: revoked > 0, value: { revoked } }
+    })
+  }
+
+  /** "Change to this level and revoke other sources" keeps only the user root. */
+  async revokeDelegatedByUser({ target }) {
+    if (typeof target !== 'string' || target.length === 0) {
+      throw ledgerError('BAD_REQUEST', 'target is required')
+    }
+    return this.#mutate(state => {
+      const now = this.now()
+      let revoked = 0
+      for (const grant of state.grants) {
+        if (grant.revokedAt || grant.target !== target) continue
+        if (grant.granter?.kind !== 'session') continue
+        grant.revokedAt = now
+        grant.revokeReason = 'revoked-by-user'
+        revoked += 1
+      }
+      return { write: revoked > 0, value: { revoked } }
+    })
+  }
+
   // Request metadata intentionally has no chat body. The public snapshot keeps
   // only the routing fields a host needs to finish the right request once.
   async createRequest(record) {
@@ -315,4 +374,3 @@ export class Ledger {
 }
 
 export { fsConstants }
-

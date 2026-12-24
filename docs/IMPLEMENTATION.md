@@ -1,45 +1,74 @@
 # 实现状态与验证记录（2026-12-24）
 
-> 目标：按 v0.3 三份设计先做可安装、可测试的第一版。下面是已落地与未兑现的范围，不把未验证能力说成支持。
+> 按 v0.3 三份设计落第一版可安装、可测试的实现。下面只把已验证的能力列为支持；设计稿仍保留理想边界，本文件记录目前真正落地了什么。
 
-## 已验证
+## 第一版完成内容
 
-| 项 | 方式 | 结果 |
-|---|---|---|
-| 共享账本 | `packages/core/test/ledger.test.js` | 7 条通过：默认无权限、升级、转授上限、自授拒绝、来源断链失效、用户撤回、请求元数据落盘 |
-| DSH 插件 | `packages/dsh-session-manager/test/plugin.test.js` | 6 条通过：默认零工具、授权热显形、撤回即时拒绝/后续隐藏；重名不发送；等待/超时/自动回执；不要求回执；manage(create/stop/archive/grant/revoke)；DSH↔Claude mailbox 路由 |
-| Team 自决 | `packages/dsh-team-autonomy/test/team-autonomy.test.js` | 3 条通过：根可见可自决、子 Agent 不可见且不可调、无 enabled 仅读状态不修改 |
-| Claude mods | `packages/claude-session-manager/tests/manager.test.ts` | 3 条通过：offer 按账本开关；发送后收到回执；本会话自投递用 prompt.submit 而不是 session.send |
-| Claude 工具真机可见性 | `claude -p --plugin-dir ... --strict-mcp-config` | 授权后 init tools 中出现两个 mcp__session-manager__*；模型成功调用了 session_task |
-| Claude→DSH→回执 | 真实 Claude 进程 + 已加载 DSH 插件 | request req-c26e5863-d883-467c-9df2-d8efcbe37036 为 completed；Claude 日志收到最终答复「跨宿主收到」；账本 receiptSentAt 已写 |
-| DSH→Claude→回执 | DSH `session_task` 真实调用 + Claude 2.1.357 `-p stream-json` 进程 | request req-f943853e-0ecc-4f26-80d3-c6ed8273377e 为 completed；答复 DSH_TO_CLAUDE_OK；Claude presence 退出时移除，账本 receiptSentAt 已写 |
-| 构建 | `npm run build`；`node --check` 源与产物 | 通过 |
-| Claude plugin 结构 | `claude plugin validate packages/claude-session-manager` | 通过（复验；仅有可选 icon 警告） |
+- **共同核心**：授权链与请求账本、按 runtime 的本机邮箱、在线心跳、原子 claim。默认全无授权；用户始终可改/撤，管理会话只能转授不超过自己的档位；来源断链会连带失效。
+- **DSH 插件**：`session_task` / `session_manage`、按 Agent 动态可见、创建/停止/恢复/归档、跨宿主投递；**模型菜单「会话管理：无 / 联络 / 管理」**；**设置页「会话管理」授权总览**（按工作区分组、搜索/筛选/归档开关、展开看来源链、改档、逐条收回/撤其他来源）。
+- **Claude mods 插件**：同一套两个工具、契约化 offer、跨会话收发与回执；`helper/admin-daemon.js` 用官方 `@anthropic-ai/claude-agent-sdk@0.3.357` 建/恢复会话、取官方会话列表、中断自己的会话、官方 archive/unarchive。
+- **双向路由**：Claude→DSH 管理请求经邮箱交 DSH 插件执行并回传；DSH→Claude 经 Claude 适配器写目标会话邮箱，目标加载的 mods 用 `prompt.submit`（或同宿主其它活 Claude 的官方 `session.send`）投递，目标自己使用自己的上下文和工具完成。没有另开一个 “邮差模型” 会话，也不模拟键盘/夺舍。
+- **独立 Team 自决插件** `dsh-team-autonomy`：根主 Agent 可见 `team_mode`，按具体任务自行决定；子 Agent 不可见且不可调；不设模板/阈值/常驻说教。与会话管理互不依赖、互不授权。
 
-真机测试用的 Claude 进程和会话都是临时会话（记录：`5f434320-…`、`638ff219-…`、`98d5743b-…` 等）；测试授权均已收回（包括最后给当前 DSH 主会话的 manage），当前账本 `effective_levels: {}`、无有效授权。历史记录有意保留；没有残留测试进程。失败记录 `req-098e77fe-…` 留着，原因是早期用了 `$.session.send` 向自身投递（官方报 no live session），已改成 `$.prompt.submit` 后修复，不删除证据。
+## 自动化回归
 
-注意：在 `-p` 测试时不要传 `--tools ''`，它会把 mods 注册的插件工具也从工具池里移除；我们用 `--strict-mcp-config` 屏蔽其他 MCP 而保留插件工具。这只是测试环境注意事项，用户正常交互会话不需要这套参数。
+最后运行：`npm run build`（5 个 bundle）→ `npm test`（**23 条通过**）→ `npm run test:claude`（**6 条通过**）→ `claude plugin validate packages/claude-session-manager`（通过，仅缺可选 icon 警告）→ `git diff --check`。
 
-## 与 v0.3 设计相比尚未兑现
+| 文件 | 覆盖 |
+|---|---|
+| `packages/core/test/ledger.test.js` | 10 条：默认无权限、升级/重复授权、转授上限、自授拒绝、断链、用户逐条/全部/按来源收回、账本无聊天正文 |
+| `packages/dsh-session-manager/test/client.test.js` | 2 条：浏览器模块加载、双语文案/插槽注册和字典 key 完整性 |
+| `packages/dsh-session-manager/test/plugin.test.js` | 8 条：默认零工具→热显形→撤回；重名不发送；超时 accepted + 一次回执；expect_reply=false；DSH 创建选项/权限/停止/归档；跨宿主邮箱；Claude 管理者经邮箱路由 DSH 管理（实时重验、只读创建边界、回执）；同源用户 access API |
+| `packages/dsh-team-autonomy/test/team-autonomy.test.js` | 3 条：根可自决、子不可见不可调、省略 enabled 只读状态 |
+| `packages/claude-session-manager/tests/manager.test.ts` | 6 条：offer 按授权；恢复后首次提供带 `breakPromptCache`；同宿主 send 与自发 `prompt.submit`；Claude 管理者 list/create 与未授权权限拒绝；Claude/DSH 生命周期路由且不透传宿主附加字段 |
 
-1. **DSH 菜单与设置页**：设计中 `4.2 的模型菜单「会话管理：无/联络/管理」、来源链展示、设置页跨宿主授权总览 **均未实现**。当前没有图形授权入口；只有访问账本的本机 CLI `dsh-session-manager-access`。
-2. **Claude 管理动作**：Claude 侧 `session_manage` 只做 list、status、grant、revoke、list_access；create、stop、resume、archive、unarchive 明确返回 `unsupported`。DSH 这边也不能 create/stop/resume/archive Claude 目标（会说明尚未接入）。`delete` 两边都没有，因为还没核实到官方整会话删除入口。
-3. **运行状态**：Claude presence 不发布 running；DSH list 中 Claude 的 `running` 仅 placeholder，不可靠。`live` 也只说明 90 秒内有过心跳。
-4. **工具资格撤销**：DSH 用按 Agent 的 AgentToolRegistry 能做下一步隐藏；Claude 用 tool.offer + breakPromptCache，已真机确认「授权后出现」，撤销后的文字消除时点还没做完整真机验证。
-5. **Claude 全局安装**：还没 user scope 安装；只在受控单会话 `--plugin-dir` 里验证过。Claude 插件首版用本机 Node 运行 helper，因此 Claude 进程要有可用的 `node`。
-6. **Team 自决** 已独立完成、当前会话可用 `team_mode`。它使用官方 `agentTeams.setEnabled`，不改宿主默认。
+## 真机验证（2026-12-24，DSH 0.3.0-rc.5 desktop；Claude Code 2.1.357）
 
-## 接下来的顺序建议
+### DSH 图形入口
 
-1. 先补 DSH 图形授权入口（或者至少把从会话列表选 ID 的流程做进插件设置页），让不是开发者的用户也能撤/授权。
-2. 再接 Claude 的 create/archive/stop 等管理动作（需要先对官方 mods API / SDK 做可运行验证，做不了的继续明确 unsupported）。
-3. 最后补 Claude user scope 安装说明与 marketplace 包装、补图标。
+- 热重载后，模型菜单出现「会话管理: 无 / 联络 / 管理」。面板标题正确，选中后显示当前生效档位、用户直接设置、授权来源（用户 / 联络或管理 / 有效 / 时间），并可收回。选了「联络」后模型工具清单出现 `session_task`；升到「管理」后下一次模型步出现 `session_task` + `session_manage`。
+- 设置页侧栏出现「会话管理」。总览列出 40 个主会话，已授权 1，未隐藏已归档前显示 27/40；按工作区分组，可搜索、按运行时/档位/工作区筛选。展开卡片可看到来源链、授予时间和逐条「收回」。
+- 说明：界面读/写会等宿主快照汇总（本机实测数秒），状态在保存后刷新；不是永久卡住。完成收尾后应确认有效授权为空。
+- 说明：界面读/写会等宿主快照汇总（本机实测数秒），状态在保存后刷新；不是永久卡住。收尾实测在模型菜单面板点「收回」后，界面显示「当前生效：无」「用户直接设置：无」「授权来源 (0)」；随后账本 `list` 为 `effective_levels: {}`、`grants: []`、`pending_requests: 0`，收尾后下一次模型步的工具清单不再包含 `session_task` / `session_manage`。
+
+### DSH 管理者 → Claude 目标（全部真机通过）
+
+- `create`: `session_manage` 以绝对工作区目录创建 `claude:4371855f-93ca-403f-b3f7-b25282d578f9`，一次带标题/模型/推理等级/权限/首条请求；实际最终回复 `CLAUDE_CREATE_OK`，自动回执进入 DSH 可见邮箱。模型实际记录为 DeepSeek-flash，effort low，permissionMode bypassPermissions（DSH 调用者当时为完全权限）。
+- `stop`: 先给目标一个实际阻塞 180 秒的任务，再经 DSH manager 调 `stop`，返回 `stopped:true`，目标运行状态由 running 变 false。
+- `resume`: 停掉只持有该测试会话的 admin daemon 后 `resume`，返回 `resumed:true`，原 UUID 与权限/授权保留，live/managed 恢复。
+- `archive` / `unarchive`: 官方 SDK `archiveSession` / `unarchiveSession`，`archived:true` 后可 unarchive 回 `archived:false`，原会话未被删。
+- `session_task` 跨宿主：请求入对端邮箱，由目标 Claude 会话加载 mods 后接到；完成后回执进入 DSH 的 next-turn 邮箱，不把测试回执当成新的用户要求去执行。
+
+### Claude 管理者 → DSH 目标（真机通过）
+
+- Claude 会话（同样是本测试会话）拿到 manage 后，经 `session_manage` 创建 `dsh:session-56db2767-4a98-4215-83ca-c2c7fb3f5a66`，title「Claude→DSH 路由验收临时会话」，cwd `/Volumes/1T/AI 空间`，agent preset standard，permission read-only，model deepseek-flash，provider deepseek-official，reasoning_effort low；首条请求 req-c10379f5-88d8-4db7-88eb-b603a44059a5 状态 completed，对端答 `ROUTE_DSH_OK`，Claude 收到可见回执。
+- `stop`: 目标跑 180 秒等待任务时，Claude 调 `session_manage stop`，实际返回 `stopped:true`，目标 running 变 false（第一次因为测试任务已自然结束返回 false，不是失败证据；重试成功）。
+- `archive` / `unarchive`: Claude 调 archive → `archived:true`，unarchive → `archived:false`，目标最终 live/idle/unarchived，access none。
+- `resume`: 路由已实现并有自动化测试；**正向真机未做**——本次测试 DSH 会话一直在当前宿主内保持活进程，造不出无主目标，不能宣称已真机验证。
+- 权限边界：Claude mods 读不到当前 Claude 权限模式；本版只允许 Claude 管理者给新建 DSH 会话指定 read-only。不传或更高权限 → `needs_user`；不擅自提升权限。
+
+### 已修真机缺陷
+
+- 恢复 Claude 会话后首个工具清单沿用旧未授权记录 → `session.start` 注册后主动 invalidate，`tool.offer` 在首次/变化时返回 `breakPromptCache:true`。真机恢复后立即拿到 `session_manage`，实际调用成功。
+- Claude 宿主给工具 handler 附加 `tool` / `tool_use_id` 等字段，转给 DSH 管理入口时被白名单拒 → 转路由前剥掉宿主字段。
+- 恢复后首个 tick 没触发 offer 刷新，第一次管理调用会被宿主拒绝一次 → tick 首次也 invalidate。最后真机复测：恢复后立刻发送的第一次 `session_manage list runtime=dsh` 成功返回 1 条、无 `tool_use_error`。
+
+## 与 v0.3 设计相比的边界 / 未兑现
+
+1. **删除未开放**：DSH 没有确认可用的官方删除入口；Claude SDK 虽有 `deleteSession`，但不可逆且必须先让用户在宿主确认。两边 `delete` 都明确 `unsupported`，没有删除任何会话 JSONL/索引冒充。归档用官方可逆接口，不再用插件软归档。
+2. **Claude 侧尚未 user-scope 安装**：只在受控会话以 `claude --plugin-dir ...` 验证（`-p` 也仅作可控测试）。正常启动的 Claude 会话要在启动时加载本插件才会参与标准收发；未加载的普通会话仍可使用 Claude 原生 SendMessage，但不能冒充本插件的标准会话。
+3. **Claude 独立图形入口未做**：DSH 的模型菜单/设置页可管理两边主会话共同的授权；Claude 宿主内没有单独 UI，必要时可从 DSH 设置页授权。
+4. **`resume` / 部分 Claude→Claude 生命周期以自动化测试为准**：没有全部做成与 DSH→Claude 等同的真机证据。`create` 等跨宿主写操作的 DSH 权限映射保守且不完全对等（见 README 权限边界）。
+5. **运行状态含义有限**：DSH 目标用真实 agent 状态；Claude 检查官方 SDK 索引/本插件 daemon 是否持有，外部普通 Claude 会话只有插件心跳时只能确认 live，不能确认 running。跨宿主 `session_task` 先 accepted，完成后靠自动回执。
+6. **Claude 工具可见性**：未授权会话由 tool.offer 隐藏，无提示词/工具可见；授权后出现、恢复后首刷、撤销后下一调用拒均有测试/实测。宿主界面里旧工具文字何时消失由 Claude 缓存决定，不能承诺字面即时，也不作为权限边界。
+7. **Claude admin helper** 是本机 Node 子进程 + 本机会话 socket；Claude 进程需要 `node`。它不会绕过 Claude 的工作区信任或工具审批。
 
 ## 主要文件
 
-- `packages/core/src/ledger.js`：档位、转授与有效链、请求状态。
-- `packages/core/src/mailbox.js`：按 runtime 的 presence / mailbox，原子 claim，多 Claude 进程不会重复消费。
-- `packages/dsh-session-manager/src/index.js`：DSH 工具与官方服务适配、跨宿主转发、每 1 秒 bridge tick。
-- `packages/dsh-session-manager/src/access-cli.js`：本机用户授权 CLI。
-- `packages/claude-session-manager/src/register.js`：Claude mods；helper 在 `packages/claude-session-manager/helper/rpc.js`。
-- `packages/dsh-team-autonomy/src/index.js`：`team_mode`。
+- `packages/core/src/ledger.js`：档位、转授与有效链、请求状态、用户 access 操作。
+- `packages/core/src/mailbox.js`：presence / mailbox、原子 claim、管理请求/回执信封。
+- `packages/dsh-session-manager/src/index.js`：DSH 工具、动态可见性、官方适配、跨宿主转发与 Claude admin 调用。
+- `packages/dsh-session-manager/src/access-api.js` + `src/client.js`：用户 access API、模型菜单面板与设置页总览。
+- `packages/dsh-session-manager/lib/access-cli.js`：本机用户授权 CLI。
+- `packages/claude-session-manager/src/register.js`：Claude mods；`helper/rpc.js`：本地 helper；`helper/admin-daemon.js`：WarmQuery 管理者。
+- `packages/dsh-team-autonomy/src/index.js`：独立 `team_mode`。

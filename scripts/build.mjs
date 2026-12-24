@@ -25,3 +25,19 @@ for (const [entry, output] of targets) {
   })
   console.log('built ' + out)
 }
+
+// The browser half is a plain script that registers a lazy module factory.
+// It must never be bundled as Node code: React comes from the module table.
+const clientOut = resolve(root, 'packages/dsh-session-manager/lib/client.js')
+await mkdir(dirname(clientOut), { recursive: true })
+await build({
+  absWorkingDir: root,
+  entryPoints: [resolve(root, 'packages/dsh-session-manager/src/client.js')],
+  outfile: clientOut,
+  bundle: true,
+  platform: 'browser',
+  format: 'iife',
+  target: 'es2022',
+  legalComments: 'inline',
+})
+console.log('built ' + clientOut)

@@ -57,15 +57,27 @@ async function harness({ waitMs = 1200, callerPermission = 'workspace-write', de
   const ledgerPath = join(dir, 'ledger.json')
   const oldLedger = process.env.DSH_SESSION_MANAGER_LEDGER
   const oldWait = process.env.DSH_SESSION_MANAGER_WAIT_MS
+  const oldDisableClaude = process.env.DSH_SESSION_MANAGER_DISABLE_CLAUDE
   process.env.DSH_SESSION_MANAGER_LEDGER = ledgerPath
   process.env.DSH_SESSION_MANAGER_WAIT_MS = String(waitMs)
+  process.env.DSH_SESSION_MANAGER_DISABLE_CLAUDE = '1'
   const ledger = new Ledger({ path: ledgerPath })
   const h = {
     ledger, ledgerPath, agents: new Map(), sessions: new Map(), titles: new Map(),
     sessionMode: new Map(), sessionPermission: new Map(), archived: new Set(),
     workspaces: [{ id: 'ws-a', title: '工作区甲', path: '/work/a', sessionIds: [] }, { id: 'ws-b', title: '工作区乙', path: '/work/b', sessionIds: [] }],
     handlers: new Map(), cleanups: [], registry: null, createCalls: 0, nextId: 1,
+    routes: new Map(),
     sessionController: {}, permissionPresets: {}, agentPresets: {}, workspaceRegistry: {}, sessionQuery: {}, agentsService: {},
+  }
+  h.webServer = {
+    register(route) {
+      h.routes.set(route.path, route)
+      return () => { if (h.routes.get(route.path) === route) h.routes.delete(route.path) }
+    },
+  }
+  h.connection = {
+    requestRejection(req) { return req.headers?.['x-test-deny'] ? 401 : undefined },
   }
   const addAgent = (id, options = {}) => {
     const agent = makeAgent(h, id, options)
@@ -152,6 +164,8 @@ async function harness({ waitMs = 1200, callerPermission = 'workspace-write', de
     agentPresets: h.agentPresets,
     permissionPresets: h.permissionPresets,
     agentDefaultModel: h.agentDefaultModel,
+    webServer: h.webServer,
+    connection: h.connection,
     logger: { warn() {} },
     effect(fn) { const dispose = fn(); if (typeof dispose === 'function') h.cleanups.push(dispose); return () => {} },
     on(event, handler) { if (!h.handlers.has(event)) h.handlers.set(event, []); h.handlers.get(event).push(handler); return () => {} },
@@ -169,6 +183,26 @@ async function harness({ waitMs = 1200, callerPermission = 'workspace-write', de
     for (const handler of h.handlers.get('session/event') || []) handler(agent.session, { type, data })
     await sleep(12)
   }
+  h.http = async (routePath, { method = 'GET', url = routePath, body, headers = {}, rawBody, remoteAddress = '127.0.0.1' } = {}) => {
+    const route = h.routes.get(routePath)
+    assert.ok(route, '路由没有注册：' + routePath)
+    let resolveDone
+    const done = new Promise(resolve => { resolveDone = resolve })
+    const res = {
+      statusCode: 200, headers: {}, body: '',
+      setHeader(name, value) { this.headers[name.toLowerCase()] = String(value) },
+      end(text = '') { this.body += text; resolveDone(this) },
+    }
+    const payload = rawBody !== undefined ? rawBody : body === undefined ? undefined : JSON.stringify(body)
+    const req = {
+      method, url, headers: { ...(payload === undefined ? {} : { 'content-type': 'application/json' }), ...headers },
+      socket: { remoteAddress },
+      async *[Symbol.asyncIterator]() { if (payload !== undefined) yield Buffer.from(payload) },
+    }
+    route.handler(req, res)
+    await done
+    return { status: res.statusCode, headers: res.headers, ...(res.body ? JSON.parse(res.body) : {}) }
+  }
   h.completeTurn = async (agent, turn, text, relay) => {
     await h.fire(agent, 'turn/start', { turn })
     await h.fire(agent, 'user/message', { ...relay })
@@ -181,6 +215,8 @@ async function harness({ waitMs = 1200, callerPermission = 'workspace-write', de
     else process.env.DSH_SESSION_MANAGER_LEDGER = oldLedger
     if (oldWait === undefined) delete process.env.DSH_SESSION_MANAGER_WAIT_MS
     else process.env.DSH_SESSION_MANAGER_WAIT_MS = oldWait
+    if (oldDisableClaude === undefined) delete process.env.DSH_SESSION_MANAGER_DISABLE_CLAUDE
+    else process.env.DSH_SESSION_MANAGER_DISABLE_CLAUDE = oldDisableClaude
     await rm(dir, { recursive: true, force: true })
   }
   await sleep(30)
@@ -399,4 +435,145 @@ test('跨宿主：发布 DSH presence，DSH→Claude 请求进 Claude 信箱，C
   assert.ok(all.sessions.some(x => x.id === 'claude:cc1' && x.runtime === 'claude'))
   const onlyClaude = await h.invoke(h.a, 'session_manage', { action: 'list', runtime: 'claude' })
   assert.deepEqual(onlyClaude.sessions.map(x => x.id), ['claude:cc1'])
+})
+
+test('Claude 管理者经邮箱路由 DSH 管理：实时重验授权、只读创建边界、首条请求回执与收回后拒绝', async t => {
+  const h = await harness({ defaultPermission: 'workspace-write' })
+  t.after(() => h.cleanup())
+  await h.ledger.grantByUser('claude:cm', 'manage')
+
+  const waitResult = async callId => {
+    let found = null
+    await until(async () => {
+      const items = await listEnvelopes('claude', process.env)
+      found = items.map(x => x.envelope).find(e => e.kind === 'manager_result' && e.callId === callId) || null
+      return !!found
+    }, 'manager_result ' + callId, 4000)
+    return found
+  }
+  const send = async (callId, args) => {
+    await enqueue('dsh', { kind: 'manager_action', callId, fromId: 'claude:cm', fromTitle: 'Claude 管家',
+      fromCwd: '/work/cm', args, createdAt: Date.now(), expiresAt: Date.now() + 60000 }, process.env)
+    return await waitResult(callId)
+  }
+
+  h.b.status = 'running'
+  let env = await send('adm-stop-1', { action: 'stop', to: 'dsh:b' })
+  assert.equal(env.toId, 'claude:cm')
+  assert.equal(env.result.status, 'completed')
+  assert.equal(env.result.stopped, true)
+  assert.equal(h.b.cancelled, 1)
+
+  // 未给 permission 时 DSH 默认 workspace-write 超出 Claude→DSH 的只读安全边界。
+  env = await send('adm-create-1', { action: 'create', workspace: '工作区乙' })
+  assert.equal(env.result.status, 'needs_user')
+  assert.equal(h.createCalls, 0)
+
+  env = await send('adm-create-2', { action: 'create', workspace: '工作区乙', title: 'Claude 管家的只读子任务',
+    permission: 'read-only', message: '请汇报状态', expect_reply: true })
+  const created = env.result
+  assert.equal(created.status, 'accepted')
+  assert.match(created.session_id, /^dsh:new-/)
+  assert.equal(h.createCalls, 1)
+  const raw = created.session_id.slice(4)
+  assert.equal(h.sessionPermission.get(raw), 'read-only')
+  assert.equal(h.titles.get(raw), 'Claude 管家的只读子任务')
+  let req = await h.ledger.getRequest(created.request_id)
+  assert.equal(req.from, 'claude:cm')
+  assert.equal(req.fromTitle, 'Claude 管家')
+  assert.equal(req.to, created.session_id)
+  assert.equal(req.status, 'accepted')
+  const targetAgent = h.agents.get(raw)
+  await until(() => targetAgent.followups.length === 1, '目标收到首条请求', 3000)
+  await h.completeTurn(targetAgent, 31, 'REMOTE_DSH_DONE', targetAgent.followups[0])
+  let receipt = null
+  await until(async () => {
+    const items = await listEnvelopes('claude', process.env)
+    receipt = items.map(x => x.envelope).find(e => e.kind === 'receipt' && e.requestId === created.request_id) || null
+    return !!receipt
+  }, 'Claude 收到 DSH 回执', 3000)
+  assert.equal(receipt.toId, 'claude:cm')
+  assert.match(receipt.text, /REMOTE_DSH_DONE/)
+  req = await h.ledger.getRequest(created.request_id)
+  assert.equal(req.status, 'completed')
+  assert.ok(req.receiptSentAt)
+
+  await h.ledger.revokeByUser({ target: 'claude:cm' })
+  const cancelledBefore = h.b.cancelled
+  h.b.status = 'running'
+  env = await send('adm-stop-after-revoke', { action: 'stop', to: 'dsh:b' })
+  assert.equal(env.result.status, 'failed')
+  assert.match(env.result.reason, /没有有效的「管理」授权/)
+  assert.equal(h.b.cancelled, cancelledBefore)
+})
+
+
+test('同源授权接口：用户可改档、看见多来源警告、收回其他来源与全部来源', async t => {
+  const h = await harness()
+  t.after(() => h.cleanup())
+  assert.ok(h.routes.has('/session-manager/access'))
+  assert.ok(h.routes.has('/session-manager/overview'))
+
+  const denied = await h.http('/session-manager/access', { url: '/session-manager/access?sessionId=dsh:a', headers: { 'x-test-deny': '1' } })
+  assert.equal(denied.status, 401)
+  const wrongType = await h.http('/session-manager/access', { method: 'POST', headers: { 'content-type': 'text/plain' }, rawBody: '{}' })
+  assert.equal(wrongType.status, 415)
+  const noId = await h.http('/session-manager/access', { url: '/session-manager/access' })
+  assert.equal(noId.status, 400)
+
+  let out = await h.http('/session-manager/access', { url: '/session-manager/access?sessionId=dsh:a' })
+  assert.equal(out.status, 200)
+  assert.equal(out.snapshot.effective_level, 'none')
+  assert.equal(h.registry.getAll(h.a).length, 0)
+
+  out = await h.http('/session-manager/access', { method: 'POST', body: { op: 'set_level', target: 'dsh:a', level: 'manage' } })
+  assert.equal(out.ok, true)
+  assert.equal(out.snapshot.effective_level, 'manage')
+  assert.equal(out.snapshot.user_level, 'manage')
+  assert.ok(h.tool(h.a, 'session_manage'), '改档后工具应立即可见')
+
+  await h.ledger.grantBySession({ from: 'dsh:a', to: 'dsh:b', level: 'manage' })
+  out = await h.http('/session-manager/access', { method: 'POST', body: { op: 'set_level', target: 'dsh:b', level: 'contact' } })
+  assert.equal(out.snapshot.user_level, 'contact')
+  assert.equal(out.snapshot.effective_level, 'manage')
+  assert.match(out.warning, /其他管理会话/)
+  const delegated = out.snapshot.grants.find(grant => grant.source_kind === 'session')
+  assert.ok(delegated)
+  assert.equal(delegated.source_title, '甲主会话')
+
+  out = await h.http('/session-manager/access', { method: 'POST', body: { op: 'set_level', target: 'dsh:b', level: 'contact', revoke_other_sources: true } })
+  assert.equal(out.snapshot.effective_level, 'contact')
+  assert.equal(out.snapshot.grants.length, 1)
+  assert.equal(out.snapshot.grants[0].source_kind, 'user')
+  assert.equal(out.warning, undefined)
+
+  // 管理会话再转授一条 manage，用户逐条收回它，自己的 contact 保留。
+  const again = await h.ledger.grantBySession({ from: 'dsh:a', to: 'dsh:b', level: 'manage' })
+  assert.equal(await h.ledger.levelOf('dsh:b'), 'manage')
+  out = await h.http('/session-manager/access', { method: 'POST', body: { op: 'revoke_grant', grant_id: again.grant.id } })
+  assert.equal(out.revoked, 1)
+  assert.equal(out.snapshot.effective_level, 'contact')
+  const revokeAgain = await h.http('/session-manager/access', { method: 'POST', body: { op: 'revoke_grant', grant_id: again.grant.id } })
+  assert.equal(revokeAgain.ok, true)
+  assert.equal(revokeAgain.revoked, 0)
+
+  // “无”撤所有来源，不只撤用户直接那条。
+  await h.ledger.grantBySession({ from: 'dsh:a', to: 'dsh:b', level: 'manage' })
+  out = await h.http('/session-manager/access', { method: 'POST', body: { op: 'set_level', target: 'dsh:b', level: 'none' } })
+  assert.equal(out.snapshot.effective_level, 'none')
+  assert.equal(out.snapshot.grants.length, 0)
+  assert.equal(h.registry.getAll(h.b).length, 0)
+  assert.deepEqual((await h.ledger.listGrants({ target: 'dsh:b' })), [])
+
+  const overview = await h.http('/session-manager/overview')
+  assert.equal(overview.ok, true)
+  assert.equal(overview.sessions.find(row => row.id === 'dsh:a').effective_level, 'manage')
+  assert.equal(overview.sessions.find(row => row.id === 'dsh:b').effective_level, 'none')
+  assert.equal(overview.sessions.find(row => row.id === 'dsh:b').grants.length, 0)
+  const postOverview = await h.http('/session-manager/overview', { method: 'POST', body: {} })
+  assert.equal(postOverview.status, 405)
+  const badOp = await h.http('/session-manager/access', { method: 'POST', body: { op: 'make_admin', target: 'dsh:a' } })
+  assert.equal(badOp.status, 400)
+  const unknown = await h.http('/session-manager/access', { method: 'POST', body: { op: 'set_level', target: 'dsh:missing', level: 'contact' } })
+  assert.equal(unknown.status, 404)
 })

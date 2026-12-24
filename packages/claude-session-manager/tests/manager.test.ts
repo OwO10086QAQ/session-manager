@@ -12,8 +12,16 @@ function makeBackend() {
   const presence = { dsh: [], claude: [] }
   const mailbox = { dsh: [], claude: [] }
   const held = new Map()
+  const adminSessions = []
+  const adminCalls = []
+  const relayCalls = []
   let seq = 0
+  let adminSeq = 0
   const api = {
+    mailbox,
+    adminSessions,
+    adminCalls,
+    relayCalls,
     grantUser(key, level) { levels.set(key, level) },
     getRequest(id) { return requests.get(id) || null },
     publishPresence(record) {
@@ -74,6 +82,22 @@ function makeBackend() {
           held.delete(a.workPath)
           return true
         }
+        case 'admin.list': return { status: 'completed', sessions: adminSessions.map(s => ({ ...s })) }
+        case 'relay.manage': relayCalls.push(a); return { status: 'completed', routed: true, ...(a.args?.to ? { to: a.args.to } : {}) }
+        case 'admin.create': {
+          adminCalls.push({ method, args: a })
+          const rawId = 'new' + (++adminSeq)
+          const session = { rawId, id: 'claude:' + rawId, title: a.title || '新会话', cwd: a.cwd, runtime: 'claude',
+            live: true, running: false, archived: false, managed_by_plugin: true,
+            workspace: 'c1', workspacePath: a.cwd }
+          adminSessions.push(session)
+          return { status: 'completed', session,
+            requested: a, actual: { runtime: 'claude', cwd: a.cwd, title: session.title, pending_verification: 'test' }, init: null }
+        }
+        case 'admin.stop': adminCalls.push({ method, args: a }); return { status: 'completed', to: 'claude:' + a.sessionId, stopped: true }
+        case 'admin.resume': adminCalls.push({ method, args: a }); return { status: 'completed', to: 'claude:' + a.sessionId, resumed: true }
+        case 'admin.archive': adminCalls.push({ method, args: a }); return { status: 'completed', to: 'claude:' + a.sessionId, archived: true }
+        case 'admin.unarchive': adminCalls.push({ method, args: a }); return { status: 'completed', to: 'claude:' + a.sessionId, archived: false }
         default: throw new Error('unknown helper method: ' + method)
       }
     },
@@ -112,12 +136,20 @@ async function startHost($, on, { backend, current = { id: 'c1' }, cwd = '/work/
 test('授权前两个工具都不向主会话提供，用户授予联络后才提供 session_task', async ($, on) => {
   const backend = makeBackend()
   const clock = await startHost($, on, { backend })
-  expect(await $.tool.offer({ tool: TASK_FULL, for: 'list' })).toEqual({ isOffered: false })
-  expect(await $.tool.offer({ tool: MANAGE_FULL, for: 'list' })).toEqual({ isOffered: false })
+  expect(await $.tool.offer({ tool: TASK_FULL, for: 'list' })).toEqual({ isOffered: false, breakPromptCache: true })
+  expect(await $.tool.offer({ tool: MANAGE_FULL, for: 'list' })).toEqual({ isOffered: false, breakPromptCache: true })
   backend.grantUser('claude:c1', 'contact')
   expect(await $.tool.offer({ tool: TASK_FULL, for: 'list' })).toMatchObject({ isOffered: true })
-  expect(await $.tool.offer({ tool: MANAGE_FULL, for: 'list' })).toEqual({ isOffered: false })
+  expect(await $.tool.offer({ tool: MANAGE_FULL, for: 'list' })).toMatchObject({ isOffered: false })
   await clock.advance(1200)
+})
+
+test('恢复前已获管理授权：首次重新评估立即提供两个工具，并带 breakPromptCache 覆盖旧清单', async ($, on) => {
+  const backend = makeBackend()
+  backend.grantUser('claude:c1', 'manage')
+  await startHost($, on, { backend })
+  expect(await $.tool.offer({ tool: TASK_FULL, for: 'list' })).toEqual({ isOffered: true, breakPromptCache: true })
+  expect(await $.tool.offer({ tool: MANAGE_FULL, for: 'list' })).toEqual({ isOffered: true, breakPromptCache: true })
 })
 
 test('session_task 经 Claude 官方 send 投递给同宿主目标，结束时用 prompt.submit 送一次回执', async ($, on) => {
@@ -181,4 +213,82 @@ test('发给自己这个 Claude 会话的请求走 prompt.submit，不走无法�
   await $.turn.complete({ turnId: 't-self', reason: 'answer', answer: '自己会话的答复', durationMs: 1, isAborted: false })
   expect(backend.getRequest('req-self').status).toBe('completed')
   expect(backend.getRequest('req-self').receiptSentAt).toBeGreaterThan(0)
+})
+
+test('Claude 管理者：list 合并离线官方索引；create 不当越权、成功时传选项并附首条请求，完成后回执', async ($, on) => {
+  const backend = makeBackend()
+  const current = { id: 'c1' }
+  const submitted = []
+  const clock = await startHost($, on, { backend, current, setup(register) {
+    register('prompt.submit', ($, e) => { submitted.push(e.text); return { text: e.text } })
+  } })
+  backend.grantUser('claude:c1', 'manage')
+  backend.adminSessions.push({ rawId: 'old', id: 'claude:old', title: '旧 Claude 会话', cwd: '/work/old',
+    runtime: 'claude', live: false, running: false, archived: false, managed_by_plugin: false,
+    workspace: 'old', workspacePath: '/work/old' })
+  const listed = JSON.parse((await $.tool.call({ tool: MANAGE_FULL, action: 'list', runtime: 'claude' })).result)
+  expect(listed.status).toBe('completed')
+  if (!listed.sessions.some(s => s.id === 'claude:old' && s.live === false)) throw new Error('LIST_DEBUG ' + JSON.stringify(listed).slice(0, 3000))
+
+  const denied = JSON.parse((await $.tool.call({ tool: MANAGE_FULL, action: 'create', workspace: '/work/c1',
+    title: '越权目标', permission: 'bypassPermissions' })).result)
+  expect(denied.status).toBe('needs_user')
+  expect(backend.adminCalls.filter(c => c.method === 'admin.create').length).toBe(0)
+
+  const created = JSON.parse((await $.tool.call({ tool: MANAGE_FULL, action: 'create', workspace: '/work/c1',
+    title: '新 Claude 目标', model: 'claude-test-model', reasoning_effort: 'high', permission: 'plan',
+    message: '请完成测试并回答' })).result)
+  expect(created.status).toBe('accepted')
+  expect(created.session_id).toMatch(/^claude:new/)
+  const createCall = backend.adminCalls.find(c => c.method === 'admin.create')
+  expect(createCall.args).toMatchObject({ cwd: '/work/c1', title: '新 Claude 目标', model: 'claude-test-model', effort: 'high', permissionMode: 'plan' })
+  expect(backend.getRequest(created.request_id).status).toBe('queued')
+  const envelope = backend.mailbox.claude.find(item => item.envelope.requestId === created.request_id)
+  expect(envelope).toBeTruthy()
+  expect(envelope.envelope.toId).toBe(created.session_id)
+  expect(envelope.envelope.text).toContain('请完成测试并回答')
+
+  current.id = created.session_id.slice('claude:'.length)
+  await clock.advance(1200) // 模拟目标会话自己的 mods 轮询：claim 该请求并经 prompt.submit 启动首轮
+  expect(submitted.some(text => text.includes('请完成测试并回答'))).toBe(true)
+  await $.session.receive({ origin: { kind: 'peer-send-message' }, text: envelope.envelope.text })
+  await $.turn.start({ turnId: 't-new', agentId: undefined })
+  await $.turn.complete({ turnId: 't-new', reason: 'answer', answer: '新会话的完成答复', durationMs: 1, isAborted: false })
+  expect(backend.getRequest(created.request_id).status).toBe('completed')
+  current.id = 'c1'
+  await clock.advance(1200)
+  expect(submitted.some(text => text.includes('新会话的完成答复'))).toBe(true)
+})
+
+test('Claude 管理者：Claude 目标走本机 admin，DSH 目标经 relay 路由，不冒名调用 Claude admin', async ($, on) => {
+  const backend = makeBackend()
+  const clock = await startHost($, on, { backend })
+  backend.grantUser('claude:c1', 'manage')
+  backend.adminSessions.push({ rawId: 'target', id: 'claude:target', title: 'Claude 生命周期目标', cwd: '/work/target',
+    runtime: 'claude', live: true, running: true, archived: false, managed_by_plugin: true,
+    workspace: 'target', workspacePath: '/work/target' })
+  for (const action of ['stop', 'resume', 'archive', 'unarchive']) {
+    const out = JSON.parse((await $.tool.call({ tool: MANAGE_FULL, action, to: 'claude:target' })).result)
+    expect(out.to).toBe('claude:target')
+  }
+  expect(backend.adminCalls.filter(c => c.method !== 'admin.list').map(c => c.method)).toEqual([
+    'admin.stop', 'admin.resume', 'admin.archive', 'admin.unarchive'])
+  expect(backend.adminCalls.find(c => c.method === 'admin.stop').args).toEqual({ sessionId: 'target' })
+
+  backend.publishPresence({ runtime: 'dsh', id: 'dsh:d1', rawId: 'd1', title: 'DSH 会话', cwd: '/work/d1', live: true })
+  const callsBefore = backend.adminCalls.filter(c => c.method !== 'admin.list').length
+  const cross = JSON.parse((await $.tool.call({ tool: MANAGE_FULL, action: 'stop', to: 'dsh:d1', tool_use_id: 'tu-stop', consent: true })).result)
+  expect(cross).toMatchObject({ status: 'completed', routed: true, to: 'dsh:d1' })
+  expect(backend.adminCalls.filter(c => c.method !== 'admin.list').length).toBe(callsBefore)
+  expect(backend.relayCalls).toHaveLength(1)
+  expect(backend.relayCalls[0]).toMatchObject({ fromId: 'claude:c1', fromCwd: '/work/c1', args: { action: 'stop', to: 'dsh:d1' } })
+  expect(backend.relayCalls[0].args).not.toHaveProperty('tool_use_id')
+  expect(backend.relayCalls[0].args).not.toHaveProperty('consent')
+  const crossCreate = JSON.parse((await $.tool.call({ tool: MANAGE_FULL, action: 'create', runtime: 'dsh', workspace: '/work/d1', permission: 'read-only', title: '跨宿主测试', message: '只读创建', tool_use_id: 'tu-create' })).result)
+  expect(crossCreate).toMatchObject({ status: 'completed', routed: true })
+  expect(backend.relayCalls).toHaveLength(2)
+  expect(backend.relayCalls[1].args).toMatchObject({ action: 'create', runtime: 'dsh', workspace: '/work/d1', permission: 'read-only', title: '跨宿主测试', message: '只读创建' })
+  expect(backend.relayCalls[1].args).not.toHaveProperty('tool_use_id')
+  expect(backend.adminCalls.filter(c => c.method !== 'admin.list').length).toBe(callsBefore)
+  await clock.advance(1200)
 })

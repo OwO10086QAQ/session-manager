@@ -1,5 +1,10 @@
 import { promises as fs } from 'node:fs'
-import { Ledger } from '../../core/src/ledger.js'
+import net from 'node:net'
+import path from 'node:path'
+import { spawn } from 'node:child_process'
+import { fileURLToPath } from 'node:url'
+import { randomUUID } from 'node:crypto'
+import { Ledger, defaultLedgerPath } from '../../core/src/ledger.js'
 import { publishPresence, removePresence, readPresence, enqueue, listEnvelopes, claim } from '../../core/src/mailbox.js'
 
 // Claude Code mods cannot import Node built-ins. This helper is the only
@@ -8,7 +13,85 @@ import { publishPresence, removePresence, readPresence, enqueue, listEnvelopes, 
 let input = ''
 for await (const chunk of process.stdin) input += chunk
 
+function adminSocketPath() { return path.join(path.dirname(defaultLedgerPath(process.env)), 'claude-admin.sock') }
+function connectAdmin(socketPath, timeoutMs) {
+  return new Promise((resolve, reject) => {
+    const socket = net.createConnection(socketPath)
+    let done = false
+    const timer = setTimeout(() => { if (!done) { done = true; socket.destroy(); const e = new Error('admin connect timeout'); e.code = 'ETIMEDOUT'; reject(e) } }, timeoutMs)
+    socket.once('connect', () => { if (done) return; done = true; clearTimeout(timer); resolve(socket) })
+    socket.once('error', error => { if (done) return; done = true; clearTimeout(timer); reject(error) })
+  })
+}
+async function adminCall(method, args) {
+  const socketPath = adminSocketPath()
+  let socket
+  try { socket = await connectAdmin(socketPath, 1200) }
+  catch (error) {
+    if (error.code === 'ENOENT' || error.code === 'ECONNREFUSED') { try { await fs.unlink(socketPath) } catch {} }
+    const daemon = fileURLToPath(new URL('./admin-daemon.js', import.meta.url))
+    const child = spawn(process.execPath, [daemon], { detached: true, stdio: 'ignore', env: process.env, cwd: path.dirname(daemon) })
+    child.unref()
+    let last = error
+    for (let i = 0; i < 50 && !socket; i++) {
+      await new Promise(resolve => setTimeout(resolve, 200))
+      try { socket = await connectAdmin(socketPath, 1200) } catch (e) { last = e }
+    }
+    if (!socket) throw new Error('Claude admin daemon 未启动：' + String(last?.message || last))
+  }
+  return await new Promise((resolve, reject) => {
+    let buf = ''
+    let settled = false
+    const finish = (fn, value) => { if (settled) return; settled = true; clearTimeout(timer); socket.destroy(); fn(value) }
+    const timer = setTimeout(() => finish(reject, new Error('Claude admin 调用超时：' + method)), 65000)
+    socket.setEncoding('utf8')
+    socket.on('data', chunk => {
+      buf += chunk
+      const nl = buf.indexOf('\n')
+      if (nl < 0) return
+      try {
+        const msg = JSON.parse(buf.slice(0, nl))
+        if (!msg.ok) { const e = new Error(msg.error?.message || 'admin error'); e.code = msg.error?.code || 'ADMIN_ERROR'; finish(reject, e) }
+        else finish(resolve, msg.value)
+      } catch (e) { finish(reject, e) }
+    })
+    socket.on('error', e => finish(reject, e))
+    socket.write(JSON.stringify({ method, args: args || {} }) + '\n')
+  })
+}
+
+async function relayManage(payload) {
+  const fromId = payload?.fromId
+  if (typeof fromId !== 'string' || !fromId.startsWith('claude:') || !payload.args || typeof payload.args !== 'object') {
+    return { status: 'failed', reason: '跨宿主管理调用缺少有效的发起会话或参数。' }
+  }
+  const dshLive = await readPresence('dsh', { maxAgeMs: 90000 })
+  if (!dshLive.length) return { status: 'unreachable', reason: '当前没有活跃的 DSH 主会话能处理这个管理请求；没有执行任何操作。' }
+  const callId = 'adm-' + randomUUID()
+  await enqueue('dsh', {
+    kind: 'manager_action', callId, fromId, fromTitle: payload.fromTitle || '', fromCwd: payload.fromCwd || '',
+    args: payload.args, createdAt: Date.now(), expiresAt: Date.now() + 60000,
+  })
+  const deadline = Date.now() + 55000
+  while (Date.now() < deadline) {
+    let items = []
+    try { items = await listEnvelopes('claude') } catch {}
+    for (const item of items) {
+      const env = item.envelope
+      if (!env || env.kind !== 'manager_result' || env.callId !== callId || env.toId !== fromId) continue
+      const hold = await claim('claude', item.path)
+      if (!hold) continue
+      try { await hold.discard() } catch {}
+      return env.result || { status: 'failed', reason: 'DSH 返回了空的管理操作结果。' }
+    }
+    await new Promise(resolve => setTimeout(resolve, 150))
+  }
+  return { status: 'accepted', pending: true, call_id: callId, note: '管理请求已交给 DSH，但 55 秒内没有收到结果；操作可能仍会执行，不要直接重发。先查 status 确认。' }
+}
+
 async function dispatch(method, a) {
+  if (method === 'relay.manage') return { value: await relayManage(a) }
+  if (method.startsWith('admin.')) return { value: await adminCall(method, a) }
   const ledger = new Ledger()
   switch (method) {
     case 'ledger.levels': return { value: [...(await ledger.levels()).entries()] }
