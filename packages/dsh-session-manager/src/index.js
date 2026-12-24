@@ -261,13 +261,19 @@ export function apply(ctx) {
     }
   }
 
+  const titleCache = new Map()
+  const TITLE_CACHE_TTL_MS = 15000
+
   async function titleOf(rawId) {
+    const cached = titleCache.get(rawId)
+    if (cached && Date.now() - cached.at < TITLE_CACHE_TTL_MS) return cached.title
     try {
       const snapshot = await ctx.sessionQuery.readTitle(rawId)
       // The host returns a SessionTitleSnapshot ({ title, ... }), while older
       // mocks/tests may provide the string directly. Accept both.
-      if (typeof snapshot === 'string') return snapshot.trim()
-      return typeof snapshot?.title === 'string' ? snapshot.title.trim() : ''
+      const title = typeof snapshot === 'string' ? snapshot.trim() : (typeof snapshot?.title === 'string' ? snapshot.title.trim() : '')
+      titleCache.set(rawId, { title, at: Date.now() })
+      return title
     } catch {
       return ''
     }
@@ -282,6 +288,7 @@ export function apply(ctx) {
     }
     const records = []
     const rawRecords = await ctx.sessionQuery.listSessions()
+    const dshBases = []
     for (const raw of rawRecords) {
       const header = raw.header || {}
       if (header.origin === 'subagent' || header.origin === 'side') continue
@@ -289,11 +296,15 @@ export function apply(ctx) {
       const agent = ctx.agents.get(sid)
       const workspace = workspaceBySession.get(sid)
         || workspaces.find(item => item.path === header.cwd)
-      const title = await titleOf(sid)
+      dshBases.push({ header, sid, agent, workspace })
+    }
+    const titles = await Promise.all(dshBases.map(base => titleOf(base.sid)))
+    for (let index = 0; index < dshBases.length; index++) {
+      const { header, sid, agent, workspace } = dshBases[index]
       records.push({
         rawId: sid,
         id: sessionKey(sid),
-        title,
+        title: titles[index],
         cwd: header.cwd || '',
         runtime: 'dsh',
         workspaceId: workspace?.id ? String(workspace.id) : '',
@@ -800,6 +811,7 @@ export function apply(ctx) {
         await callClaudeHelper('admin.renameTitle', { sessionId: rawId, title: wanted })
         claudeRowsAt = 0
       } else return false
+      titleCache.set(rawId, { title: wanted, at: Date.now() })
       return true
     } catch (error) { logWarn('session-manager: 更新会话标题标记失败', error); return false }
   }
@@ -1084,24 +1096,42 @@ export function apply(ctx) {
     return await deliverRequest({ agent: auth.agent, target, message: args.message, expectReply: args.expect_reply !== false, signal: exec.signal })
   }
 
+  const activityCache = new Map()
+  const ACTIVITY_CACHE_TTL_MS = 15000
+
   async function lastActivityAt(record) {
+    if (record.runtime !== 'claude') {
+      const cached = activityCache.get(record.rawId)
+      if (cached && cached.expiresAt > Date.now()) return cached.value
+    }
+    let value = null
     try {
       if (record.runtime === 'claude') {
         const t = Number(record.lastModified)
-        return Number.isFinite(t) && t > 0 ? t : null
+        value = Number.isFinite(t) && t > 0 ? t : null
+      } else {
+        const agent = ctx.agents.get(record.rawId)
+        if (agent?.session) {
+          try {
+            const meta = ctx.sessionQuery.getListMetadata?.(agent.session)
+            if (meta) value = meta.lastPromptAt ?? null
+          } catch {}
+        } else {
+          const obs = await ctx.sessionQuery.observeSession?.(record.rawId, { projectionMode: 'all' })
+          if (obs) {
+            try { value = obs.projections?.values?.sessionListMetadata?.lastPromptAt ?? null }
+            finally { try { obs[Symbol.dispose]?.() } catch {} }
+          }
+        }
       }
-      const agent = ctx.agents.get(record.rawId)
-      if (agent?.session) {
-        try {
-          const meta = ctx.sessionQuery.getListMetadata?.(agent.session)
-          if (meta) return meta.lastPromptAt ?? null
-        } catch {}
-      }
-      const obs = await ctx.sessionQuery.observeSession?.(record.rawId, { projectionMode: 'all' })
-      if (!obs) return null
-      try { return obs.projections?.values?.sessionListMetadata?.lastPromptAt ?? null }
-      finally { try { obs[Symbol.dispose]?.() } catch {} }
-    } catch { return null }
+    } catch {}
+    if (record.runtime !== 'claude') activityCache.set(record.rawId, { value, expiresAt: Date.now() + ACTIVITY_CACHE_TTL_MS })
+    return value
+  }
+
+  async function lastActivities(records) {
+    const pairs = await Promise.all(records.map(async record => [record.id, await lastActivityAt(record)]))
+    return new Map(pairs)
   }
 
   async function manageSearch(args, auth) {
@@ -1222,12 +1252,12 @@ export function apply(ctx) {
     const levels = await ledger.levels()
     const total = records.length
     const page = records.slice(offset, offset + limit)
-    const shown = []
-    for (const record of page) {
+    const activity = await lastActivities(page)
+    const shown = page.map(record => {
       const out = publicSession(record, levels.get(record.id))
-      out.last_activity_at = await lastActivityAt(record)
-      shown.push(out)
-    }
+      out.last_activity_at = activity.get(record.id) ?? null
+      return out
+    })
     const next = offset + shown.length
     return {
       status: 'completed', your_access: auth.level,
@@ -1256,12 +1286,13 @@ export function apply(ctx) {
         : unassigned
       bucket.push(record)
     }
-    const activity = new Map()
-    for (const record of records) activity.set(record.id, await lastActivityAt(record))
+    const activity = await lastActivities(records)
+    const brief = args.brief === true
     const pub = record => {
       const out = publicSession(record, levels.get(record.id))
       out.last_activity_at = activity.get(record.id) ?? null
-      return out
+      if (!brief) return out
+      return { id: out.id, title: out.title, runtime: out.runtime, live: out.live, archived: out.archived, access: out.access, last_activity_at: out.last_activity_at }
     }
     return {
       status: 'completed', your_access: auth.level,
@@ -1291,8 +1322,11 @@ export function apply(ctx) {
       total_workspaces: workspaces.length,
       total_claude_workspaces: claudeGroups.size,
       total_sessions: records.length,
-      ordering: '每个 sessions 数组按最近活动新→旧顺序（DSH 用 sessionQuery.listSessions 顺序，DSH 未暴露绝对活动时间）；含 archived 会话，按 archived 字段判断。',
-      note: 'workspaces 是 DSH 注册工作区（含空区）；claude_workspaces 按 Claude 会话的 cwd 分组（Claude Code 无注册工作区 API，空目录不可枚举）；unassigned_sessions 是不属于 DSH 注册工作区或运行时不在上两类的会话。',
+      ordering: '每个 sessions 数组按最近活动新→旧顺序（DSH 用 sessionQuery.listSessions 顺序）；last_activity_at 是 DSH 最近用户 prompt 时间或 Claude lastModified，可为 null；含 archived 会话，按 archived 字段判断。',
+      brief,
+      note: brief
+        ? 'brief 视图：每条 session 仅 id/title/runtime/live/archived/access/last_activity_at；要 cwd/workspace_id 等完整字段传 brief:false，或 manage 用 session_manage action=list_workspaces。'
+        : 'workspaces 是 DSH 注册工作区（含空区）；claude_workspaces 按 Claude 会话的 cwd 分组（Claude Code 无注册工作区 API，空目录不可枚举）；unassigned_sessions 是不属于 DSH 注册工作区或运行时不在上两类的会话。',
     }
   }
 
@@ -1528,6 +1562,7 @@ export function apply(ctx) {
       if (args.title !== undefined) {
         const renamed = await ctx.sessionController.rename({ sessionId: rawId, title: args.title.trim() })
         actual.title = renamed?.title ?? await titleOf(rawId)
+        if (actual.title) titleCache.set(rawId, { title: actual.title, at: Date.now() })
       } else {
         actual.title = await titleOf(rawId) || null
       }
@@ -1609,6 +1644,7 @@ export function apply(ctx) {
         const renamed = await ctx.sessionController.rename({ sessionId: rawId, title: wanted })
         actualTitle = renamed?.title ?? wanted
       } else actualTitle = await titleOf(rawId)
+      if (actualTitle) titleCache.set(rawId, { title: actualTitle, at: Date.now() })
     } catch (error) {
       return { status: 'failed', reason: '分叉会话已创建，但设置标题失败：' + errorText(error), session_id: id, from: target.id }
     }
@@ -1638,6 +1674,7 @@ export function apply(ctx) {
         finalTitle = renamed?.title ?? wanted
       } else return fail('不支持的目标 runtime。')
     } catch (error) { return fail('重命名失败：' + errorText(error)) }
+    titleCache.set(target.rawId, { title: finalTitle, at: Date.now() })
     await syncAll()
     return { status: 'completed', to: target.id, title: finalTitle, previous_title: target.title || '' }
   }
@@ -1897,7 +1934,7 @@ export function apply(ctx) {
       status: ['action', 'to', 'workspace'],
       fork: ['action', 'to', 'workspace', 'title', 'at_seq'],
       rename: ['action', 'to', 'workspace', 'title'],
-      list_workspaces: ['action'],
+      list_workspaces: ['action', 'brief'],
       create: ['action', 'runtime', 'workspace', 'title', 'mode', 'permission', 'model', 'provider', 'reasoning_effort', 'message', 'expect_reply', 'access'],
       stop: ['action', 'to', 'workspace'],
       release: ['action', 'to', 'workspace'],
@@ -1974,6 +2011,7 @@ export function apply(ctx) {
         limit: { type: 'integer', minimum: 1, maximum: 200, description: 'list：每页条数，默认 50，最大 200。' },
         offset: { type: 'integer', minimum: 0, description: 'list：分页偏移，默认 0；用返回的 next_offset 翻页。' },
         cursor: { type: 'string', description: 'search：DSH 全文搜索的上一页 next_cursor。' },
+        brief: { type: 'boolean', description: 'list_workspaces：true 只回精简会话字段（id/title/runtime/live/archived/access/last_activity_at）；默认 false 全量。session_workspaces 工具默认 true。' },
         title: { type: 'string', description: 'create/fork/rename：会话标题（rename 必填，长度≤200）；fork 省略时按源标题 (1) 递增。' },
         at_seq: { type: 'integer', minimum: 0, description: 'fork：可选，源会话某个事件的 seq（含边界）。省略时取最近已完成轮次；分叉可含正在进行的轮次（宿主会补 closers）。' },
         mode: { type: 'string', description: 'create：DSH 的 agent preset / 模式 id；Claude 无独立同义 mode。' },
@@ -1997,14 +2035,14 @@ export function apply(ctx) {
 
   const sessionWorkspaces = {
     name: 'session_workspaces',
-    description: '只读目录（联络档即可）：一次列出 DSH 注册工作区（含空工作区）和 Claude Code cwd 分组，以及各区的全部主会话（标题、workspace_id、在线/运行/归档/access）。等价于 session_manage action=list_workspaces。',
-    parameters: { type: 'object', properties: {}, additionalProperties: false },
+    description: '只读目录（联络档即可）：一次列出 DSH 注册工作区（含空工作区）和 Claude Code cwd 分组，以及各区的全部主会话。默认 brief：每会话仅 id/title/runtime/live/archived/access/last_activity_at（更省上下文）；brief:false 回完整字段（含 cwd/workspace_id 等）。等价于 session_manage action=list_workspaces。',
+    parameters: { type: 'object', properties: { brief: { type: 'boolean', description: '默认 true 精简会话字段；false 回完整字段。' } }, additionalProperties: false },
     output: outputShape,
     execute: async (args, exec) => {
       try {
         const auth = await authorized(exec, 'contact')
         if (auth.error) return lossless(auth.error)
-        return lossless(await manageListWorkspaces(args, auth))
+        return lossless(await manageListWorkspaces({ brief: args?.brief === false ? false : true }, auth))
       } catch (error) { logWarn('session-manager: session_workspaces 失败', error); return lossless(fail(errorText(error))) }
     },
   }

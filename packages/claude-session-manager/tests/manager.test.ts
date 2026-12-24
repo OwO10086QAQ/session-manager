@@ -188,6 +188,9 @@ test('授权前两个工具都不向主会话提供，用户授予联络后才�
   const dir = JSON.parse((await $.tool.call({ tool: WORKSPACES_FULL })).result)
   expect(dir.status).toBe('completed')
   expect(backend.relayCalls.at(-1)?.args?.action).toBe('list_workspaces')
+  expect(backend.relayCalls.at(-1)?.args?.brief).toBe(true)
+  await $.tool.call({ tool: WORKSPACES_FULL, brief: false })
+  expect(backend.relayCalls.at(-1)?.args?.brief).toBe(false)
   await clock.advance(1200)
 })
 

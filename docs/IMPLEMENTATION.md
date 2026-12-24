@@ -191,6 +191,10 @@
 - 测试：Node **56**（新增 rename、list 分页+活动时间、search 索引 mock、search disabled fallback；contact session_workspaces 断言加在现有 visibility 用例）/ Claude **10**；`claude plugin validate` 通过（仅可选 icon 警告）、`git diff --check` 通过。
 - **Claude 真机（2026-12-25 00:15–00:21，Claude 9989 测试会话）**：contact 时工具清单有 `session_workspaces` + `session_task`、没有 `session_manage`；实际调 `session_workspaces` 得到 4 个工作区/15 cwd 组/80 会话/15 个 claude_workspaces。用户提醒当前会话是 manage 后临时给 9989 manage 实测：`list limit:2` / `offset:2` 正常（total=27 是 Claude 本地合并视图：26 个 Claude + 1 个在线 DSH；看全部 DSH 用 session_workspaces/list_workspaces）；`search 工作区` 返回 `search_mode:'scan'`、`match_type:'content'`、snippet/match_seq；`rename` 自己为「Claude 实测会话」返回 `M · Claude 实测会话`。
 - **发现并修**：Claude 管理者的 `list` 中 DSH 来源行缺 `last_activity_at` 字段（Claude 行有数字）→ Claude `publicSession` 对无 lastModified 的行显式给 `last_activity_at:null`，并在 release→resume 重新加载后验证 3 行字段都在（DSH 行 null）。测完已把 9989 降回 contact（标题 `C · Claude 实测会话`）。修复后 Node 56 / Claude 10 仍全过。
+- **顺手度优化（2026-12-25 00:30）**：实测初版 `list` 默认 7.7s、`limit:3` 6.6s、`session_workspaces` 7.65s——逐条 `titleOf`（readTitle）~4.0s + 逐条 `observeSession` 活动时间。改 `getMainRecords` 用 `Promise.all(titleOf)`、`lastActivities()` 批量并行，并加 `titleCache` 15s TTL（applyAccessMark/manageRename/manageCreate/manageFork 成功后写回，避免读旧标题）与 DSH `activityCache` 15s TTL。结果：热 `list` 6–10ms、`list_workspaces` 144ms、`session_workspaces` 150ms；冷启动首次 `list` 约 3.3s、activity 冷约 3.8s（15s 内复用）。`readTitleSnapshots` 批量 API 试过没更快（3.66s），已回退保持简单。
+- **注意力优化**：`session_workspaces` 默认 `brief:true`，每会话只回 7 字段（id/title/runtime/live/archived/access/last_activity_at），payload 33→18.2KB（−45%）；`brief:false` 回全量；`session_manage list_workspaces` 仍默认全量。schema/描述同步，Claude 转发保留 brief（单测断言 default true / false）。
+- 测试仍 Node **56** / Claude **10**；`npm run build` / `git diff --check` 通过。
+
 
 
 ## 与 v0.3 设计相比的边界 / 未兑现

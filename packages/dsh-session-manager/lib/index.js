@@ -1070,11 +1070,16 @@ function apply(ctx) {
       return claudeRowsCache;
     }
   }
+  const titleCache = /* @__PURE__ */ new Map();
+  const TITLE_CACHE_TTL_MS = 15e3;
   async function titleOf(rawId) {
+    const cached = titleCache.get(rawId);
+    if (cached && Date.now() - cached.at < TITLE_CACHE_TTL_MS) return cached.title;
     try {
       const snapshot = await ctx.sessionQuery.readTitle(rawId);
-      if (typeof snapshot === "string") return snapshot.trim();
-      return typeof snapshot?.title === "string" ? snapshot.title.trim() : "";
+      const title = typeof snapshot === "string" ? snapshot.trim() : typeof snapshot?.title === "string" ? snapshot.title.trim() : "";
+      titleCache.set(rawId, { title, at: Date.now() });
+      return title;
     } catch {
       return "";
     }
@@ -1088,17 +1093,22 @@ function apply(ctx) {
     }
     const records = [];
     const rawRecords = await ctx.sessionQuery.listSessions();
+    const dshBases = [];
     for (const raw of rawRecords) {
       const header = raw.header || {};
       if (header.origin === "subagent" || header.origin === "side") continue;
       const sid = String(header.id);
       const agent = ctx.agents.get(sid);
       const workspace = workspaceBySession.get(sid) || workspaces.find((item) => item.path === header.cwd);
-      const title = await titleOf(sid);
+      dshBases.push({ header, sid, agent, workspace });
+    }
+    const titles = await Promise.all(dshBases.map((base) => titleOf(base.sid)));
+    for (let index = 0; index < dshBases.length; index++) {
+      const { header, sid, agent, workspace } = dshBases[index];
       records.push({
         rawId: sid,
         id: sessionKey(sid),
-        title,
+        title: titles[index],
         cwd: header.cwd || "",
         runtime: "dsh",
         workspaceId: workspace?.id ? String(workspace.id) : "",
@@ -1581,6 +1591,7 @@ function apply(ctx) {
         await callClaudeHelper("admin.renameTitle", { sessionId: rawId, title: wanted });
         claudeRowsAt = 0;
       } else return false;
+      titleCache.set(rawId, { title: wanted, at: Date.now() });
       return true;
     } catch (error) {
       logWarn("session-manager: \u66F4\u65B0\u4F1A\u8BDD\u6807\u9898\u6807\u8BB0\u5931\u8D25", error);
@@ -1925,33 +1936,48 @@ function apply(ctx) {
     }
     return await deliverRequest({ agent: auth.agent, target, message: args.message, expectReply: args.expect_reply !== false, signal: exec.signal });
   }
+  const activityCache = /* @__PURE__ */ new Map();
+  const ACTIVITY_CACHE_TTL_MS = 15e3;
   async function lastActivityAt(record) {
+    if (record.runtime !== "claude") {
+      const cached = activityCache.get(record.rawId);
+      if (cached && cached.expiresAt > Date.now()) return cached.value;
+    }
+    let value = null;
     try {
       if (record.runtime === "claude") {
         const t = Number(record.lastModified);
-        return Number.isFinite(t) && t > 0 ? t : null;
-      }
-      const agent = ctx.agents.get(record.rawId);
-      if (agent?.session) {
-        try {
-          const meta = ctx.sessionQuery.getListMetadata?.(agent.session);
-          if (meta) return meta.lastPromptAt ?? null;
-        } catch {
-        }
-      }
-      const obs = await ctx.sessionQuery.observeSession?.(record.rawId, { projectionMode: "all" });
-      if (!obs) return null;
-      try {
-        return obs.projections?.values?.sessionListMetadata?.lastPromptAt ?? null;
-      } finally {
-        try {
-          obs[Symbol.dispose]?.();
-        } catch {
+        value = Number.isFinite(t) && t > 0 ? t : null;
+      } else {
+        const agent = ctx.agents.get(record.rawId);
+        if (agent?.session) {
+          try {
+            const meta = ctx.sessionQuery.getListMetadata?.(agent.session);
+            if (meta) value = meta.lastPromptAt ?? null;
+          } catch {
+          }
+        } else {
+          const obs = await ctx.sessionQuery.observeSession?.(record.rawId, { projectionMode: "all" });
+          if (obs) {
+            try {
+              value = obs.projections?.values?.sessionListMetadata?.lastPromptAt ?? null;
+            } finally {
+              try {
+                obs[Symbol.dispose]?.();
+              } catch {
+              }
+            }
+          }
         }
       }
     } catch {
-      return null;
     }
+    if (record.runtime !== "claude") activityCache.set(record.rawId, { value, expiresAt: Date.now() + ACTIVITY_CACHE_TTL_MS });
+    return value;
+  }
+  async function lastActivities(records) {
+    const pairs = await Promise.all(records.map(async (record) => [record.id, await lastActivityAt(record)]));
+    return new Map(pairs);
   }
   async function manageSearch(args, auth) {
     if (typeof args.query !== "string" || !args.query.trim()) return fail("\u7F3A\u5C11 query\uFF1A\u641C\u7D22\u5185\u5BB9\u4E0D\u80FD\u4E3A\u7A7A\u3002");
@@ -2076,12 +2102,12 @@ function apply(ctx) {
     const levels = await ledger.levels();
     const total = records.length;
     const page = records.slice(offset, offset + limit);
-    const shown = [];
-    for (const record of page) {
+    const activity = await lastActivities(page);
+    const shown = page.map((record) => {
       const out = publicSession(record, levels.get(record.id));
-      out.last_activity_at = await lastActivityAt(record);
-      shown.push(out);
-    }
+      out.last_activity_at = activity.get(record.id) ?? null;
+      return out;
+    });
     const next = offset + shown.length;
     return {
       status: "completed",
@@ -2111,12 +2137,13 @@ function apply(ctx) {
       const bucket = record.workspaceId && byWorkspace.has(String(record.workspaceId)) ? byWorkspace.get(String(record.workspaceId)) : unassigned;
       bucket.push(record);
     }
-    const activity = /* @__PURE__ */ new Map();
-    for (const record of records) activity.set(record.id, await lastActivityAt(record));
+    const activity = await lastActivities(records);
+    const brief = args.brief === true;
     const pub = (record) => {
       const out = publicSession(record, levels.get(record.id));
       out.last_activity_at = activity.get(record.id) ?? null;
-      return out;
+      if (!brief) return out;
+      return { id: out.id, title: out.title, runtime: out.runtime, live: out.live, archived: out.archived, access: out.access, last_activity_at: out.last_activity_at };
     };
     return {
       status: "completed",
@@ -2147,8 +2174,9 @@ function apply(ctx) {
       total_workspaces: workspaces.length,
       total_claude_workspaces: claudeGroups.size,
       total_sessions: records.length,
-      ordering: "\u6BCF\u4E2A sessions \u6570\u7EC4\u6309\u6700\u8FD1\u6D3B\u52A8\u65B0\u2192\u65E7\u987A\u5E8F\uFF08DSH \u7528 sessionQuery.listSessions \u987A\u5E8F\uFF0CDSH \u672A\u66B4\u9732\u7EDD\u5BF9\u6D3B\u52A8\u65F6\u95F4\uFF09\uFF1B\u542B archived \u4F1A\u8BDD\uFF0C\u6309 archived \u5B57\u6BB5\u5224\u65AD\u3002",
-      note: "workspaces \u662F DSH \u6CE8\u518C\u5DE5\u4F5C\u533A\uFF08\u542B\u7A7A\u533A\uFF09\uFF1Bclaude_workspaces \u6309 Claude \u4F1A\u8BDD\u7684 cwd \u5206\u7EC4\uFF08Claude Code \u65E0\u6CE8\u518C\u5DE5\u4F5C\u533A API\uFF0C\u7A7A\u76EE\u5F55\u4E0D\u53EF\u679A\u4E3E\uFF09\uFF1Bunassigned_sessions \u662F\u4E0D\u5C5E\u4E8E DSH \u6CE8\u518C\u5DE5\u4F5C\u533A\u6216\u8FD0\u884C\u65F6\u4E0D\u5728\u4E0A\u4E24\u7C7B\u7684\u4F1A\u8BDD\u3002"
+      ordering: "\u6BCF\u4E2A sessions \u6570\u7EC4\u6309\u6700\u8FD1\u6D3B\u52A8\u65B0\u2192\u65E7\u987A\u5E8F\uFF08DSH \u7528 sessionQuery.listSessions \u987A\u5E8F\uFF09\uFF1Blast_activity_at \u662F DSH \u6700\u8FD1\u7528\u6237 prompt \u65F6\u95F4\u6216 Claude lastModified\uFF0C\u53EF\u4E3A null\uFF1B\u542B archived \u4F1A\u8BDD\uFF0C\u6309 archived \u5B57\u6BB5\u5224\u65AD\u3002",
+      brief,
+      note: brief ? "brief \u89C6\u56FE\uFF1A\u6BCF\u6761 session \u4EC5 id/title/runtime/live/archived/access/last_activity_at\uFF1B\u8981 cwd/workspace_id \u7B49\u5B8C\u6574\u5B57\u6BB5\u4F20 brief:false\uFF0C\u6216 manage \u7528 session_manage action=list_workspaces\u3002" : "workspaces \u662F DSH \u6CE8\u518C\u5DE5\u4F5C\u533A\uFF08\u542B\u7A7A\u533A\uFF09\uFF1Bclaude_workspaces \u6309 Claude \u4F1A\u8BDD\u7684 cwd \u5206\u7EC4\uFF08Claude Code \u65E0\u6CE8\u518C\u5DE5\u4F5C\u533A API\uFF0C\u7A7A\u76EE\u5F55\u4E0D\u53EF\u679A\u4E3E\uFF09\uFF1Bunassigned_sessions \u662F\u4E0D\u5C5E\u4E8E DSH \u6CE8\u518C\u5DE5\u4F5C\u533A\u6216\u8FD0\u884C\u65F6\u4E0D\u5728\u4E0A\u4E24\u7C7B\u7684\u4F1A\u8BDD\u3002"
     };
   }
   async function manageStatus(args) {
@@ -2399,6 +2427,7 @@ function apply(ctx) {
       if (args.title !== void 0) {
         const renamed = await ctx.sessionController.rename({ sessionId: rawId, title: args.title.trim() });
         actual.title = renamed?.title ?? await titleOf(rawId);
+        if (actual.title) titleCache.set(rawId, { title: actual.title, at: Date.now() });
       } else {
         actual.title = await titleOf(rawId) || null;
       }
@@ -2494,6 +2523,7 @@ function apply(ctx) {
         const renamed = await ctx.sessionController.rename({ sessionId: rawId, title: wanted });
         actualTitle = renamed?.title ?? wanted;
       } else actualTitle = await titleOf(rawId);
+      if (actualTitle) titleCache.set(rawId, { title: actualTitle, at: Date.now() });
     } catch (error) {
       return { status: "failed", reason: "\u5206\u53C9\u4F1A\u8BDD\u5DF2\u521B\u5EFA\uFF0C\u4F46\u8BBE\u7F6E\u6807\u9898\u5931\u8D25\uFF1A" + errorText(error), session_id: id, from: target.id };
     }
@@ -2524,6 +2554,7 @@ function apply(ctx) {
     } catch (error) {
       return fail("\u91CD\u547D\u540D\u5931\u8D25\uFF1A" + errorText(error));
     }
+    titleCache.set(target.rawId, { title: finalTitle, at: Date.now() });
     await syncAll();
     return { status: "completed", to: target.id, title: finalTitle, previous_title: target.title || "" };
   }
@@ -2837,7 +2868,7 @@ function apply(ctx) {
       status: ["action", "to", "workspace"],
       fork: ["action", "to", "workspace", "title", "at_seq"],
       rename: ["action", "to", "workspace", "title"],
-      list_workspaces: ["action"],
+      list_workspaces: ["action", "brief"],
       create: ["action", "runtime", "workspace", "title", "mode", "permission", "model", "provider", "reasoning_effort", "message", "expect_reply", "access"],
       stop: ["action", "to", "workspace"],
       release: ["action", "to", "workspace"],
@@ -2935,6 +2966,7 @@ function apply(ctx) {
         limit: { type: "integer", minimum: 1, maximum: 200, description: "list\uFF1A\u6BCF\u9875\u6761\u6570\uFF0C\u9ED8\u8BA4 50\uFF0C\u6700\u5927 200\u3002" },
         offset: { type: "integer", minimum: 0, description: "list\uFF1A\u5206\u9875\u504F\u79FB\uFF0C\u9ED8\u8BA4 0\uFF1B\u7528\u8FD4\u56DE\u7684 next_offset \u7FFB\u9875\u3002" },
         cursor: { type: "string", description: "search\uFF1ADSH \u5168\u6587\u641C\u7D22\u7684\u4E0A\u4E00\u9875 next_cursor\u3002" },
+        brief: { type: "boolean", description: "list_workspaces\uFF1Atrue \u53EA\u56DE\u7CBE\u7B80\u4F1A\u8BDD\u5B57\u6BB5\uFF08id/title/runtime/live/archived/access/last_activity_at\uFF09\uFF1B\u9ED8\u8BA4 false \u5168\u91CF\u3002session_workspaces \u5DE5\u5177\u9ED8\u8BA4 true\u3002" },
         title: { type: "string", description: "create/fork/rename\uFF1A\u4F1A\u8BDD\u6807\u9898\uFF08rename \u5FC5\u586B\uFF0C\u957F\u5EA6\u2264200\uFF09\uFF1Bfork \u7701\u7565\u65F6\u6309\u6E90\u6807\u9898 (1) \u9012\u589E\u3002" },
         at_seq: { type: "integer", minimum: 0, description: "fork\uFF1A\u53EF\u9009\uFF0C\u6E90\u4F1A\u8BDD\u67D0\u4E2A\u4E8B\u4EF6\u7684 seq\uFF08\u542B\u8FB9\u754C\uFF09\u3002\u7701\u7565\u65F6\u53D6\u6700\u8FD1\u5DF2\u5B8C\u6210\u8F6E\u6B21\uFF1B\u5206\u53C9\u53EF\u542B\u6B63\u5728\u8FDB\u884C\u7684\u8F6E\u6B21\uFF08\u5BBF\u4E3B\u4F1A\u8865 closers\uFF09\u3002" },
         mode: { type: "string", description: "create\uFF1ADSH \u7684 agent preset / \u6A21\u5F0F id\uFF1BClaude \u65E0\u72EC\u7ACB\u540C\u4E49 mode\u3002" },
@@ -2962,14 +2994,14 @@ function apply(ctx) {
   };
   const sessionWorkspaces = {
     name: "session_workspaces",
-    description: "\u53EA\u8BFB\u76EE\u5F55\uFF08\u8054\u7EDC\u6863\u5373\u53EF\uFF09\uFF1A\u4E00\u6B21\u5217\u51FA DSH \u6CE8\u518C\u5DE5\u4F5C\u533A\uFF08\u542B\u7A7A\u5DE5\u4F5C\u533A\uFF09\u548C Claude Code cwd \u5206\u7EC4\uFF0C\u4EE5\u53CA\u5404\u533A\u7684\u5168\u90E8\u4E3B\u4F1A\u8BDD\uFF08\u6807\u9898\u3001workspace_id\u3001\u5728\u7EBF/\u8FD0\u884C/\u5F52\u6863/access\uFF09\u3002\u7B49\u4EF7\u4E8E session_manage action=list_workspaces\u3002",
-    parameters: { type: "object", properties: {}, additionalProperties: false },
+    description: "\u53EA\u8BFB\u76EE\u5F55\uFF08\u8054\u7EDC\u6863\u5373\u53EF\uFF09\uFF1A\u4E00\u6B21\u5217\u51FA DSH \u6CE8\u518C\u5DE5\u4F5C\u533A\uFF08\u542B\u7A7A\u5DE5\u4F5C\u533A\uFF09\u548C Claude Code cwd \u5206\u7EC4\uFF0C\u4EE5\u53CA\u5404\u533A\u7684\u5168\u90E8\u4E3B\u4F1A\u8BDD\u3002\u9ED8\u8BA4 brief\uFF1A\u6BCF\u4F1A\u8BDD\u4EC5 id/title/runtime/live/archived/access/last_activity_at\uFF08\u66F4\u7701\u4E0A\u4E0B\u6587\uFF09\uFF1Bbrief:false \u56DE\u5B8C\u6574\u5B57\u6BB5\uFF08\u542B cwd/workspace_id \u7B49\uFF09\u3002\u7B49\u4EF7\u4E8E session_manage action=list_workspaces\u3002",
+    parameters: { type: "object", properties: { brief: { type: "boolean", description: "\u9ED8\u8BA4 true \u7CBE\u7B80\u4F1A\u8BDD\u5B57\u6BB5\uFF1Bfalse \u56DE\u5B8C\u6574\u5B57\u6BB5\u3002" } }, additionalProperties: false },
     output: outputShape,
     execute: async (args, exec) => {
       try {
         const auth = await authorized(exec, "contact");
         if (auth.error) return lossless(auth.error);
-        return lossless(await manageListWorkspaces(args, auth));
+        return lossless(await manageListWorkspaces({ brief: args?.brief === false ? false : true }, auth));
       } catch (error) {
         logWarn("session-manager: session_workspaces \u5931\u8D25", error);
         return lossless(fail(errorText(error)));

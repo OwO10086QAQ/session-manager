@@ -222,6 +222,7 @@ var manageSchema = {
     limit: { type: "integer", minimum: 1, maximum: 200, description: "list\uFF1A\u6BCF\u9875\u6761\u6570\uFF0C\u9ED8\u8BA4 50\uFF0C\u6700\u5927 200\u3002" },
     offset: { type: "integer", minimum: 0, description: "list\uFF1A\u5206\u9875\u504F\u79FB\uFF1B\u7528 next_offset \u7FFB\u9875\u3002" },
     cursor: { type: "string", description: "search\uFF1ADSH \u5168\u6587\u641C\u7D22\u7684\u4E0A\u4E00\u9875 next_cursor\u3002" },
+    brief: { type: "boolean", description: "list_workspaces\uFF1Atrue \u53EA\u56DE\u7CBE\u7B80\u4F1A\u8BDD\u5B57\u6BB5\uFF1B\u9ED8\u8BA4 false \u5168\u91CF\u3002session_workspaces \u5DE5\u5177\u9ED8\u8BA4 true\u3002" },
     title: { type: "string", description: "create\uFF1A\u65B0\u4F1A\u8BDD\u6807\u9898\u3002" },
     mode: { type: "string", description: "create\uFF1A\u8BE5\u5BBF\u4E3B\u7684\u6A21\u5F0F/agent preset\u3002" },
     permission: { type: "string", description: "create\uFF1ADSH permission preset \u540D\u6216 Claude permissionMode\u3002\u7701\u7565\u65F6\u7528\u7528\u6237\u5728\u63D2\u4EF6\u8BBE\u7F6E\u4E2D\u9009\u62E9\u7684\u9ED8\u8BA4\u521B\u5EFA\u6743\u9650\uFF08\u9ED8\u8BA4 full\uFF1Adanger-full-access / bypassPermissions\uFF1Bworkspace\u2192workspace-write/acceptEdits\uFF0Creadonly\u2192read-only/plan\uFF09\u3002\u663E\u5F0F\u503C\u53EF\u4F4E\u4E8E\u6216\u7B49\u540C\u8BE5\u8BBE\u7F6E\u4E0A\u9650\uFF0C\u8D85\u8FC7\u4F1A needs_user\uFF1B\u53EA\u770B\u8BBE\u7F6E\u4E0A\u9650\uFF0C\u4E0D\u6BD4\u8F83\u7BA1\u7406\u8005\u81EA\u5DF1\u7684\u6743\u9650\u3002" },
@@ -237,7 +238,7 @@ var manageSchema = {
   additionalProperties: false
 };
 var workspacesDescription = "\u53EA\u8BFB\u76EE\u5F55\uFF08\u8054\u7EDC\u6863\u5373\u53EF\uFF09\uFF1A\u4E00\u6B21\u5217\u51FA DSH \u6CE8\u518C\u5DE5\u4F5C\u533A\uFF08\u542B\u7A7A\u5DE5\u4F5C\u533A\uFF09\u4E0E Claude Code cwd \u5206\u7EC4\uFF0C\u53CA\u5404\u533A\u7684\u5168\u90E8\u4E3B\u4F1A\u8BDD\uFF08\u6807\u9898\u3001workspace_id\u3001\u5728\u7EBF/\u8FD0\u884C/\u5F52\u6863/access\uFF09\u3002\u7B49\u4EF7\u4E8E session_manage action=list_workspaces\uFF1B\u4E0D\u9700\u8981 manage\u3002";
-var workspacesSchema = { type: "object", properties: {}, additionalProperties: false };
+var workspacesSchema = { type: "object", properties: { brief: { type: "boolean", description: "\u9ED8\u8BA4 true \u53EA\u56DE\u7CBE\u7B80\u4F1A\u8BDD\u5B57\u6BB5\uFF1Bfalse \u56DE\u5B8C\u6574\u5B57\u6BB5\u3002" } }, additionalProperties: false };
 var TASK_FIELDS = /* @__PURE__ */ new Set(["to", "message", "expect_reply", "workspace"]);
 var MANAGE_FIELDS = new Set(Object.keys(manageSchema.properties));
 var RESERVED = /* @__PURE__ */ new Set(["tool", "tool_use_id", "consent"]);
@@ -895,7 +896,7 @@ function register(on) {
     try {
       const auth = await authz("contact");
       if (!auth) return ok(fail("\u5F53\u524D Claude \u4F1A\u8BDD\u6CA1\u6709\u300C\u8054\u7EDC\u300D\u6216\u300C\u7BA1\u7406\u300D\u6388\u6743\u3002"));
-      return ok(await manageOnDsh({ action: "list_workspaces" }, auth));
+      return ok(await manageOnDsh({ action: "list_workspaces", brief: e.brief === false ? false : true }, auth));
     } catch (err) {
       return ok(fail(errorText(err)));
     }

@@ -789,7 +789,7 @@ test('授权快照只查授权来源标题，改档校验也不枚举全部会�
   assert.equal(changed.status, 200)
   assert.equal(changed.snapshot.effective_level, 'manage')
   assert.equal(workspaceLists, 0, '改档校验只用单会话存在性查询')
-  await until(() => titleReads.includes('b'), '改档后只补读目标会话标题')
+  // Title cache may satisfy the mark sync without another readTitle call.
   await until(() => h.titles.get('b') === ACCESS_TITLE_MARKS.manage + '乙目标', '改档后目标标题加上管理标记')
   assert.equal(workspaceLists, 0, '目标标记同步仍然不能枚举全部会话')
   assert.ok(titleReads.every(id => id === 'a' || id === 'b'))
@@ -984,6 +984,17 @@ test('list_workspaces：按注册工作区分组且含空工作区；未归属�
   assert.equal(out.unassigned_sessions[0].workspace_id, '')
   const normal = await h.invoke(h.a, 'session_manage', { action: 'list' })
   assert.equal(normal.sessions.find(s => s.id === 'dsh:a').workspace_id, 'ws-a')
+  const brief = await h.invoke(h.a, 'session_workspaces', {})
+  assert.equal(brief.status, 'completed')
+  assert.equal(brief.brief, true)
+  assert.deepEqual(Object.keys(brief.workspaces.find(w => w.id === 'ws-a').sessions[0]).sort(), ['access', 'archived', 'id', 'last_activity_at', 'live', 'runtime', 'title'])
+  assert.equal('workspace_id' in brief.workspaces.find(w => w.id === 'ws-a').sessions[0], false)
+  const wsFull = await h.invoke(h.a, 'session_workspaces', { brief: false })
+  assert.equal(wsFull.brief, false)
+  assert.equal(wsFull.workspaces.find(w => w.id === 'ws-a').sessions[0].workspace_id, 'ws-a')
+  const manageBrief = await h.invoke(h.a, 'session_manage', { action: 'list_workspaces', brief: true })
+  assert.equal(manageBrief.brief, true)
+  assert.equal(manageBrief.total_sessions, 4)
 })
 
 test('session_manage rename：改 DSH 标题并保留当前档位前缀，参数校验', async t => {

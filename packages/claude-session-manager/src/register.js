@@ -216,6 +216,7 @@ const manageSchema = {
     limit: { type: 'integer', minimum: 1, maximum: 200, description: 'list：每页条数，默认 50，最大 200。' },
     offset: { type: 'integer', minimum: 0, description: 'list：分页偏移；用 next_offset 翻页。' },
     cursor: { type: 'string', description: 'search：DSH 全文搜索的上一页 next_cursor。' },
+    brief: { type: 'boolean', description: 'list_workspaces：true 只回精简会话字段；默认 false 全量。session_workspaces 工具默认 true。' },
     title: { type: 'string', description: 'create：新会话标题。' },
     mode: { type: 'string', description: 'create：该宿主的模式/agent preset。' },
     permission: { type: 'string', description: 'create：DSH permission preset 名或 Claude permissionMode。省略时用用户在插件设置中选择的默认创建权限（默认 full：danger-full-access / bypassPermissions；workspace→workspace-write/acceptEdits，readonly→read-only/plan）。显式值可低于或等同该设置上限，超过会 needs_user；只看设置上限，不比较管理者自己的权限。' },
@@ -232,7 +233,7 @@ const manageSchema = {
 }
 
 const workspacesDescription = '只读目录（联络档即可）：一次列出 DSH 注册工作区（含空工作区）与 Claude Code cwd 分组，及各区的全部主会话（标题、workspace_id、在线/运行/归档/access）。等价于 session_manage action=list_workspaces；不需要 manage。'
-const workspacesSchema = { type: 'object', properties: {}, additionalProperties: false }
+const workspacesSchema = { type: 'object', properties: { brief: { type: 'boolean', description: '默认 true 只回精简会话字段；false 回完整字段。' } }, additionalProperties: false }
 
 const TASK_FIELDS = new Set(['to', 'message', 'expect_reply', 'workspace'])
 const MANAGE_FIELDS = new Set(Object.keys(manageSchema.properties))
@@ -795,7 +796,7 @@ export function register(on) {
     try {
       const auth = await authz('contact')
       if (!auth) return ok(fail('当前 Claude 会话没有「联络」或「管理」授权。'))
-      return ok(await manageOnDsh({ action: 'list_workspaces' }, auth))
+      return ok(await manageOnDsh({ action: 'list_workspaces', brief: e.brief === false ? false : true }, auth))
     } catch (err) { return ok(fail(errorText(err))) }
   })
 
