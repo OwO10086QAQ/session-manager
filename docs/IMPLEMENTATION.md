@@ -189,6 +189,9 @@
 - **search**：DSH `session_manage action=search {query, runtime?, workspace?, limit?, cursor?}`（默认 limit 20，1–100）。优先 `sessionQuery.searchSessions({query, limit, cursor})`，按 `hit.header.id` 找 main record，返回 `snippet / match_type:'content' / match_time / match_seq / next_cursor`；若错误含 `session search is disabled`（本机部署 session-query 索引 `openAt:"never"`）则 fallback：对 DSH main record 逐个 `sessionQuery.readSession(rawId).events` 反向扫描 user/assistant 文本（`eventSearchText`），返回 snippet/seq/time，`search_mode:'scan'`、`next_cursor:null`（约 3.7s/80 sessions）。Claude 无官方全文 API，用 title/title_aliases 做 metadata 匹配（`match_type:'metadata'`），note 说明。Claude 管理者 search 经 relay 到 DSH。
 - 真机：reload 后 `session_workspaces` 返回 4/15/80；`list limit:3` 返回 3 条/next_offset 3，`last_activity_at` 存在；`search "工作区"` 在索引禁用下 fallback 成功（3.66s，snippet+seq）。admin-daemon 复用了旧进程；当时 managed_by_plugin=0，SIGTERM 安全重启后 Claude 的 `last_activity_at`（lastModified）出现。
 - 测试：Node **56**（新增 rename、list 分页+活动时间、search 索引 mock、search disabled fallback；contact session_workspaces 断言加在现有 visibility 用例）/ Claude **10**；`claude plugin validate` 通过（仅可选 icon 警告）、`git diff --check` 通过。
+- **Claude 真机（2026-12-25 00:15–00:21，Claude 9989 测试会话）**：contact 时工具清单有 `session_workspaces` + `session_task`、没有 `session_manage`；实际调 `session_workspaces` 得到 4 个工作区/15 cwd 组/80 会话/15 个 claude_workspaces。用户提醒当前会话是 manage 后临时给 9989 manage 实测：`list limit:2` / `offset:2` 正常（total=27 是 Claude 本地合并视图：26 个 Claude + 1 个在线 DSH；看全部 DSH 用 session_workspaces/list_workspaces）；`search 工作区` 返回 `search_mode:'scan'`、`match_type:'content'`、snippet/match_seq；`rename` 自己为「Claude 实测会话」返回 `M · Claude 实测会话`。
+- **发现并修**：Claude 管理者的 `list` 中 DSH 来源行缺 `last_activity_at` 字段（Claude 行有数字）→ Claude `publicSession` 对无 lastModified 的行显式给 `last_activity_at:null`，并在 release→resume 重新加载后验证 3 行字段都在（DSH 行 null）。测完已把 9989 降回 contact（标题 `C · Claude 实测会话`）。修复后 Node 56 / Claude 10 仍全过。
+
 
 ## 与 v0.3 设计相比的边界 / 未兑现
 

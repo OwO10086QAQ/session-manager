@@ -286,7 +286,7 @@ function register(on) {
       archived: Boolean(rec.archived),
       managed_by_plugin: Boolean(rec.managed_by_plugin),
       access: level,
-      ...typeof rec.lastModified === "number" ? { last_activity_at: rec.lastModified } : {},
+      last_activity_at: typeof rec.lastModified === "number" ? rec.lastModified : null,
       ...Array.isArray(rec.occupied_by) && rec.occupied_by.length ? { occupied_by: rec.occupied_by } : {}
     };
   }
