@@ -174,11 +174,11 @@
 ### `session_manage list_workspaces`（2026-12-24 用户反馈）
 
 - 用户让 Claude 测试会话查「DSH 都有哪些工作区、每个工作区有哪些会话」；对方只有 contact（只有 session_task，没有 session_manage），且旧 `list` 是平铺 50 条、没有工作区对象/空工作区、也没有 workspace_id/最近活动，只能约 10 次 Bash 手扒 `~/.dsh/storages/workspace.json`、presence、projcache、zstd 会话日志。
-- DSH 侧新增 `session_manage action=list_workspaces`（仍要求 manage）：用 `ctx.workspaceRegistry.list()` 拿全部注册工作区（含 `sessions:[]` 的空工作区）并按 `workspaceId` 把 `getMainRecords()` 分到各区；`unassigned_sessions` 单列不属于任何注册工作区的会话（cwd fallback、Claude 会话等）；返回每区 id/title/path/updated_at/session_count/live_count/archived_count/sessions，和 total_workspaces/total_sessions/ordering。
+- DSH 侧新增 `session_manage action=list_workspaces`（仍要求 manage）：用 `ctx.workspaceRegistry.list()` 拿全部注册工作区（含 `sessions:[]` 的空工作区）并按 `workspaceId` 把 `getMainRecords()` 分到各区；`unassigned_sessions` 单列不属于 DSH 注册工作区的 DSH 会话；`claude_workspaces` 按 Claude 会话的 `cwd/workspacePath` 分组（Claude Code 无注册工作区 API，来源 admin.list → SDK listSessions({limit:1000})，空目录不可枚举）；返回每区 id/title/path/updated_at/session_count/live_count/archived_count/sessions，和 total_workspaces/total_claude_workspaces/total_sessions/ordering/note。
 - `publicSession` 增 `workspace_id`（普通 list 也可见）。每区 sessions 按 `sessionQuery.listSessions()` 的最近优先顺序（DSH 未暴露绝对活动时间，返回 ordering 明示）；含 archived 会话并带 archived 标记，不做 50 条截断。
-- Claude 侧 `manageSchema.action` 加 `list_workspaces`，`manageHandler` 见该 action 直接 `manageOnDsh(e)` → `relay.manage` → DSH 的 manageHandler（同一条 manage 权限校验），所以 Claude 管理者的 list_workspaces 用的也是 DSH 注册工作区数据。
+- Claude 侧 `manageSchema.action` 加 `list_workspaces`，`manageHandler` 见该 action 直接 `manageOnDsh(e)` → `relay.manage` → DSH 的 manageHandler（同一条 manage 权限校验），所以 Claude 管理者的 list_workspaces 用的也是同一份 DSH 工作区+Claude cwd 数据。
 - 已知限制：contact 档只有 `session_task`，仍看不到 session_manage / list_workspaces（可用 `/sess m` 升 manage；如要 contact 只读入口需另加工具/权限面）。
-- 测试（Node 52 / Claude 10）：新增 `list_workspaces` 端到端用例，新建空工作区、游离 cwd 会话、归档一个会话，断言 3 个工作区、空区仍在、unassigned 单列、workspace_id/archived/access 正确。
+- 测试（Node 52 / Claude 10）：新增 `list_workspaces` 端到端用例，新建空工作区、游离 cwd 会话、归档一个会话，断言 3 个 DSH 工作区、空区仍在、unassigned 单列、workspace_id/archived/access 正确；并加一条 Claude presence 会话断言 claude_workspaces 按 cwd 分组、total_claude_workspaces/total_sessions 正确。
 - **实测被 HMR 卡住**：写完并 `npm run build` 后调用 `plugin_manager set_plugin`（本会话、subagent、另一个 DSH 会话都试）均得到 `operation-error: HMR transactions cannot be nested`；旧插件仍在运行（`list_workspaces` 返回“未知 action”，`fiberPhase: active`）。因此新 action 目前只经过 harness 自动化验证，未真机调用；需要退出/重启 DSH（或别的方式重置 HMR）后再实测，启动时直接加载新代码即可。
 
 ## 与 v0.3 设计相比的边界 / 未兑现
