@@ -116,6 +116,13 @@ async function harness({ waitMs = 1200, callerPermission = 'workspace-write', de
 
   Object.assign(h.workspaceRegistry, {
     list: async () => h.workspaces,
+    create: async (inputPath, title) => {
+      const existing = h.workspaces.find(w => w.path === inputPath)
+      if (existing) return existing
+      const ws = { id: 'ws-new-' + (h.workspaces.length + 1), title: title || inputPath.split('/').filter(Boolean).pop(), path: inputPath, sessionIds: [] }
+      h.workspaces.push(ws)
+      return ws
+    },
     archiveSession: async id => {
       const agent = h.agents.get(String(id))
       if (agent?.status === 'running') { const e = new Error('active'); e.name = 'WorkspaceActiveSessionError'; throw e }
@@ -421,6 +428,27 @@ test('create 的默认执行权限由用户插件设置控制、不能超过上�
   const grants = await h.ledger.listGrants({ target: delegated.session_id })
   assert.ok(grants.some(g => g.source.kind === 'session' && g.source.sessionId === 'dsh:a' && g.level === 'contact'))
   assert.equal(h.createCalls, 3)
+})
+
+test('create 可以给未注册的绝对目录新建 DSH 工作区并立刻在其中建会话；未知名字不误建', async t => {
+  const h = await harness()
+  t.after(() => h.cleanup())
+  await h.ledger.grantByUser('dsh:a', 'manage')
+  await until(() => !!h.tool(h.a, 'session_manage'), '管理工具出现')
+  const out = await h.invoke(h.a, 'session_manage', { action: 'create', workspace: '/work/新工作区', title: '新工作区的首会话' })
+  assert.equal(out.status, 'completed')
+  assert.match(out.session_id, /^dsh:new-/)
+  const ws = h.workspaces.find(w => w.path === '/work/新工作区')
+  assert.ok(ws, '绝对目录应被注册成 DSH 工作区')
+  assert.equal(ws.title, '新工作区')
+  assert.deepEqual(ws.sessionIds, [out.session_id.slice(4)])
+  assert.equal(h.agents.get(out.session_id.slice(4)).session.header.cwd, '/work/新工作区')
+  assert.equal(h.createCalls, 1)
+  const countBefore = h.workspaces.length
+  const missing = await h.invoke(h.a, 'session_manage', { action: 'create', workspace: '不存在的名字' })
+  assert.equal(missing.status, 'unreachable')
+  assert.equal(h.workspaces.length, countBefore, '普通名字不能在找不到工作区时被当成新目录创建')
+  assert.equal(h.createCalls, 1, '未找到工作区时不能先建空会话')
 })
 
 test('跨宿主：发布 DSH presence，DSH→Claude 请求进 Claude 信箱，Claude→DSH 请求被送达并回执', async t => {

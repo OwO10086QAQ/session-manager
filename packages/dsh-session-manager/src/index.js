@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import { basename } from 'node:path'
+import { basename, isAbsolute } from 'node:path'
 import { execFile } from 'node:child_process'
 import { stat } from 'node:fs/promises'
 import { fileURLToPath } from 'node:url'
@@ -428,6 +428,18 @@ export function apply(ctx) {
         || norm(workspace.path).includes(q)
         || norm(workspace.title).includes(q))
       if (hits.length === 0) {
+        // A manager may create the first session of a brand-new project. Only
+        // an explicit absolute directory is eligible; names still require an
+        // existing workspace. The host registry owns canonicalization, the
+        // directory check, persistence and reusing a same-path workspace.
+        if (isAbsolute(workspaceArg)) {
+          try {
+            const created = await ctx.workspaceRegistry.create(workspaceArg, basename(workspaceArg))
+            if (created && created.id !== undefined) return { ok: true, workspace: created }
+          } catch (error) {
+            return { ok: false, out: fail('没有找到工作区，也无法把这个绝对目录注册为 DSH 工作区：' + errorText(error)) }
+          }
+        }
         return {
           ok: false,
           out: { status: 'unreachable', reason: '没有找到工作区：' + workspaceArg, candidates: workspaces.map(w => ({ id: String(w.id), title: w.title, path: w.path })) },
@@ -1454,7 +1466,7 @@ export function apply(ctx) {
 
   const sessionTask = {
     name: 'session_task',
-    description: '向另一个主会话（DSH 或已接入的 Claude Code，可跨工作区）发一条具体请求或告知。to 用稳定 ID 或唯一标题；结果模糊会返回 candidates 且不发送。expect_reply 默认 true：DSH 目标本轮结束可直接返回最终答复；超时或跨宿主时返回 accepted 和 request_id，不用轮询或重发，宿主会送一次可见回执。expect_reply=false 投递成功即 delivered。',
+    description: '向另一个主会话（DSH 或已接入的 Claude Code，可跨工作区）发一条具体请求或告知。to 用稳定 ID 或唯一标题；结果模糊会返回 candidates 且不发送。expect_reply 默认 true：DSH 目标本轮结束可直接返回最终答复；超时或跨宿主时返回 accepted 和 request_id，不用轮询或重发，宿主会送一次可见回执。收到 accepted 后请先结束本轮，等宿主把回执作为下一条消息送来再继续，不要在同一回合 sleep 等。expect_reply=false 投递成功即 delivered。',
     parameters: {
       type: 'object',
       properties: {
@@ -1480,7 +1492,7 @@ export function apply(ctx) {
       properties: {
         action: { type: 'string', enum: ['list', 'status', 'create', 'stop', 'release', 'resume', 'archive', 'unarchive', 'delete', 'grant', 'revoke', 'list_access'] },
         to: { type: 'string', description: '目标主会话的稳定 ID 或唯一标题（大多数 action 必填）。' },
-        workspace: { type: 'string', description: '工作区名或路径：按标题匹配目标时作限定；list 时作筛选；create 时指定新会话所在工作区。' },
+        workspace: { type: 'string', description: '工作区名或路径：按标题匹配目标时作限定；list 时作筛选；create 时指定新会话所在工作区。create DSH 时，给一个已存在但未注册的绝对目录路径会先新建并注册该 DSH 工作区。' },
         query: { type: 'string', description: 'list：按标题、ID 或工作区筛选的子串。' },
         runtime: { type: 'string', description: 'list：dsh、claude 或 all；create：dsh 或 claude（省略用本宿主）。' },
         include_archived: { type: 'boolean', description: 'list：是否也列出已归档会话。' },

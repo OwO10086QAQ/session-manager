@@ -1,6 +1,6 @@
 // packages/dsh-session-manager/src/index.js
 import { randomUUID as randomUUID3 } from "node:crypto";
-import { basename } from "node:path";
+import { basename, isAbsolute } from "node:path";
 import { execFile } from "node:child_process";
 import { stat } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
@@ -1215,6 +1215,14 @@ function apply(ctx) {
       const q = norm(workspaceArg);
       const hits = workspaces.filter((workspace) => norm(workspace.id) === q || norm(workspace.path) === q || norm(workspace.title) === q || norm(workspace.path).includes(q) || norm(workspace.title).includes(q));
       if (hits.length === 0) {
+        if (isAbsolute(workspaceArg)) {
+          try {
+            const created = await ctx.workspaceRegistry.create(workspaceArg, basename(workspaceArg));
+            if (created && created.id !== void 0) return { ok: true, workspace: created };
+          } catch (error) {
+            return { ok: false, out: fail("\u6CA1\u6709\u627E\u5230\u5DE5\u4F5C\u533A\uFF0C\u4E5F\u65E0\u6CD5\u628A\u8FD9\u4E2A\u7EDD\u5BF9\u76EE\u5F55\u6CE8\u518C\u4E3A DSH \u5DE5\u4F5C\u533A\uFF1A" + errorText(error)) };
+          }
+        }
         return {
           ok: false,
           out: { status: "unreachable", reason: "\u6CA1\u6709\u627E\u5230\u5DE5\u4F5C\u533A\uFF1A" + workspaceArg, candidates: workspaces.map((w) => ({ id: String(w.id), title: w.title, path: w.path })) }
@@ -2370,7 +2378,7 @@ function apply(ctx) {
   };
   const sessionTask = {
     name: "session_task",
-    description: "\u5411\u53E6\u4E00\u4E2A\u4E3B\u4F1A\u8BDD\uFF08DSH \u6216\u5DF2\u63A5\u5165\u7684 Claude Code\uFF0C\u53EF\u8DE8\u5DE5\u4F5C\u533A\uFF09\u53D1\u4E00\u6761\u5177\u4F53\u8BF7\u6C42\u6216\u544A\u77E5\u3002to \u7528\u7A33\u5B9A ID \u6216\u552F\u4E00\u6807\u9898\uFF1B\u7ED3\u679C\u6A21\u7CCA\u4F1A\u8FD4\u56DE candidates \u4E14\u4E0D\u53D1\u9001\u3002expect_reply \u9ED8\u8BA4 true\uFF1ADSH \u76EE\u6807\u672C\u8F6E\u7ED3\u675F\u53EF\u76F4\u63A5\u8FD4\u56DE\u6700\u7EC8\u7B54\u590D\uFF1B\u8D85\u65F6\u6216\u8DE8\u5BBF\u4E3B\u65F6\u8FD4\u56DE accepted \u548C request_id\uFF0C\u4E0D\u7528\u8F6E\u8BE2\u6216\u91CD\u53D1\uFF0C\u5BBF\u4E3B\u4F1A\u9001\u4E00\u6B21\u53EF\u89C1\u56DE\u6267\u3002expect_reply=false \u6295\u9012\u6210\u529F\u5373 delivered\u3002",
+    description: "\u5411\u53E6\u4E00\u4E2A\u4E3B\u4F1A\u8BDD\uFF08DSH \u6216\u5DF2\u63A5\u5165\u7684 Claude Code\uFF0C\u53EF\u8DE8\u5DE5\u4F5C\u533A\uFF09\u53D1\u4E00\u6761\u5177\u4F53\u8BF7\u6C42\u6216\u544A\u77E5\u3002to \u7528\u7A33\u5B9A ID \u6216\u552F\u4E00\u6807\u9898\uFF1B\u7ED3\u679C\u6A21\u7CCA\u4F1A\u8FD4\u56DE candidates \u4E14\u4E0D\u53D1\u9001\u3002expect_reply \u9ED8\u8BA4 true\uFF1ADSH \u76EE\u6807\u672C\u8F6E\u7ED3\u675F\u53EF\u76F4\u63A5\u8FD4\u56DE\u6700\u7EC8\u7B54\u590D\uFF1B\u8D85\u65F6\u6216\u8DE8\u5BBF\u4E3B\u65F6\u8FD4\u56DE accepted \u548C request_id\uFF0C\u4E0D\u7528\u8F6E\u8BE2\u6216\u91CD\u53D1\uFF0C\u5BBF\u4E3B\u4F1A\u9001\u4E00\u6B21\u53EF\u89C1\u56DE\u6267\u3002\u6536\u5230 accepted \u540E\u8BF7\u5148\u7ED3\u675F\u672C\u8F6E\uFF0C\u7B49\u5BBF\u4E3B\u628A\u56DE\u6267\u4F5C\u4E3A\u4E0B\u4E00\u6761\u6D88\u606F\u9001\u6765\u518D\u7EE7\u7EED\uFF0C\u4E0D\u8981\u5728\u540C\u4E00\u56DE\u5408 sleep \u7B49\u3002expect_reply=false \u6295\u9012\u6210\u529F\u5373 delivered\u3002",
     parameters: {
       type: "object",
       properties: {
@@ -2400,7 +2408,7 @@ function apply(ctx) {
       properties: {
         action: { type: "string", enum: ["list", "status", "create", "stop", "release", "resume", "archive", "unarchive", "delete", "grant", "revoke", "list_access"] },
         to: { type: "string", description: "\u76EE\u6807\u4E3B\u4F1A\u8BDD\u7684\u7A33\u5B9A ID \u6216\u552F\u4E00\u6807\u9898\uFF08\u5927\u591A\u6570 action \u5FC5\u586B\uFF09\u3002" },
-        workspace: { type: "string", description: "\u5DE5\u4F5C\u533A\u540D\u6216\u8DEF\u5F84\uFF1A\u6309\u6807\u9898\u5339\u914D\u76EE\u6807\u65F6\u4F5C\u9650\u5B9A\uFF1Blist \u65F6\u4F5C\u7B5B\u9009\uFF1Bcreate \u65F6\u6307\u5B9A\u65B0\u4F1A\u8BDD\u6240\u5728\u5DE5\u4F5C\u533A\u3002" },
+        workspace: { type: "string", description: "\u5DE5\u4F5C\u533A\u540D\u6216\u8DEF\u5F84\uFF1A\u6309\u6807\u9898\u5339\u914D\u76EE\u6807\u65F6\u4F5C\u9650\u5B9A\uFF1Blist \u65F6\u4F5C\u7B5B\u9009\uFF1Bcreate \u65F6\u6307\u5B9A\u65B0\u4F1A\u8BDD\u6240\u5728\u5DE5\u4F5C\u533A\u3002create DSH \u65F6\uFF0C\u7ED9\u4E00\u4E2A\u5DF2\u5B58\u5728\u4F46\u672A\u6CE8\u518C\u7684\u7EDD\u5BF9\u76EE\u5F55\u8DEF\u5F84\u4F1A\u5148\u65B0\u5EFA\u5E76\u6CE8\u518C\u8BE5 DSH \u5DE5\u4F5C\u533A\u3002" },
         query: { type: "string", description: "list\uFF1A\u6309\u6807\u9898\u3001ID \u6216\u5DE5\u4F5C\u533A\u7B5B\u9009\u7684\u5B50\u4E32\u3002" },
         runtime: { type: "string", description: "list\uFF1Adsh\u3001claude \u6216 all\uFF1Bcreate\uFF1Adsh \u6216 claude\uFF08\u7701\u7565\u7528\u672C\u5BBF\u4E3B\uFF09\u3002" },
         include_archived: { type: "boolean", description: "list\uFF1A\u662F\u5426\u4E5F\u5217\u51FA\u5DF2\u5F52\u6863\u4F1A\u8BDD\u3002" },

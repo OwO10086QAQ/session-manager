@@ -12,21 +12,21 @@
 
 ## 自动化回归
 
-最后运行：`npm run build`（5 个 bundle）→ `npm test`（**36 条通过**）→ `npm run test:claude`（**7 条通过**）→ `claude plugin validate packages/claude-session-manager`（通过，仅缺可选 icon 警告）→ `git diff --check`。
+最后运行：`npm run build`（5 个 bundle）→ `npm test`（**37 条通过**）→ `npm run test:claude`（**7 条通过**）→ `claude plugin validate packages/claude-session-manager`（通过，仅缺可选 icon 警告）→ `git diff --check`。
 
 | 文件 | 覆盖 |
 |---|---|
 | `packages/core/test/ledger.test.js` | 10 条：默认无权限、升级/重复授权、转授上限、自授拒绝、断链、用户逐条/全部/按来源收回、账本无聊天正文 |
 | `packages/dsh-session-manager/test/client.test.js` | 2 条：浏览器模块加载、双语文案/插槽注册和字典 key 完整性 |
-| `packages/dsh-session-manager/test/plugin.test.js` | 10 条：默认零工具→热显形→撤回；重名不发送；超时 accepted + 一次回执；expect_reply=false；DSH 创建选项与停止/归档；跨宿主邮箱；Claude 管理者经邮箱路由 DSH 管理（实时重验、用户设置上限、access 不越级、首条请求回执、收回后拒绝）；同源用户 access API；用户默认创建权限设置接口（默认 full、切换三档、校验非法值）；授权快照只查授权来源标题、改档校验不枚举全部会话 |
+| `packages/dsh-session-manager/test/plugin.test.js` | 11 条：默认零工具→热显形→撤回；重名不发送；超时 accepted + 一次回执；expect_reply=false；DSH 创建选项与停止/归档；跨宿主邮箱；Claude 管理者经邮箱路由 DSH 管理（实时重验、用户设置上限、access 不越级、首条请求回执、收回后拒绝）；同源用户 access API；用户默认创建权限设置接口（默认 full、切换三档、校验非法值）；授权快照只查授权来源标题、改档校验不枚举全部会话；给未注册的绝对目录自动新建 DSH 工作区并建会话，未知名字不误建 |
 | `packages/core/test/access-marks.test.js` | 2 条：管理/联络标题前缀可加、可换档、可剥掉且不重复；只剥开头，不动名字里的同字 |
 | `packages/dsh-team-autonomy/test/team-autonomy.test.js` | 3 条：根可自决、子不可见不可调、省略 enabled 只读状态 |
 | `packages/claude-session-manager/tests/manager.test.ts` | 7 条：offer 按授权；恢复后首次提供带 `breakPromptCache`；同宿主 send 与自发 `prompt.submit`；Claude 管理者 list/create 与首条回执；Claude/DSH 生命周期路由且不透传宿主附加字段；默认权限来自插件设置、显式不得高于用户上限、access 默认 none 且不越级 |
 | `packages/claude-session-manager/test/claude-sdk-resume.test.js` | 3 条：仅生成 resume 调用/拒绝新会话参数；`sdk-ts` 只进子 claude 环境、argv 为 `--resume`；非法参数在启动前退出 2 |
 | `packages/claude-session-manager/test/session-activity.test.js` | 3 条：Claude 活动索引只认同 sessionId 且 PID 活的记录，孤儿/坏文件不影响；目录不存在返回空、本进程 PID 认作存活；条目读不了时抛错，不能当作无占用放行 |
-| `packages/claude-session-manager/test/background-cli.test.js` | 3 条：后台主会话参数带 --bg/--name/--plugin-dir、不带 --session-id；default 不再传 CLI 不识别的 mode；解析 --bg short id、只认 background 行、busy=working/busy |
+| `packages/claude-session-manager/test/background-cli.test.js` | 3 条：后台主会话参数带 --bg/--name/--plugin-dir 与 per-session --settings `{"crossSessionInbound":"accept"}`、不带 --session-id；default 不再传 CLI 不识别的 mode；解析 --bg short id、只认 background 行、busy=working/busy |
 
-## 真机验证（2026-12-24，DSH 0.3.0-rc.5 desktop；Claude Code 2.1.357）
+## 真机验证（2026-12-24，DSH 0.3.0-rc.5 desktop；Claude Code 2.1.358）
 
 ### DSH 图形入口
 
@@ -92,6 +92,16 @@
 - **Claude Code 用户命令**：`/sess [n|c|m]`（n 无 / c 联络 / m 管理；也接受完整单词；无参数显示当前档位）。helper `helper/session-access.js` 以用户身份直接写 Ledger（n 走 `revokeAllByUser`，撤销该会话全部来源），用 `CLAUDE_CODE_SESSION_ID`（没有则沿父进程读 `~/.claude/sessions/<pid>.json`）认当前会话，再用 `renameSession` 写标题前缀。这个本机 helper 不在模型工具表里，模型不能拿它给自己升权。
 - **命名空间与短入口**：Claude Code 2.1.358 对插件命令自动加 `/session-manager:` 前缀，而且官方文档说 `CLAUDE_PLUGIN_ROOT` 只在插件 skills 替换，插件 command 的 inline shell 里为空（实测 `Cannot find module '/helper/session-access.js'`）。所以插件内 command 已删除；短入口是 `packages/claude-session-manager/scripts/install-short-command.js` 安装到 `~/.claude/commands/sess.md` 的 user-level `/sess`，它用绝对路径直调本 checkout 的 helper。真机：隔离账本下 `claude -p --plugin-dir … "/sess c"` → contact、customTitle `C · /sess c`；同会话 `/sess m` → manage、`M · /sess c`；`/sess n` → 没有有效 grant、标题剥回 `/sess c`。首次裸 `/sess` 时插件命令只注册成 `/session-manager:sess`，所以当时 `/sess` 并没执行（模型自行兜底）；安装 personal command 后 transcript 不再出现新的 no-command 提醒。Claude Code 当前没有给 mods 暴露 `/effort` 式左右选档 UI，所以是参数式斜杠命令。
 - **设置页精简**：`/session-manager/overview` 不再调 `getMainRecords()` 全量枚举，只从 `ledger.levels()` 里 effective_level 非 none 的目标构建（用定向 `lookupTitles`）；未授权会话完全不在返回 JSON 里。`SettingsPage` 去掉搜索、运行时/档位/工作区筛选、归档开关、全量计数、来源链和行内改档，只保留已授权列表、每行「解除授权」（`set_level none` → 撤销全部来源）、默认创建权限三选一；顶部文案压成一句。真机截图确认「已授权会话 1」只列出当前管理会话，行有 `M · ` 标题与「解除授权」。
+
+### 关掉 dsh-session-bridge 后的跨宿主验收（2026-12-24）
+
+- **环境**：用户禁用 dsh-session-bridge 后，插件列表/工具列表均无 session_bridge_*；测试通过后用 `plugin_manager remove_bundle` 卸载 bundle 0.9.1（applied，包目录与 pnpm 依赖消失；profile patch 还保留一条 disabled 的旧 id）。
+- **Claude→Claude**：在 `/Volumes/1T/T` 用 `session_manage create`（Claude、title T、access manage）创建 T（`claude:87339551…`，实际 entrypoint cli）；T 自己 resume 离线的 9989（别名「你好」），用 session_task 问时间/天气（9989 答“就绪…我这边看不到”），收到后 grant contact，9989 发来问候请求并送达本会话：“你好呀！这是来自 Node.js/Claude Code 会话的问候，跨会话联络通道正常，随时可以找我。”
+- **Claude→新 DSH**：T 用 `session_manage create runtime=dsh workspace=/Volumes/1T/T1 title=T1` 新建工作区（348cfebf…）和 DSH 会话（dsh:session-62127d7e…）。在此之前 `create` 只能匹配已注册工作区；本轮先补了“绝对目录未注册 → `workspaceRegistry.create(path, basename(path))`，再建会话”，普通名字/相对路径仍不误建。T 问“1+1 等于几？”得“1+1 等于 2。”；随后授予 contact，标题变 `C · T1`，DSH 会话发出问候“你好呀～我是 T 在 T1 目录新建的 DSH 会话，过来打个招呼，请多关照！”并送达本会话。
+- **踩坑 1（已修）**：T 为 bypassPermissions 而 9989 是 SDK resume 的普通权限类；Claude Code 2.1.358 的 `crossSessionInbound` 默认按 permission class 比较，T 收到的跨会话消息被 held（`waitingFor: permission prompt`, `state: blocked`）。项目级 `.claude/settings.local.json` 的 accept 不生效（官方规则：项目/local 的值只有更严格才采用）；临时在 user `~/.claude/settings.json` 设 `crossSessionInbound: accept` 后 held 立即释放，测试后已还原原备份。产品级修复：`buildBackgroundCreateArgs` 给 `--bg` 创建的受管会话加 `--settings '{"crossSessionInbound":"accept"}'`（只影响该会话、不改用户全局；参数单测通过）。
+- **踩坑 2（已修）**：T 在 `session_task` 返回 accepted 后，于同一回合内 `sleep 30` / `sleep 45` 等回执；DSH 只能在本回合结束之后投递下一条消息，于是空等两轮。已在 DSH/Claude 两侧 `session_task` 描述补“收到 accepted 后先结束本轮，等回执作为下一条消息送达再继续，不要在同一回合 sleep”。
+- **踩坑 3（未改）**：Claude mod 的 fromTitle 来自本会话第一条非跨会话 user 文本，T 的 fromTitle 显示成启动引导语，9989 显示“你好”，不是当前标题；影响提示文案，不影响路由。
+- **清理与边界**：撤销 9989/T1/T 全部授权；T release 后删除 T 与两次 trust 探针的 Claude 会话、`/Volumes/1T/T`、T Claude 项目缓存与 bgKnown 条目；通过 DSH UI 删除 T1 工作区注册（workspace.json 中 id/session 引用消失），删除 T1 的 session 目录、projcache、presence、synapse 快照、read receipt 与 `/Volumes/1T/T1`；9989 已 release 回 live:false/managed:false/access:none。**DSH 没有删除会话的官方 API**：sessionController 无 delete，ctx.agents.get/list 只返回没有 dispose 的裸 Agent；T1 的磁盘数据已删，但当前 DSH 进程的内存里仍暂时有该 live agent（session_manage list/status 可查，presence 重现），需重启 DSH 后才从内存消失（本回合不能中断当前会话去重启验证）。
 
 ## 与 v0.3 设计相比的边界 / 未兑现
 
