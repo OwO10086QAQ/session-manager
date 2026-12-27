@@ -75,7 +75,7 @@ export function apply(ctx) {
   const arrivalTrace = new WeakMap()
   function latency(tr) {
     try {
-      void fs.mkdir(debugDir, { recursive: true, mode: 0o700 }) 
+      void fs.mkdir(debugDir, { recursive: true, mode: 0o700 })
         .then(() => fs.appendFile(latencyFile, JSON.stringify({ at: Date.now(), ...tr }) + '\n', { mode: 0o600 }))
         .catch(() => {})
     } catch {}
