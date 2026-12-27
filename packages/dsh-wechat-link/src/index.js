@@ -71,6 +71,15 @@ export function apply(ctx) {
   const debugDir = join(dataDir, 'debug')
   const debugInboxDir = join(debugDir, 'inbox')
   const debugOutboxFile = join(debugDir, 'outbox.jsonl')
+  const latencyFile = join(debugDir, 'latency.jsonl')
+  const arrivalTrace = new WeakMap()
+  function latency(tr) {
+    try {
+      void fs.mkdir(debugDir, { recursive: true, mode: 0o700 }) 
+        .then(() => fs.appendFile(latencyFile, JSON.stringify({ at: Date.now(), ...tr }) + '\n', { mode: 0o600 }))
+        .catch(() => {})
+    } catch {}
+  }
   let debugTimer = null
   let lastDebugAt = 0
   const DEBUG_CAPTURE_WINDOW_MS = 10 * 60 * 1000
@@ -355,7 +364,9 @@ export function apply(ctx) {
       const signal = controller.signal
       while (!disposed && !signal.aborted) {
         try {
+          const pollStartedAt = Date.now()
           const response = await api.getUpdates({ baseUrl: account.baseUrl, token: account.token, getUpdatesBuf: store.getUpdatesBuf, signal })
+          const pollGotAt = Date.now()
           if (signal.aborted) return
           const rejected = rejectedProviderResponse(response, ['errcode', 'ret'])
           if (rejected) {
@@ -377,6 +388,7 @@ export function apply(ctx) {
           })
           for (const message of msgs) {
             if (signal.aborted) return
+            arrivalTrace.set(message, { gotAt: pollGotAt, pollStartedAt, pollMs: pollGotAt - pollStartedAt, enqueuedAt: Date.now(), msgTime: message?.create_time_ms ?? weixinMessageTimestampMs(weixinMessageId(message)) ?? undefined })
             // Enqueue only: the intake phase is ordered, but waiting for a
             // turn's reply must not block getUpdates and follow-up messages.
             enqueueIntake(message)
@@ -476,15 +488,19 @@ export function apply(ctx) {
   }
 
   async function handleIncoming(message) {
+    const tr = arrivalTrace.get(message) || {}
+    tr.startedAt = Date.now()
     if (message?.message_type === 2 && !message.__debugToken) return
     const sender = message?.from_user_id
     if (!account || sender !== account.ownerUserId) return
     const id = weixinMessageId(message)
+    tr.id = id
     if (!id || !rememberSeen(id)) return
     if (message.context_token) { store.contextTokens[sender] = message.context_token; await saveStore() }
     let text = ''
     try { text = String(extractWeixinText(message) ?? '').trim() } catch {}
     const staged = await stageWechatAttachments(message)
+    tr.stageDoneAt = Date.now()
     if (!text && !staged.entries.length) {
       await reply(message, staged.errors.length ? ('文件接收失败：' + staged.errors.join('；') + '。请重新发送。') : '目前只支持文字消息。')
       await saveStore(); return
@@ -498,13 +514,16 @@ export function apply(ctx) {
 
     let before = null
     try { before = await linkService.get() } catch {}
+    tr.linkReadAt = Date.now()
     const beforeId = before?.target?.id || null
     const debug = Boolean(message.__debugToken)
 
     if (beforeId && activeTurns.has(beforeId)) {
       // 本轮还在处理：新消息作为插话送进同一轮，不单独发一份答复。
       let out
+      tr.deliverCallAt = Date.now()
       try { out = await linkService.steerText(text) } catch (error) { out = { status: 'failed', reason: errText(error) } }
+      tr.steerReturnedAt = Date.now(); latency(tr)
       if (out?.status === 'delivered' || out?.status === 'completed' || out?.status === 'accepted') {
         if (message.__debugToken) await appendDebugOutbox({ id: message.__debugToken, kind: 'steered', text: '已作为插话送入当前轮；本轮只发一份最终答复。' })
         await saveStore()
@@ -519,6 +538,7 @@ export function apply(ctx) {
       // 首次连接/自动重建：目标由 deliverText 顺手建出来，只能先等出结果。
       const typingToken = debug ? null : beginTyping()
       let out
+      tr.deliverCallAt = Date.now(); latency(tr)
       try { out = await linkService.deliverText(text) } catch (error) { out = { status: 'failed', reason: errText(error) } }
       if (typingToken !== null) void endTyping(typingToken)
       await afterDelivery(message, before, out)
@@ -528,6 +548,7 @@ export function apply(ctx) {
     // 已有目标：发起一轮后立刻返回收件链，答复由后台等待并发送。
     const token = {}
     activeTurns.set(beforeId, token)
+    tr.deliverCallAt = Date.now(); latency(tr)
     void (async () => {
       const typingToken = debug ? null : beginTyping()
       let out

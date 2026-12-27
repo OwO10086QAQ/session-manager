@@ -1232,6 +1232,50 @@ test('微信同轮插话：steerText 的文本提醒模型把本轮之前几条�
   } finally { await h.cleanup() }
 })
 
+test('微信已有 target 的投递走单条快路径：不调用 sessionQuery.listSessions 做全量扫描', async () => {
+  const h = await harness({ waitMs: 30 })
+  try {
+    const service = h.provided?.sessionManagerWechatLink
+    assert.ok(service)
+    await h.ledger.setLink('wechat', { version: 1, target: wechatLinkTarget('dsh:a', '甲主会话', '/work/a', '工作区甲', 'ws-a') })
+    let relay = null
+    h.a.steer = async message => { relay = message; return true }
+    const originalList = h.sessionQuery.listSessions
+    let listCalls = 0
+    h.sessionQuery.listSessions = async (...args) => { listCalls += 1; return originalList(...args) }
+    const pending = service.deliverText('快路径测试')
+    await until(() => Boolean(relay), '快路径消息投递到目标')
+    assert.equal(listCalls, 0, '已有 target 的投递不应调用 sessionQuery.listSessions')
+    h.sessionQuery.listSessions = originalList
+    await h.completeTurn(h.a, 1, '快路径答复', relay)
+    const out = await pending
+    assert.equal(out.status, 'completed')
+    assert.equal(out.reply, '快路径答复')
+  } finally { await h.cleanup() }
+})
+
+test('list/status 顺手度：可读时间、当前微信目标标记、status 省略 to 默认当前目标', async () => {
+  const h = await harness()
+  try {
+    await h.ledger.grantByUser('dsh:a', 'manage')
+    await until(() => !!h.tool(h.a, 'session_manage'), '管理工具')
+    h.addAgent('c', { title: '丙', cwd: '/work/a' })
+    h.sessionQuery.getListMetadata = session => ({ blank: false, lastPromptAt: session.id === 'a' ? 111 : 222 })
+    await h.ledger.setLink('wechat', { version: 1, target: wechatLinkTarget('dsh:a', '甲主会话', '/work/a', '工作区甲', 'ws-a') })
+    const list = await h.invoke(h.a, 'session_manage', { action: 'list', limit: 2 })
+    assert.equal(list.status, 'completed')
+    assert.match(list.sessions[0].last_activity_text, /^\d{2}-\d{2} \d{2}:\d{2}$/)
+    assert.equal(list.sessions[0].current_wechat_target, true)
+    assert.equal(list.wechat_target_id, 'dsh:a')
+    assert.equal(list.sessions.find(s => s.id !== 'dsh:a').current_wechat_target, undefined)
+    const st = await h.invoke(h.a, 'session_manage', { action: 'status' })
+    assert.equal(st.status, 'completed')
+    assert.equal(st.session.id, 'dsh:a')
+    assert.equal(st.session.current_wechat_target, true)
+    assert.match(st.session.last_activity_text, /^\d{2}-\d{2} \d{2}:\d{2}$/)
+  } finally { await h.cleanup() }
+})
+
 test('session_task files：同机绝对路径只附地址（不复制），必须在；相对路径拒绝', async () => {
   const h = await harness({ waitMs: 30 })
   try {

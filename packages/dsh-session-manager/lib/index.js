@@ -1327,6 +1327,13 @@ function publicSession(record, access) {
     ...Array.isArray(record.occupied_by) && record.occupied_by.length ? { occupied_by: record.occupied_by } : {}
   };
 }
+function localTimeText(ms) {
+  const n = Number(ms);
+  if (!Number.isFinite(n) || n <= 0) return null;
+  const d = new Date(n);
+  const p = (v) => String(v).padStart(2, "0");
+  return p(d.getMonth() + 1) + "-" + p(d.getDate()) + " " + p(d.getHours()) + ":" + p(d.getMinutes());
+}
 function publicRequest(request) {
   return {
     request_id: request.id,
@@ -2759,9 +2766,17 @@ function apply(ctx) {
     const total = records.length;
     const page = records.slice(offset, offset + limit);
     const activity = await lastActivities(page);
+    let linkedTargetId = null;
+    try {
+      linkedTargetId = (await ledger.getLink("wechat"))?.target?.id || null;
+    } catch {
+    }
     const shown = page.map((record) => {
       const out = publicSession(record, levels.get(record.id));
       out.last_activity_at = activity.get(record.id) ?? null;
+      const activityText = localTimeText(activity.get(record.id));
+      if (activityText) out.last_activity_text = activityText;
+      if (linkedTargetId === record.id) out.current_wechat_target = true;
       return out;
     });
     const next = offset + shown.length;
@@ -2769,6 +2784,7 @@ function apply(ctx) {
       status: "completed",
       your_access: auth.linked ? "linked" : auth.level,
       linked: Boolean(auth.linked),
+      ...linkedTargetId ? { wechat_target_id: linkedTargetId } : {},
       sessions: shown,
       total,
       offset,
@@ -2866,8 +2882,15 @@ function apply(ctx) {
     };
   }
   async function manageStatus(args) {
-    if (typeof args.to !== "string" || !args.to.trim()) return fail("\u7F3A\u5C11 to\u3002");
-    const resolved = await resolveTarget({ to: args.to, workspace: args.workspace });
+    let to = args.to;
+    let linkedTargetId = null;
+    try {
+      linkedTargetId = (await ledger.getLink("wechat"))?.target?.id || null;
+    } catch {
+    }
+    if ((to === void 0 || to === null || to === "") && linkedTargetId) to = linkedTargetId;
+    if (typeof to !== "string" || !to.trim()) return fail("\u7F3A\u5C11 to\uFF1A\u7ED9\u76EE\u6807\u4F1A\u8BDD ID/\u6807\u9898\uFF0C\u6216\u7701\u7565\u4EE5\u67E5\u770B\u5F53\u524D\u5FAE\u4FE1\u76EE\u6807\u3002");
+    const resolved = await resolveTarget({ to, workspace: args.workspace });
     if (!resolved.ok) return resolved.out;
     const record = resolved.record;
     const requests = (await ledger.listRequests()).filter((request) => request.to === record.id);
@@ -2883,6 +2906,9 @@ function apply(ctx) {
     const level = await ledger.levelOf(record.id);
     const session = publicSession(record, level);
     session.last_activity_at = await lastActivityAt(record);
+    const activityText = localTimeText(session.last_activity_at);
+    if (activityText) session.last_activity_text = activityText;
+    if (linkedTargetId === record.id) session.current_wechat_target = true;
     return {
       status: "completed",
       session,
@@ -3760,6 +3786,78 @@ function apply(ctx) {
     }
     return { status: "completed", record, target, recreated: true };
   }
+  async function wechatDeliveryRecord(link) {
+    const target = link?.target;
+    const id = target?.id;
+    if (!id) return null;
+    const rawId = String(target.rawId || id.slice(id.indexOf(":") + 1));
+    try {
+      if (target.runtime === "dsh") {
+        const agent = ctx.agents.get(rawId);
+        if (agent && isMainAgent(agent)) {
+          const archivedIds = ctx.workspaceRegistry?.archivedSessionIds || [];
+          const archived = typeof archivedIds.includes === "function" ? archivedIds.includes(rawId) : Boolean(archivedIds.has?.(rawId));
+          return {
+            ...target,
+            id,
+            rawId,
+            runtime: "dsh",
+            title: target.title || await titleOf(rawId) || "\uFF08\u672A\u547D\u540D\uFF09",
+            cwd: target.cwd || agent.session?.header?.cwd || "",
+            archived,
+            live: true,
+            running: agent.status === "running"
+          };
+        }
+      }
+      if (target.runtime === "claude") {
+        let presence = null;
+        try {
+          presence = (await readPresence("claude", { env: process.env })).find((p) => String(p?.id) === id) || null;
+        } catch {
+        }
+        let row = null;
+        try {
+          row = (await claudeAdminRows()).find((r) => String(r?.id) === id) || null;
+        } catch {
+        }
+        if (presence || row) {
+          const prior = presence ? {
+            rawId: String(presence.rawId || id.slice(7)),
+            id,
+            title: presence.title || "",
+            cwd: presence.cwd || "",
+            runtime: "claude",
+            workspaceId: "",
+            workspace: presence.cwd ? basename(presence.cwd) : "",
+            workspacePath: presence.cwd || "",
+            live: presence.live !== false,
+            running: false,
+            archived: false,
+            managed_by_plugin: false
+          } : void 0;
+          const cwd = row?.cwd || prior?.cwd || target.cwd || "";
+          return {
+            ...prior || {},
+            ...row || {},
+            id,
+            rawId: String(row?.rawId || prior?.rawId || id.slice(7)),
+            title: row?.title || prior?.title || target.title || "\uFF08\u672A\u547D\u540D\uFF09",
+            cwd,
+            runtime: "claude",
+            workspaceId: row?.workspaceId ?? "",
+            workspace: row?.workspace || prior?.workspace || (cwd ? basename(cwd) : ""),
+            workspacePath: row?.workspacePath || prior?.workspacePath || cwd,
+            live: Boolean(row?.live || prior?.live),
+            running: Boolean(row?.running || prior?.running),
+            archived: Boolean(row?.archived || prior?.archived)
+          };
+        }
+      }
+    } catch {
+    }
+    return await mainRecordById(id);
+  }
   async function deliverWechatInbound(text) {
     if (typeof text !== "string" || !text.trim()) return fail("\u5FAE\u4FE1\u6D88\u606F\u4E0D\u80FD\u4E3A\u7A7A\u3002");
     let link = await ledger.getLink("wechat");
@@ -3767,7 +3865,7 @@ function apply(ctx) {
     let record = null;
     let recreated = false;
     if (link.target?.id) {
-      record = await mainRecordById(link.target.id);
+      record = await wechatDeliveryRecord(link);
       if (!record) {
         const made = await recreateWechatTarget(link);
         if (made.status !== "completed") return made;
@@ -3805,7 +3903,7 @@ function apply(ctx) {
     const link = await ledger.getLink("wechat");
     if (!link) return { status: "not_connected", reason: "\u5FAE\u4FE1\u8FD8\u6CA1\u6709\u8FDE\u63A5\u3002" };
     if (!link.target?.id) return fail("\u8FD8\u6CA1\u6709\u8FDE\u63A5\u4F1A\u8BDD\uFF1B\u5148\u53D1\u4E00\u6761\u6D88\u606F\u81EA\u52A8\u65B0\u5EFA\u3002");
-    const record = await mainRecordById(link.target.id);
+    const record = await wechatDeliveryRecord(link);
     if (!record) return { status: "failed", reason: "\u5F53\u524D\u5FAE\u4FE1\u4F1A\u8BDD\u4E0D\u5B58\u5728\u4E86\uFF1B\u53D1\u9001 /new \u53EF\u5728 DSH \u672A\u5206\u7EC4\u65B0\u5EFA\u4F1A\u8BDD\u3002" };
     if (record.archived) return { status: "unreachable", reason: "\u8FD9\u4E2A\u5FAE\u4FE1\u4F1A\u8BDD\u5DF2\u5F52\u6863\uFF0C\u4E0D\u80FD\u7EE7\u7EED\u3002\u53D1\u9001 /new \u53EF\u65B0\u5EFA\u4F1A\u8BDD\u3002", to: record.id };
     const outcome = record.runtime === "claude" ? await deliverWechatToClaude(record, text, false, { wait: false, steer: true }) : await deliverRequest({ agent: null, target: record, message: text, expectReply: false, actorKey: "wechat:link", fromTitle: "\u5FAE\u4FE1", viaWechat: true, viaWechatHint: false, viaWechatSteer: true });
@@ -4074,12 +4172,12 @@ function apply(ctx) {
   };
   const sessionManage = {
     name: "session_manage",
-    description: "\u7BA1\u7406\u5DF2\u6388\u6743\u7ED9\u4F60\u7684\u4E3B\u4F1A\u8BDD\uFF08DSH \u6216\u5DF2\u63A5\u5165\u7684 Claude Code\uFF09\uFF1B\u4E00\u6B21\u53EA\u505A\u4E00\u4E2A action\u3002\u5F53\u524D\u5FAE\u4FE1\u8FDE\u63A5\u7684\u4F1A\u8BDD\u6709\u300C\u968F\u884C\u6743\u300D\uFF1A\u53EF\u7528 list / list_workspaces / search / status / create / switch / delete_self / send_file\uFF1Bswitch(to) \u628A\u5FAE\u4FE1\u8FDE\u63A5\u5207\u5230\u53E6\u4E00\u4E2A\u5DF2\u6709\u4F1A\u8BDD\uFF08\u4E0B\u6761\u5FAE\u4FE1\u6D88\u606F\u751F\u6548\uFF09\uFF0Cdelete_self \u5728\u672C\u8F6E\u56DE\u590D\u53D1\u51FA\u540E\u5220\u9664\u5F53\u524D\u4F1A\u8BDD\u3002\u968F\u884C\u6743\u4E0D\u80FD grant/revoke\uFF0C\u4E5F\u4E0D\u80FD\u5220\u522B\u7684\u4F1A\u8BDD\u3002send_file(path|paths) \u628A\u540C\u673A\u6587\u4EF6\u771F\u6B63\u53D1\u5230\u5F53\u524D\u5FAE\u4FE1\u804A\u5929\uFF08\u4EC5\u8FDE\u63A5\u76EE\u6807\uFF09\uFF1B\u7ED9\u53E6\u4E00\u4E2A\u4F1A\u8BDD\u53D1\u6587\u4EF6\u7528 session_task \u7684 files\uFF08\u53EA\u4F20\u7EDD\u5BF9\u8DEF\u5F84\uFF0C\u4E0D\u590D\u5236\uFF09\u3002list \u53EF\u6309 query/workspace/runtime \u67E5\u4E3B\u4F1A\u8BDD\uFF08include_archived \u53EF\u542B\u5F52\u6863\uFF1Blimit/offset \u5206\u9875\uFF0C\u5E26 last_activity_at\uFF09\uFF1Bsearch \u6309 query \u641C\u4F1A\u8BDD\u5185\u5BB9\uFF08DSH \u5168\u6587\u641C\u7D22\uFF1B\u7D22\u5F15\u4E0D\u53EF\u7528\u65F6\u626B\u63CF user/assistant \u6D88\u606F\uFF0C\u8FD4\u56DE snippet\uFF1BClaude \u5339\u914D title/aliases metadata + transcript \u6B63\u6587\uFF08\u9010\u4F1A\u8BDD\u626B\u63CF\uFF09\uFF09\uFF1Blist_workspaces \u6309 DSH \u6CE8\u518C\u5DE5\u4F5C\u533A + Claude cwd \u5206\u7EC4\uFF08\u542B\u7A7A DSH \u5DE5\u4F5C\u533A\u3001\u672A\u5F52\u5C5E\u4F1A\u8BDD\uFF1B\u6BCF\u533A sessions \u6309\u6700\u8FD1\u6D3B\u52A8\u65B0\u2192\u65E7\u3001\u542B archived \u6807\u8BB0\uFF1Bclaude_desktop_workspaces \u53E6\u5217 Claude Desktop local \u7D22\u5F15\u7684\u6587\u4EF6\u5939\uFF0Csession \u7684 desktop_local \u8868\u793A\u662F\u5426\u5728\u8BE5\u7D22\u5F15\uFF09\uFF1Bstatus(to)\uFF1Brename(to, title) \u6539\u5DF2\u6709\u4F1A\u8BDD\u6807\u9898\uFF08\u4FDD\u7559\u5F53\u524D\u8BBF\u95EE\u6863\u4F4D\u524D\u7F00\uFF09\uFF1Bfork(to, at_seq?, title?) \u5206\u53C9\u4E00\u4E2A DSH \u4F1A\u8BDD\uFF1A\u9ED8\u8BA4\u5207\u5728\u6700\u8FD1\u5DF2\u5B8C\u6210\u8F6E\u6B21\uFF0Cat_seq \u53EF\u6307\u5B9A\u6E90\u4E8B\u4EF6 seq\uFF08\u542B\u8FB9\u754C\uFF09\uFF1B\u7701\u7565 title \u65F6\u6309\u6E90\u6807\u9898 (1) \u9012\u589E\uFF1Bcreate \u7684 runtime \u53EF\u4E3A dsh \u6216 claude\uFF08\u9ED8\u8BA4 dsh\uFF09\uFF0C\u4E00\u6B21\u7ED9 workspace\u3001title\u3001mode\u3001permission\u3001model\u3001provider\u3001reasoning_effort\uFF0C\u5E76\u53EF\u5728\u540C\u4E00\u8C03\u7528\u91CC\u9644 message \u53D1\u9996\u6761\u8BF7\u6C42\u3002create \u8FD8\u53EF\u9009 access=none|contact|manage\uFF08\u9ED8\u8BA4 none\uFF09\uFF1A\u4F1A\u8BDD\u5EFA\u597D\u540E\u7531\u4F60\u8F6C\u6388\uFF0C\u4E0D\u80FD\u9AD8\u4E8E\u81EA\u5DF1\uFF1B\u65B0\u5EFA\u672C\u8EAB\u4E0D\u4F1A\u81EA\u52A8\u83B7\u5F97\u5DE5\u5177\u3002create \u7684\u9ED8\u8BA4\u6267\u884C\u6743\u9650\u4E0E\u4E0A\u9650\u7531\u7528\u6237\u7684\u63D2\u4EF6\u8BBE\u7F6E\u300C\u7BA1\u7406\u4F1A\u8BDD\u521B\u5EFA\u7684\u4F1A\u8BDD\u7684\u9ED8\u8BA4\u6743\u9650\u300D\u51B3\u5B9A\uFF08\u9ED8\u8BA4 full\uFF1ADSH \u5B8C\u5168\u6743\u9650 / Claude bypassPermissions\uFF1B\u4E5F\u53EF\u8BBE\u4E3A\u5DE5\u4F5C\u533A\u53EF\u5199\u6216\u53EA\u8BFB\uFF09\uFF1B\u4E0D\u6BD4\u8F83\u7BA1\u7406\u8005\u81EA\u5DF1\u7684\u6743\u9650\u3002\u7701\u7565 permission \u7528\u8BE5\u8BBE\u7F6E\uFF1B\u663E\u5F0F permission \u53EF\u66F4\u4F4E\u6216\u7B49\u540C\u4E0A\u9650\uFF0C\u8D85\u8FC7\u4F1A needs_user \u5E76\u63D0\u793A\u7528\u6237\u53BB\u8BBE\u7F6E\u8C03\u6574\u3002mode/provider \u5728 Claude \u65E0\u540C\u4E49\u80FD\u529B\u65F6\u8FD4\u56DE unsupported\u3002stop/resume/archive/unarchive/delete \u5DF2\u63A5\u5165\u4E24\u5BBF\u4E3B\uFF1BClaude \u7684 create \u4F7F\u7528 Claude Code \u5B98\u65B9\u540E\u53F0\u4E3B\u4F1A\u8BDD\uFF08cli \u6765\u6E90\uFF09\uFF0C\u65B0\u76EE\u5F55\u4F1A\u81EA\u52A8\u521B\u5EFA\u5E76\u63A5\u53D7\u8BE5\u76EE\u5F55\u7684 Workspace trust\uFF0C\u65B0\u4F1A\u8BDD\u4F1A\u51FA\u73B0\u5728\u666E\u901A /resume\uFF0C\u5E76\u5199\u5165 Claude Desktop \u7684 claude-code-sessions local \u7D22\u5F15\uFF08\u684C\u9762\u4FA7\u680F\u663E\u793A\uFF0C\u8FD4\u56DE desktop_visible\uFF09\uFF1BDSH \u7684 create \u7ED9\u672A\u6CE8\u518C\u7EDD\u5BF9\u8DEF\u5F84\u4F1A\u5148 mkdir \u518D\u5EFA\u5DE5\u4F5C\u533A\u3002stop \u5BF9 SDK \u6301\u6709\u7684\u4F1A\u8BDD\u53EA\u505C\u5F53\u524D\u8F6E\uFF0C\u5BF9\u4E0A\u8FF0\u540E\u53F0\u4E3B\u4F1A\u8BDD\u505C\u6B62\u8BE5\u540E\u53F0\u8FDB\u7A0B\u4F46\u4FDD\u7559\u5BF9\u8BDD\uFF08\u53EF resume\uFF09\uFF0C\u90FD\u4E0D\u78B0\u5916\u90E8\u6D3B\u7EC8\u7AEF\uFF1Brelease \u4EC5\u5BF9\u7531 Claude \u7BA1\u7406\u8FDB\u7A0B\u6301\u6709\u4E14\u4E0D\u5FD9\u3001\u6CA1\u6709\u5F85\u529E\u8BF7\u6C42\u7684 Claude \u4F1A\u8BDD\u751F\u6548\uFF08\u505C\u6B62/\u5173\u95ED\u5B83\u5E76\u4EA4\u8FD8\uFF0C\u8BB0\u5F55\u3001UUID\u3001\u6388\u6743\u4FDD\u7559\uFF0C\u4E4B\u540E\u7EC8\u7AEF\u53EF resume\uFF09\uFF0CDSH \u4F1A\u8BDD\u4E0D\u652F\u6301 release\uFF1Bresume \u5BF9\u540E\u53F0\u4E3B\u4F1A\u8BDD\u7528\u540C\u4E00 UUID \u6062\u590D\uFF0C\u5176\u4ED6\u60C5\u51B5\u53EA\u5728\u65E0\u5176\u4ED6\u6D3B\u8FDB\u7A0B\uFF08\u542B\u666E\u901A Claude \u7EC8\u7AEF\u7684\u6D3B\u52A8\u7D22\u5F15\uFF09\u65F6\u5355\u4E3B\u6062\u590D\uFF1Bdelete \u6C38\u4E45\u5220\u9664\u76EE\u6807\u4F1A\u8BDD\uFF08\u4E0D\u53EF\u6062\u590D\uFF09\uFF1A\u5148\u505C\u4F4F\u6D3B\u52A8\u8F6E\u6B21\uFF0C\u518D\u91CA\u653E\u6D3B Agent\u3001\u79FB\u51FA\u5DE5\u4F5C\u533A\u3001\u5220\u4F1A\u8BDD\u5B58\u50A8/\u6295\u5F71\u7F13\u5B58\u5E76\u64A4\u9500\u6D4B\u8BD5\u6388\u6743\uFF1B\u4E0D\u80FD\u5220\u9664\u81EA\u5DF1\uFF0C\u6B63\u5728\u5916\u90E8\u7EC8\u7AEF\u5360\u7528\u7684 Claude \u4F1A\u8BDD\u4F1A\u548C\u9000\u3002Claude \u76EE\u6807\u5220\u9664\u65F6\u8FD8\u4F1A\u79FB\u9664\u5176\u684C\u9762 local \u8BB0\u5F55\u5E76\u5199 deleted_ \u5893\u7891\uFF1Brename \u4E0E archive/unarchive \u4F1A\u540C\u6B65 Claude Desktop local \u8BB0\u5F55\u7684 title/isArchived\u3002grant(to,level=contact|manage)\u3001revoke(to) \u53EA\u52A8\u81EA\u5DF1\u53D1\u51FA\u7684\u6388\u6743\uFF0Clist_access \u53EF\u8DE8\u5BBF\u4E3B\u3002\u4E0D\u80FD\u6539\u5DF2\u6709\u4F1A\u8BDD\u7684\u8BBE\u7F6E\uFF1B\u8054\u7EDC\u6863\u4E5F\u53EF\u7528 session_workspaces \u53EA\u8BFB\u76EE\u5F55\u3002",
+    description: "\u7BA1\u7406\u5DF2\u6388\u6743\u7ED9\u4F60\u7684\u4E3B\u4F1A\u8BDD\uFF08DSH \u6216\u5DF2\u63A5\u5165\u7684 Claude Code\uFF09\uFF1B\u4E00\u6B21\u53EA\u505A\u4E00\u4E2A action\u3002\u5F53\u524D\u5FAE\u4FE1\u8FDE\u63A5\u7684\u4F1A\u8BDD\u6709\u300C\u968F\u884C\u6743\u300D\uFF1A\u53EF\u7528 list / list_workspaces / search / status / create / switch / delete_self / send_file\uFF1Bswitch(to) \u628A\u5FAE\u4FE1\u8FDE\u63A5\u5207\u5230\u53E6\u4E00\u4E2A\u5DF2\u6709\u4F1A\u8BDD\uFF08\u4E0B\u6761\u5FAE\u4FE1\u6D88\u606F\u751F\u6548\uFF1Bto \u53EF\u76F4\u63A5\u7ED9\u552F\u4E00\u6807\u9898/\u5B50\u4E32\uFF0C\u4E0D\u5FC5\u5148 list\uFF1B\u8FD4\u56DE\u7684 session/link_target \u5373\u786E\u8BA4\uFF0C\u65E0\u9700\u518D\u8BFB ledger\uFF09\uFF0Cdelete_self \u5728\u672C\u8F6E\u56DE\u590D\u53D1\u51FA\u540E\u5220\u9664\u5F53\u524D\u4F1A\u8BDD\u3002\u968F\u884C\u6743\u4E0D\u80FD grant/revoke\uFF0C\u4E5F\u4E0D\u80FD\u5220\u522B\u7684\u4F1A\u8BDD\u3002send_file(path|paths) \u628A\u540C\u673A\u6587\u4EF6\u771F\u6B63\u53D1\u5230\u5F53\u524D\u5FAE\u4FE1\u804A\u5929\uFF08\u4EC5\u8FDE\u63A5\u76EE\u6807\uFF09\uFF1B\u7ED9\u53E6\u4E00\u4E2A\u4F1A\u8BDD\u53D1\u6587\u4EF6\u7528 session_task \u7684 files\uFF08\u53EA\u4F20\u7EDD\u5BF9\u8DEF\u5F84\uFF0C\u4E0D\u590D\u5236\uFF09\u3002list \u53EF\u6309 query/workspace/runtime \u67E5\u4E3B\u4F1A\u8BDD\uFF08include_archived \u53EF\u542B\u5F52\u6863\uFF1Blimit/offset \u5206\u9875\uFF0C\u5E26 last_activity_at\u3001\u672C\u5730\u53EF\u8BFB last_activity_text\uFF0C\u5F53\u524D\u5FAE\u4FE1\u76EE\u6807\u5E26 current_wechat_target:true\uFF09\uFF1Bstatus(to) \u7701\u7565 to \u53EF\u770B\u5F53\u524D\u5FAE\u4FE1\u76EE\u6807\uFF1Bsearch \u6309 query \u641C\u4F1A\u8BDD\u5185\u5BB9\uFF08DSH \u5168\u6587\u641C\u7D22\uFF1B\u7D22\u5F15\u4E0D\u53EF\u7528\u65F6\u626B\u63CF user/assistant \u6D88\u606F\uFF0C\u8FD4\u56DE snippet\uFF1BClaude \u5339\u914D title/aliases metadata + transcript \u6B63\u6587\uFF08\u9010\u4F1A\u8BDD\u626B\u63CF\uFF09\uFF09\uFF1Blist_workspaces \u6309 DSH \u6CE8\u518C\u5DE5\u4F5C\u533A + Claude cwd \u5206\u7EC4\uFF08\u542B\u7A7A DSH \u5DE5\u4F5C\u533A\u3001\u672A\u5F52\u5C5E\u4F1A\u8BDD\uFF1B\u6BCF\u533A sessions \u6309\u6700\u8FD1\u6D3B\u52A8\u65B0\u2192\u65E7\u3001\u542B archived \u6807\u8BB0\uFF1Bclaude_desktop_workspaces \u53E6\u5217 Claude Desktop local \u7D22\u5F15\u7684\u6587\u4EF6\u5939\uFF0Csession \u7684 desktop_local \u8868\u793A\u662F\u5426\u5728\u8BE5\u7D22\u5F15\uFF09\uFF1Bstatus(to)\uFF1Brename(to, title) \u6539\u5DF2\u6709\u4F1A\u8BDD\u6807\u9898\uFF08\u4FDD\u7559\u5F53\u524D\u8BBF\u95EE\u6863\u4F4D\u524D\u7F00\uFF09\uFF1Bfork(to, at_seq?, title?) \u5206\u53C9\u4E00\u4E2A DSH \u4F1A\u8BDD\uFF1A\u9ED8\u8BA4\u5207\u5728\u6700\u8FD1\u5DF2\u5B8C\u6210\u8F6E\u6B21\uFF0Cat_seq \u53EF\u6307\u5B9A\u6E90\u4E8B\u4EF6 seq\uFF08\u542B\u8FB9\u754C\uFF09\uFF1B\u7701\u7565 title \u65F6\u6309\u6E90\u6807\u9898 (1) \u9012\u589E\uFF1Bcreate \u7684 runtime \u53EF\u4E3A dsh \u6216 claude\uFF08\u9ED8\u8BA4 dsh\uFF09\uFF0C\u4E00\u6B21\u7ED9 workspace\u3001title\u3001mode\u3001permission\u3001model\u3001provider\u3001reasoning_effort\uFF0C\u5E76\u53EF\u5728\u540C\u4E00\u8C03\u7528\u91CC\u9644 message \u53D1\u9996\u6761\u8BF7\u6C42\u3002create \u8FD8\u53EF\u9009 access=none|contact|manage\uFF08\u9ED8\u8BA4 none\uFF09\uFF1A\u4F1A\u8BDD\u5EFA\u597D\u540E\u7531\u4F60\u8F6C\u6388\uFF0C\u4E0D\u80FD\u9AD8\u4E8E\u81EA\u5DF1\uFF1B\u65B0\u5EFA\u672C\u8EAB\u4E0D\u4F1A\u81EA\u52A8\u83B7\u5F97\u5DE5\u5177\u3002create \u7684\u9ED8\u8BA4\u6267\u884C\u6743\u9650\u4E0E\u4E0A\u9650\u7531\u7528\u6237\u7684\u63D2\u4EF6\u8BBE\u7F6E\u300C\u7BA1\u7406\u4F1A\u8BDD\u521B\u5EFA\u7684\u4F1A\u8BDD\u7684\u9ED8\u8BA4\u6743\u9650\u300D\u51B3\u5B9A\uFF08\u9ED8\u8BA4 full\uFF1ADSH \u5B8C\u5168\u6743\u9650 / Claude bypassPermissions\uFF1B\u4E5F\u53EF\u8BBE\u4E3A\u5DE5\u4F5C\u533A\u53EF\u5199\u6216\u53EA\u8BFB\uFF09\uFF1B\u4E0D\u6BD4\u8F83\u7BA1\u7406\u8005\u81EA\u5DF1\u7684\u6743\u9650\u3002\u7701\u7565 permission \u7528\u8BE5\u8BBE\u7F6E\uFF1B\u663E\u5F0F permission \u53EF\u66F4\u4F4E\u6216\u7B49\u540C\u4E0A\u9650\uFF0C\u8D85\u8FC7\u4F1A needs_user \u5E76\u63D0\u793A\u7528\u6237\u53BB\u8BBE\u7F6E\u8C03\u6574\u3002mode/provider \u5728 Claude \u65E0\u540C\u4E49\u80FD\u529B\u65F6\u8FD4\u56DE unsupported\u3002stop/resume/archive/unarchive/delete \u5DF2\u63A5\u5165\u4E24\u5BBF\u4E3B\uFF1BClaude \u7684 create \u4F7F\u7528 Claude Code \u5B98\u65B9\u540E\u53F0\u4E3B\u4F1A\u8BDD\uFF08cli \u6765\u6E90\uFF09\uFF0C\u65B0\u76EE\u5F55\u4F1A\u81EA\u52A8\u521B\u5EFA\u5E76\u63A5\u53D7\u8BE5\u76EE\u5F55\u7684 Workspace trust\uFF0C\u65B0\u4F1A\u8BDD\u4F1A\u51FA\u73B0\u5728\u666E\u901A /resume\uFF0C\u5E76\u5199\u5165 Claude Desktop \u7684 claude-code-sessions local \u7D22\u5F15\uFF08\u684C\u9762\u4FA7\u680F\u663E\u793A\uFF0C\u8FD4\u56DE desktop_visible\uFF09\uFF1BDSH \u7684 create \u7ED9\u672A\u6CE8\u518C\u7EDD\u5BF9\u8DEF\u5F84\u4F1A\u5148 mkdir \u518D\u5EFA\u5DE5\u4F5C\u533A\u3002stop \u5BF9 SDK \u6301\u6709\u7684\u4F1A\u8BDD\u53EA\u505C\u5F53\u524D\u8F6E\uFF0C\u5BF9\u4E0A\u8FF0\u540E\u53F0\u4E3B\u4F1A\u8BDD\u505C\u6B62\u8BE5\u540E\u53F0\u8FDB\u7A0B\u4F46\u4FDD\u7559\u5BF9\u8BDD\uFF08\u53EF resume\uFF09\uFF0C\u90FD\u4E0D\u78B0\u5916\u90E8\u6D3B\u7EC8\u7AEF\uFF1Brelease \u4EC5\u5BF9\u7531 Claude \u7BA1\u7406\u8FDB\u7A0B\u6301\u6709\u4E14\u4E0D\u5FD9\u3001\u6CA1\u6709\u5F85\u529E\u8BF7\u6C42\u7684 Claude \u4F1A\u8BDD\u751F\u6548\uFF08\u505C\u6B62/\u5173\u95ED\u5B83\u5E76\u4EA4\u8FD8\uFF0C\u8BB0\u5F55\u3001UUID\u3001\u6388\u6743\u4FDD\u7559\uFF0C\u4E4B\u540E\u7EC8\u7AEF\u53EF resume\uFF09\uFF0CDSH \u4F1A\u8BDD\u4E0D\u652F\u6301 release\uFF1Bresume \u5BF9\u540E\u53F0\u4E3B\u4F1A\u8BDD\u7528\u540C\u4E00 UUID \u6062\u590D\uFF0C\u5176\u4ED6\u60C5\u51B5\u53EA\u5728\u65E0\u5176\u4ED6\u6D3B\u8FDB\u7A0B\uFF08\u542B\u666E\u901A Claude \u7EC8\u7AEF\u7684\u6D3B\u52A8\u7D22\u5F15\uFF09\u65F6\u5355\u4E3B\u6062\u590D\uFF1Bdelete \u6C38\u4E45\u5220\u9664\u76EE\u6807\u4F1A\u8BDD\uFF08\u4E0D\u53EF\u6062\u590D\uFF09\uFF1A\u5148\u505C\u4F4F\u6D3B\u52A8\u8F6E\u6B21\uFF0C\u518D\u91CA\u653E\u6D3B Agent\u3001\u79FB\u51FA\u5DE5\u4F5C\u533A\u3001\u5220\u4F1A\u8BDD\u5B58\u50A8/\u6295\u5F71\u7F13\u5B58\u5E76\u64A4\u9500\u6D4B\u8BD5\u6388\u6743\uFF1B\u4E0D\u80FD\u5220\u9664\u81EA\u5DF1\uFF0C\u6B63\u5728\u5916\u90E8\u7EC8\u7AEF\u5360\u7528\u7684 Claude \u4F1A\u8BDD\u4F1A\u548C\u9000\u3002Claude \u76EE\u6807\u5220\u9664\u65F6\u8FD8\u4F1A\u79FB\u9664\u5176\u684C\u9762 local \u8BB0\u5F55\u5E76\u5199 deleted_ \u5893\u7891\uFF1Brename \u4E0E archive/unarchive \u4F1A\u540C\u6B65 Claude Desktop local \u8BB0\u5F55\u7684 title/isArchived\u3002grant(to,level=contact|manage)\u3001revoke(to) \u53EA\u52A8\u81EA\u5DF1\u53D1\u51FA\u7684\u6388\u6743\uFF0Clist_access \u53EF\u8DE8\u5BBF\u4E3B\u3002\u4E0D\u80FD\u6539\u5DF2\u6709\u4F1A\u8BDD\u7684\u8BBE\u7F6E\uFF1B\u8054\u7EDC\u6863\u4E5F\u53EF\u7528 session_workspaces \u53EA\u8BFB\u76EE\u5F55\u3002",
     parameters: {
       type: "object",
       properties: {
         action: { type: "string", enum: ["list", "list_workspaces", "search", "status", "create", "fork", "rename", "stop", "release", "resume", "archive", "unarchive", "delete", "switch", "delete_self", "send_file", "grant", "revoke", "list_access"] },
-        to: { type: "string", description: "\u76EE\u6807\u4E3B\u4F1A\u8BDD\u7684\u7A33\u5B9A ID \u6216\u552F\u4E00\u6807\u9898\uFF08\u5927\u591A\u6570 action \u5FC5\u586B\uFF09\u3002" },
+        to: { type: "string", description: "\u76EE\u6807\u4E3B\u4F1A\u8BDD\u7684\u7A33\u5B9A ID \u6216\u552F\u4E00\u6807\u9898/\u6807\u9898\u5B50\u4E32\uFF08\u552F\u4E00\u5339\u914D\u5373\u53EF\uFF0C\u76F4\u63A5\u4F20\uFF0C\u4E0D\u5FC5\u5148 list\uFF1Bstatus \u7701\u7565 to=\u5F53\u524D\u5FAE\u4FE1\u76EE\u6807\uFF09\u3002" },
         workspace: { type: "string", description: "\u5DE5\u4F5C\u533A\u540D\u6216\u8DEF\u5F84\uFF1A\u6309\u6807\u9898\u5339\u914D\u76EE\u6807\u65F6\u4F5C\u9650\u5B9A\uFF1Blist \u65F6\u4F5C\u7B5B\u9009\uFF1Bcreate \u65F6\u6307\u5B9A\u65B0\u4F1A\u8BDD\u6240\u5728\u5DE5\u4F5C\u533A\u3002create DSH \u65F6\uFF0C\u7ED9\u4E00\u4E2A\u5DF2\u5B58\u5728\u4F46\u672A\u6CE8\u518C\u7684\u7EDD\u5BF9\u76EE\u5F55\u8DEF\u5F84\u4F1A\u5148\u65B0\u5EFA\u5E76\u6CE8\u518C\u8BE5 DSH \u5DE5\u4F5C\u533A\u3002" },
         query: { type: "string", description: "list\uFF1A\u6309\u6807\u9898\u3001ID \u6216\u5DE5\u4F5C\u533A\u7B5B\u9009\u7684\u5B50\u4E32\u3002" },
         runtime: { type: "string", description: "list\uFF1Adsh\u3001claude \u6216 all\uFF1Bcreate\uFF1Adsh \u6216 claude\uFF08\u7701\u7565\u7528\u672C\u5BBF\u4E3B\uFF09\u3002" },

@@ -202,6 +202,14 @@ function publicSession(record, access) {
   }
 }
 
+function localTimeText(ms) {
+  const n = Number(ms)
+  if (!Number.isFinite(n) || n <= 0) return null
+  const d = new Date(n)
+  const p = v => String(v).padStart(2, '0')
+  return p(d.getMonth() + 1) + '-' + p(d.getDate()) + ' ' + p(d.getHours()) + ':' + p(d.getMinutes())
+}
+
 function publicRequest(request) {
   return {
     request_id: request.id,
@@ -1569,14 +1577,20 @@ export function apply(ctx) {
     const total = records.length
     const page = records.slice(offset, offset + limit)
     const activity = await lastActivities(page)
+    let linkedTargetId = null
+    try { linkedTargetId = (await ledger.getLink('wechat'))?.target?.id || null } catch {}
     const shown = page.map(record => {
       const out = publicSession(record, levels.get(record.id))
       out.last_activity_at = activity.get(record.id) ?? null
+      const activityText = localTimeText(activity.get(record.id))
+      if (activityText) out.last_activity_text = activityText
+      if (linkedTargetId === record.id) out.current_wechat_target = true
       return out
     })
     const next = offset + shown.length
     return {
       status: 'completed', your_access: auth.linked ? 'linked' : auth.level, linked: Boolean(auth.linked),
+      ...(linkedTargetId ? { wechat_target_id: linkedTargetId } : {}),
       sessions: shown, total, offset, limit,
       ...(next < total ? { truncated: true, next_offset: next, hint: '还有 ' + (total - next) + ' 条；用 offset=' + next + ' 继续（每页最多 200），或加 query / workspace 缩小范围。' } : {}),
     }
@@ -1672,8 +1686,12 @@ export function apply(ctx) {
   }
 
   async function manageStatus(args) {
-    if (typeof args.to !== 'string' || !args.to.trim()) return fail('缺少 to。')
-    const resolved = await resolveTarget({ to: args.to, workspace: args.workspace })
+    let to = args.to
+    let linkedTargetId = null
+    try { linkedTargetId = (await ledger.getLink('wechat'))?.target?.id || null } catch {}
+    if ((to === undefined || to === null || to === '') && linkedTargetId) to = linkedTargetId
+    if (typeof to !== 'string' || !to.trim()) return fail('缺少 to：给目标会话 ID/标题，或省略以查看当前微信目标。')
+    const resolved = await resolveTarget({ to, workspace: args.workspace })
     if (!resolved.ok) return resolved.out
     const record = resolved.record
     const requests = (await ledger.listRequests()).filter(request => request.to === record.id)
@@ -1689,6 +1707,9 @@ export function apply(ctx) {
     const level = await ledger.levelOf(record.id)
     const session = publicSession(record, level)
     session.last_activity_at = await lastActivityAt(record)
+    const activityText = localTimeText(session.last_activity_at)
+    if (activityText) session.last_activity_text = activityText
+    if (linkedTargetId === record.id) session.current_wechat_target = true
     return {
       status: 'completed',
       session,
@@ -2441,6 +2462,60 @@ export function apply(ctx) {
     return { status: 'completed', record, target, recreated: true }
   }
 
+  // One-target lookup for WeChat delivery. getMainRecords() enumerates every
+  // DSH title and Claude row; for an existing live target that made arrival
+  // cost seconds (measured 2.85s). Build the same record from link.target +
+  // the live agent registry; fall back to the full scan only when not found.
+  async function wechatDeliveryRecord(link) {
+    const target = link?.target
+    const id = target?.id
+    if (!id) return null
+    const rawId = String(target.rawId || id.slice(id.indexOf(':') + 1))
+    try {
+      if (target.runtime === 'dsh') {
+        const agent = ctx.agents.get(rawId)
+        if (agent && isMainAgent(agent)) {
+          const archivedIds = ctx.workspaceRegistry?.archivedSessionIds || []
+          const archived = typeof archivedIds.includes === 'function' ? archivedIds.includes(rawId) : Boolean(archivedIds.has?.(rawId))
+          return {
+            ...target, id, rawId, runtime: 'dsh',
+            title: target.title || await titleOf(rawId) || '（未命名）',
+            cwd: target.cwd || agent.session?.header?.cwd || '',
+            archived, live: true, running: agent.status === 'running',
+          }
+        }
+      }
+      if (target.runtime === 'claude') {
+        let presence = null
+        try { presence = (await readPresence('claude', { env: process.env })).find(p => String(p?.id) === id) || null } catch {}
+        let row = null
+        try { row = (await claudeAdminRows()).find(r => String(r?.id) === id) || null } catch {}
+        if (presence || row) {
+          const prior = presence ? {
+            rawId: String(presence.rawId || id.slice(7)), id, title: presence.title || '',
+            cwd: presence.cwd || '', runtime: 'claude', workspaceId: '',
+            workspace: presence.cwd ? basename(presence.cwd) : '', workspacePath: presence.cwd || '',
+            live: presence.live !== false, running: false, archived: false, managed_by_plugin: false,
+          } : undefined
+          const cwd = row?.cwd || prior?.cwd || target.cwd || ''
+          return {
+            ...(prior || {}), ...(row || {}),
+            id, rawId: String(row?.rawId || prior?.rawId || id.slice(7)),
+            title: row?.title || prior?.title || target.title || '（未命名）',
+            cwd, runtime: 'claude',
+            workspaceId: row?.workspaceId ?? '',
+            workspace: row?.workspace || prior?.workspace || (cwd ? basename(cwd) : ''),
+            workspacePath: row?.workspacePath || prior?.workspacePath || cwd,
+            live: Boolean(row?.live || prior?.live),
+            running: Boolean(row?.running || prior?.running),
+            archived: Boolean(row?.archived || prior?.archived),
+          }
+        }
+      }
+    } catch {}
+    return await mainRecordById(id)
+  }
+
   async function deliverWechatInbound(text) {
     if (typeof text !== 'string' || !text.trim()) return fail('微信消息不能为空。')
     let link = await ledger.getLink('wechat')
@@ -2448,7 +2523,7 @@ export function apply(ctx) {
     let record = null
     let recreated = false
     if (link.target?.id) {
-      record = await mainRecordById(link.target.id)
+      record = await wechatDeliveryRecord(link)
       if (!record) {
         const made = await recreateWechatTarget(link)
         if (made.status !== 'completed') return made
@@ -2485,7 +2560,7 @@ export function apply(ctx) {
     const link = await ledger.getLink('wechat')
     if (!link) return { status: 'not_connected', reason: '微信还没有连接。' }
     if (!link.target?.id) return fail('还没有连接会话；先发一条消息自动新建。')
-    const record = await mainRecordById(link.target.id)
+    const record = await wechatDeliveryRecord(link)
     if (!record) return { status: 'failed', reason: '当前微信会话不存在了；发送 /new 可在 DSH 未分组新建会话。' }
     if (record.archived) return { status: 'unreachable', reason: '这个微信会话已归档，不能继续。发送 /new 可新建会话。', to: record.id }
     const outcome = record.runtime === 'claude'
@@ -2708,12 +2783,12 @@ export function apply(ctx) {
 
   const sessionManage = {
     name: 'session_manage',
-    description: '管理已授权给你的主会话（DSH 或已接入的 Claude Code）；一次只做一个 action。当前微信连接的会话有「随行权」：可用 list / list_workspaces / search / status / create / switch / delete_self / send_file；switch(to) 把微信连接切到另一个已有会话（下条微信消息生效），delete_self 在本轮回复发出后删除当前会话。随行权不能 grant/revoke，也不能删别的会话。send_file(path|paths) 把同机文件真正发到当前微信聊天（仅连接目标）；给另一个会话发文件用 session_task 的 files（只传绝对路径，不复制）。list 可按 query/workspace/runtime 查主会话（include_archived 可含归档；limit/offset 分页，带 last_activity_at）；search 按 query 搜会话内容（DSH 全文搜索；索引不可用时扫描 user/assistant 消息，返回 snippet；Claude 匹配 title/aliases metadata + transcript 正文（逐会话扫描））；list_workspaces 按 DSH 注册工作区 + Claude cwd 分组（含空 DSH 工作区、未归属会话；每区 sessions 按最近活动新→旧、含 archived 标记；claude_desktop_workspaces 另列 Claude Desktop local 索引的文件夹，session 的 desktop_local 表示是否在该索引）；status(to)；rename(to, title) 改已有会话标题（保留当前访问档位前缀）；fork(to, at_seq?, title?) 分叉一个 DSH 会话：默认切在最近已完成轮次，at_seq 可指定源事件 seq（含边界）；省略 title 时按源标题 (1) 递增；create 的 runtime 可为 dsh 或 claude（默认 dsh），一次给 workspace、title、mode、permission、model、provider、reasoning_effort，并可在同一调用里附 message 发首条请求。create 还可选 access=none|contact|manage（默认 none）：会话建好后由你转授，不能高于自己；新建本身不会自动获得工具。create 的默认执行权限与上限由用户的插件设置「管理会话创建的会话的默认权限」决定（默认 full：DSH 完全权限 / Claude bypassPermissions；也可设为工作区可写或只读）；不比较管理者自己的权限。省略 permission 用该设置；显式 permission 可更低或等同上限，超过会 needs_user 并提示用户去设置调整。mode/provider 在 Claude 无同义能力时返回 unsupported。stop/resume/archive/unarchive/delete 已接入两宿主；Claude 的 create 使用 Claude Code 官方后台主会话（cli 来源），新目录会自动创建并接受该目录的 Workspace trust，新会话会出现在普通 /resume，并写入 Claude Desktop 的 claude-code-sessions local 索引（桌面侧栏显示，返回 desktop_visible）；DSH 的 create 给未注册绝对路径会先 mkdir 再建工作区。stop 对 SDK 持有的会话只停当前轮，对上述后台主会话停止该后台进程但保留对话（可 resume），都不碰外部活终端；release 仅对由 Claude 管理进程持有且不忙、没有待办请求的 Claude 会话生效（停止/关闭它并交还，记录、UUID、授权保留，之后终端可 resume），DSH 会话不支持 release；resume 对后台主会话用同一 UUID 恢复，其他情况只在无其他活进程（含普通 Claude 终端的活动索引）时单主恢复；delete 永久删除目标会话（不可恢复）：先停住活动轮次，再释放活 Agent、移出工作区、删会话存储/投影缓存并撤销测试授权；不能删除自己，正在外部终端占用的 Claude 会话会和退。Claude 目标删除时还会移除其桌面 local 记录并写 deleted_ 墓碑；rename 与 archive/unarchive 会同步 Claude Desktop local 记录的 title/isArchived。grant(to,level=contact|manage)、revoke(to) 只动自己发出的授权，list_access 可跨宿主。不能改已有会话的设置；联络档也可用 session_workspaces 只读目录。',
+    description: '管理已授权给你的主会话（DSH 或已接入的 Claude Code）；一次只做一个 action。当前微信连接的会话有「随行权」：可用 list / list_workspaces / search / status / create / switch / delete_self / send_file；switch(to) 把微信连接切到另一个已有会话（下条微信消息生效；to 可直接给唯一标题/子串，不必先 list；返回的 session/link_target 即确认，无需再读 ledger），delete_self 在本轮回复发出后删除当前会话。随行权不能 grant/revoke，也不能删别的会话。send_file(path|paths) 把同机文件真正发到当前微信聊天（仅连接目标）；给另一个会话发文件用 session_task 的 files（只传绝对路径，不复制）。list 可按 query/workspace/runtime 查主会话（include_archived 可含归档；limit/offset 分页，带 last_activity_at、本地可读 last_activity_text，当前微信目标带 current_wechat_target:true）；status(to) 省略 to 可看当前微信目标；search 按 query 搜会话内容（DSH 全文搜索；索引不可用时扫描 user/assistant 消息，返回 snippet；Claude 匹配 title/aliases metadata + transcript 正文（逐会话扫描））；list_workspaces 按 DSH 注册工作区 + Claude cwd 分组（含空 DSH 工作区、未归属会话；每区 sessions 按最近活动新→旧、含 archived 标记；claude_desktop_workspaces 另列 Claude Desktop local 索引的文件夹，session 的 desktop_local 表示是否在该索引）；status(to)；rename(to, title) 改已有会话标题（保留当前访问档位前缀）；fork(to, at_seq?, title?) 分叉一个 DSH 会话：默认切在最近已完成轮次，at_seq 可指定源事件 seq（含边界）；省略 title 时按源标题 (1) 递增；create 的 runtime 可为 dsh 或 claude（默认 dsh），一次给 workspace、title、mode、permission、model、provider、reasoning_effort，并可在同一调用里附 message 发首条请求。create 还可选 access=none|contact|manage（默认 none）：会话建好后由你转授，不能高于自己；新建本身不会自动获得工具。create 的默认执行权限与上限由用户的插件设置「管理会话创建的会话的默认权限」决定（默认 full：DSH 完全权限 / Claude bypassPermissions；也可设为工作区可写或只读）；不比较管理者自己的权限。省略 permission 用该设置；显式 permission 可更低或等同上限，超过会 needs_user 并提示用户去设置调整。mode/provider 在 Claude 无同义能力时返回 unsupported。stop/resume/archive/unarchive/delete 已接入两宿主；Claude 的 create 使用 Claude Code 官方后台主会话（cli 来源），新目录会自动创建并接受该目录的 Workspace trust，新会话会出现在普通 /resume，并写入 Claude Desktop 的 claude-code-sessions local 索引（桌面侧栏显示，返回 desktop_visible）；DSH 的 create 给未注册绝对路径会先 mkdir 再建工作区。stop 对 SDK 持有的会话只停当前轮，对上述后台主会话停止该后台进程但保留对话（可 resume），都不碰外部活终端；release 仅对由 Claude 管理进程持有且不忙、没有待办请求的 Claude 会话生效（停止/关闭它并交还，记录、UUID、授权保留，之后终端可 resume），DSH 会话不支持 release；resume 对后台主会话用同一 UUID 恢复，其他情况只在无其他活进程（含普通 Claude 终端的活动索引）时单主恢复；delete 永久删除目标会话（不可恢复）：先停住活动轮次，再释放活 Agent、移出工作区、删会话存储/投影缓存并撤销测试授权；不能删除自己，正在外部终端占用的 Claude 会话会和退。Claude 目标删除时还会移除其桌面 local 记录并写 deleted_ 墓碑；rename 与 archive/unarchive 会同步 Claude Desktop local 记录的 title/isArchived。grant(to,level=contact|manage)、revoke(to) 只动自己发出的授权，list_access 可跨宿主。不能改已有会话的设置；联络档也可用 session_workspaces 只读目录。',
     parameters: {
       type: 'object',
       properties: {
         action: { type: 'string', enum: ['list', 'list_workspaces', 'search', 'status', 'create', 'fork', 'rename', 'stop', 'release', 'resume', 'archive', 'unarchive', 'delete', 'switch', 'delete_self', 'send_file', 'grant', 'revoke', 'list_access'] },
-        to: { type: 'string', description: '目标主会话的稳定 ID 或唯一标题（大多数 action 必填）。' },
+        to: { type: 'string', description: '目标主会话的稳定 ID 或唯一标题/标题子串（唯一匹配即可，直接传，不必先 list；status 省略 to=当前微信目标）。' },
         workspace: { type: 'string', description: '工作区名或路径：按标题匹配目标时作限定；list 时作筛选；create 时指定新会话所在工作区。create DSH 时，给一个已存在但未注册的绝对目录路径会先新建并注册该 DSH 工作区。' },
         query: { type: 'string', description: 'list：按标题、ID 或工作区筛选的子串。' },
         runtime: { type: 'string', description: 'list：dsh、claude 或 all；create：dsh 或 claude（省略用本宿主）。' },
