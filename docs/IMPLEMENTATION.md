@@ -283,3 +283,11 @@
 - **测试**：Node 71（新：DSH `session_task files`、随行权 `send_file`、首条提示带文件规则；Claude 15：`session_task files` 文本、linked Claude 的 `send_file` relay）。`files` 参数也加到 DSH/Claude 工具 schema、描述、allow-list。
 - **真机**：DSH M 会话用 `session_manage send_file` 发 `/tmp/sm-wechat-file-test.txt`（77B）和 1x1 PNG，两次都 `status:completed`（kind file/image）——出站到微信的真发文件/图片通过。`plugin_manager set_plugin` 当时报 `HMR transactions cannot be nested`（复现）；在 profile `cordis.patch.yml` 末尾加临时 YAML 注释，由 fs watcher 的 `reconcileProfile` 成功加载新 session-manager/微信插件；随后删除注释再 reload，`send_file` 仍可用；`hintedTarget` 置空，下一句微信消息会重新拿到新文件提示。
 - **真机（入站）**：240.8KB image.jpg 无文字入站 → inbox/wx-pBuKVm/01-image.jpg，read_image 1320×2848 正常解码；模型收到清单并先问说明。1×1 测试 PNG 的 base64 有损（Pillow: broken data stream），全白是测试文件本身；760×360 彩色 PNG send_file 成功且显示正常。**上限** 100MB（微信接口可能先拒）；图片最多按常见后缀识别；上传失败由 action 返回给模型；纯提示词无强制等待（这是用户选的方案）。
+
+## 2026-12-27 深夜：延迟与顺手度（第一轮）
+
+- **打点**：给 `dsh-wechat-link` 加不阻塞 latency 打点（`debug/latency.jsonl`：msgTime/gotAt/pollMs/enqueuedAt/startedAt/stageDoneAt/linkReadAt/deliverCallAt）。实测「延迟测试1」（21:49）：messageId 时间→getUpdates 返回 417ms，入队→deliver 2ms，**deliver→request 2854ms**，request→user/message 可见 66ms，合计 3339ms；「延迟测试2」修复后：380 + 1 + 2 + 116 = **499ms**（约 6.7×）。
+- **根因**：`deliverWechatInbound`/`steerWechatInbound` 每条消息都 `mainRecordById` → `getMainRecords()` → `ctx.sessionQuery.listSessions()` + 对每个 DSH 会话 `titleOf`（`sessionQuery.readTitle`）+ Claude admin rows。冷时测到 `session_manage list` 4059ms、status 2258ms，热后 7ms。dsh-im 的 accept 直接进 session，不做全量扫描。
+- **修复**：新增 `wechatDeliveryRecord(link)`：DSH 用 `link.target` + `ctx.agents.get(rawId)` + `workspaceRegistry.archivedSessionIds` 构单条 record（title 用 link.target，不 readTitle）；Claude 用 `readPresence('claude')` + `claudeAdminRows()` 找单条；查不到才回退 `mainRecordById`。不改归档/重建逻辑。Node 73 / Claude 15 全过；新增「已有 target 的投递不调用 sessionQuery.listSessions」回归测试。**未真机**：Claude 目标投递延迟（代码同路）；DSH 已真机。
+- **顺手度**：`session_manage list` 每会话加 `last_activity_text`（本地 MM-DD HH:mm），当前目标带 `current_wechat_target:true`，顶层带 `wechat_target_id`；`status` 的 `to` 可省略（默认当前微信目标）；描述强调 to 可直接给唯一标题/子串、不必先 list，switch 返回的 `session`/`link_target` 即确认（无需读 ledger）。新增测试；真机 status 无 to 返回 M 会话 + 可读时间（冷后 195ms）。
+- **仍未做**：`getMainRecords` 还被 15s access-mark 定时循环和 list/status/search 使用，会全量重扫（titleCache TTL 15s 与周期同频）；后续可继续优化。打字、延迟日志本身只写 debug 目录，不阻塞。
