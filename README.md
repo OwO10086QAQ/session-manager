@@ -149,7 +149,7 @@ claude-sdk-resume 29e37fac-e288-48ab-8939-e25491a8e51e  # 直接恢复该 UUID
 
 ## 还没做 / 已知边界
 
-- **微信直连 v1 边界**：已支持文字、微信语音转文字、`file_item` 文件与 `image_item` 图片（入站单份落盘；微信→会话入站文件真机验证待补）。文字/文件分条靠首条提示词，无自动等待状态机。只有一个 bot / owner 私聊，未做多聊天或群聊。播报的「权限」是会话管理（随行权 + 已有静态档位），还没显示运行权限 permissionMode；重建快照不保存 permission/model/preset。归档目标只提示，不自动 unarchive 或新建。没有单独的 `wechat_switch` 工具，模型用 `session_manage` 的 `switch`。
+- **微信直连 v1 边界**：已支持文字、微信语音转文字、`file_item` 文件与 `image_item` 图片（入站单份落盘；真机已验证 240.8KB JPG 入站）。文字/文件分条靠首条提示词，无自动等待状态机。只有一个 bot / owner 私聊，未做多聊天或群聊。播报的「权限」是会话管理（随行权 + 已有静态档位），还没显示运行权限 permissionMode；重建快照不保存 permission/model/preset。归档目标只提示，不自动 unarchive 或新建。没有单独的 `wechat_switch` 工具，模型用 `session_manage` 的 `switch`。
 - **删除已开放**：`session_manage action=delete` 对 DSH、Claude 两宿主都实现了（见上表）。不可恢复；Claude 用官方 SDK `deleteSession`；DSH 没有官方 delete API，由插件在 `agent/created` 捕获 `AgentLoop.ownership.liveAgents` 的 dispose 闭包，delete 时 `dispose()` → `detachSession` → 删 JSONL 根下该会话目录 + projcache → 立即删 presence 并撤授权。仍在真实 agent registry 里、但没有捕获 dispose handle 的旧活 Agent 会返回 `needs_user`；若只是 raw.live/presence 残留而真实 agent 已不在 registry，list 会显示 `live:false` 且 delete 可直接清理，不必重启 DSH。
 - Claude 管理者经路由对 DSH `resume` 以及 Claude→Claude 生命周期动作目前只有自动化测试，没有与 DSH→Claude 同等的真机正面证据。Claude→DSH 的正向 resume 未做：本次 DSH 测试会话一直在当前 host 内保持活进程，无法得到无主目标。
 - **Claude 插件已支持 user-scope 安装，但不会『挂』到已经开着的旧进程**：用户级安装只对之后启动/恢复的会话生效，已有进程需退出重开或 `/reload-plugins`。未加载插件的普通会话可用 Claude 原生 `SendMessage`，但不能冒充本插件的标准会话；/sess 会警告这种「有授权、无工具」的情况。

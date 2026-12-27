@@ -147,7 +147,7 @@ v1 的每个 target 第一条微信消息附一行：
 ## v1 实际实现 / 未做
 
 - 已实现：`packages/dsh-wechat-link` 设置页/扫码 QR（真实二维码）、登录状态机、getUpdates、owner 过滤、`/sess`、确定性播报、disconnect、账号/游标状态文件 0600；session-manager link service、随行权 overlay（DSH+Claude）、switch/delete_self、create access 限制、首条消息自动新建 DSH 未分组、cwd 存在自愈（DSH/Claude）与回落 DSH 未分组、DSH/Claude 投递。
-- 已真机：扫码 + 第一条微信消息 + 随行权回复链路（见上）；其余未做/未真机：运行权限 permissionMode 播报；快照 permission/model/preset；严格多消息/电脑并发隔离；多 chat/chatKey；独立 wechat_switch 工具（用 session_manage switch）；微信→会话的 file/image 入站仍待真机验证（出站已真机）。
+- 已真机：扫码 + 第一条微信消息 + 随行权回复链路（见上）；微信→会话 file/image 入站（240.8KB JPG，1320×2848 解码正常）；出站 send_file 文件/图片。其余未做：运行权限 permissionMode 播报；快照 permission/model/preset；严格多消息/电脑并发隔离；多 chat/chatKey；独立 wechat_switch 工具（用 session_manage switch）。
 - 代码与服务名以 `docs/IMPLEMENTATION.md` 和源文件为准。
 
 ## 2026-12-27 晚间：六项修复与增强
@@ -172,4 +172,5 @@ v1 的每个 target 第一条微信消息附一行：
 - **会话↔会话（只发地址）**：`session_task` 新增可选 `files: string[]`（最多 20，绝对路径），DSH 校验存在/是普通文件，Claude 校验 `/` 开头；请求文本追加 `【同机文件路径 · 未复制，可直接读取】` + 每行绝对路径；普通队列与 Claude peer 路径共用这段文本。不复制文件。
 - **测试**：Node 71（新：DSH `session_task files`、随行权 `send_file`、首条提示带文件规则；Claude 15：`session_task files` 文本、linked Claude 的 `send_file` relay）。`files` 参数也加到 DSH/Claude 工具 schema、描述、allow-list。
 - **真机**：DSH M 会话用 `session_manage send_file` 发 `/tmp/sm-wechat-file-test.txt`（77B）和 1x1 PNG，两次都 `status:completed`（kind file/image）——出站到微信的真发文件/图片通过。`plugin_manager set_plugin` 当时报 `HMR transactions cannot be nested`（复现）；在 profile `cordis.patch.yml` 末尾加临时 YAML 注释，由 fs watcher 的 `reconcileProfile` 成功加载新 session-manager/微信插件；随后删除注释再 reload，`send_file` 仍可用；`hintedTarget` 置空，下一句微信消息会重新拿到新文件提示。
-- **未真机**：微信→会话的 file/image 入站（要用户发）；Claude 目标的真实 send_file 仅单测；会话↔会话 files 真机只到单测。**上限** 100MB（微信接口可能先拒）；图片最多按常见后缀识别；上传失败由 action 返回给模型；纯提示词无强制等待（这是用户选的方案）。
+- **真机（入站）**：用户发来 240.8KB 的 image.jpg（无文字），插件落盘到 `~/.dsh/integrations/dsh-wechat-link/inbox/wx-pBuKVm/01-image.jpg`，`read_image` 1320×2848 解码正常；模型收到【微信附件】清单并按提示先问说明。1×1 透明 PNG 看起来全白是测试图本身；后补 760×360 彩色有字 PNG 经 send_file 成功。手动/调试脚本用 `JSON.stringify(msg)` 作为 argv 传字面 \n 的显示问题已确认（不是产品路径）；真实回复用真实换行。
+- **仍未真机**：Claude 目标的真实 send_file 仅单测；会话↔会话 files 真机只到单测。**上限** 100MB（微信接口可能先拒）；图片最多按常见后缀识别；上传失败由 action 返回给模型；纯提示词无强制等待（这是用户选的方案）。
