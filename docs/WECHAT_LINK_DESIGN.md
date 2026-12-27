@@ -207,3 +207,4 @@ v1 的每个 target 第一条微信消息附一行：
 - **首条 hint**（DSH + Claude，仍然只在每个连接目标第一条一次）：用户引用时出现【微信引用】快照，不是新指令；正常回复不用特意引用，只有确实要接回旧消息时才用 Markdown 引用块（每行 `>` 开头）简短引用，别滥用。
 - **AI 原生出站引用**：试过在 sendmessage 的 text item 加 `ref_msg`（服务端 ret 0、返回 message_id），但微信客户端不显示引用气泡；官方 openclaw-weixin 也只读入站 ref_msg。暂按不支持处理，用 Markdown 引用块回退。
 - 测试：Node 76（新 `微信引用匹配` 回归 + 首条 hint 断言），Claude 15 全过。
+- **真机确认（23:00 截图）**：AI 的 `>` 引用块在微信渲染为左侧竖线引用样式，Markdown 引用回退可行。
