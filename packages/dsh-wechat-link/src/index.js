@@ -63,6 +63,111 @@ export function apply(ctx) {
   let store = { getUpdatesBuf: '', contextTokens: {}, seenMessageIds: [] }
   let disposed = false
 
+  // ---- 调试通道：用文件收件箱/出站日志模拟"用户在微信发消息" ----
+  // 走的是与真实微信消息完全相同的 handleIncoming，只是回复写入本地调试
+  // 出站日志，不再发到真实微信聊天里。仅本机文件系统可写。（见 bin/wechat-debug.mjs）
+  const debugDir = join(dataDir, 'debug')
+  const debugInboxDir = join(debugDir, 'inbox')
+  const debugOutboxFile = join(debugDir, 'outbox.jsonl')
+  let debugTimer = null
+  let lastDebugAt = 0
+  const DEBUG_CAPTURE_WINDOW_MS = 10 * 60 * 1000
+  const debugSeen = new Set()
+
+  // ---- 微信"正在输入"（typing）状态：收到消息开始，回复发出结束 ----
+  let typingRefs = 0
+  let typingEpoch = 0
+  const typing = { running: false, ticket: '', timer: null, retryAt: 0, sender: '' }
+  function clearTypingTimer() { if (typing.timer) { clearTimeout(typing.timer); typing.timer = null } }
+  async function typingSend(status) {
+    if (!account || !typing.sender) return false
+    const contextToken = store.contextTokens[typing.sender] || undefined
+    if (!typing.ticket) {
+      const config = await api.getConfig({ baseUrl: account.baseUrl, token: account.token, toUserId: typing.sender, contextToken, signal: undefined })
+      typing.ticket = config?.typingTicket || ''
+    }
+    if (!typing.ticket) return false
+    await api.sendTyping({ baseUrl: account.baseUrl, token: account.token, toUserId: typing.sender, typingTicket: typing.ticket, status, signal: undefined })
+    return true
+  }
+  function scheduleTyping() {
+    clearTypingTimer()
+    if (!typing.running || typingRefs <= 0) return
+    typing.timer = setTimeout(async () => {
+      typing.timer = null
+      if (!typing.running || typingRefs <= 0 || !account) return
+      try { await typingSend(1); scheduleTyping() }
+      catch (error) { typing.retryAt = Date.now() + 60000; logWarn('微信插件：正在输入保活失败', error) }
+    }, 5000)
+    typing.timer.unref?.()
+  }
+  function beginTyping() {
+    const epoch = typingEpoch
+    typingRefs += 1
+    if (!account || typing.running) return epoch
+    if (Date.now() < typing.retryAt) return epoch
+    typing.running = true
+    typing.sender = account.ownerUserId
+    void (async () => {
+      try { await typingSend(1); scheduleTyping() }
+      catch (error) { typing.running = false; typing.retryAt = Date.now() + 60000; logWarn('微信插件：发送正在输入失败', error) }
+    })()
+    return epoch
+  }
+  async function endTyping(epoch) {
+    if (epoch !== undefined && epoch !== typingEpoch) return
+    typingRefs = Math.max(0, typingRefs - 1)
+    if (typingRefs > 0) return
+    const wasRunning = typing.running
+    typing.running = false
+    clearTypingTimer()
+    if (!wasRunning || !account) return
+    try { await typingSend(2); typing.ticket = '' } catch (error) { logWarn('微信插件：结束正在输入失败', error) }
+  }
+  function resetTyping() {
+    typingEpoch += 1
+    typingRefs = 0; typing.running = false; typing.ticket = ''; typing.retryAt = 0
+    clearTypingTimer()
+  }
+
+  async function appendDebugOutbox(entry) {
+    try {
+      await fs.mkdir(debugDir, { recursive: true, mode: 0o700 })
+      await fs.appendFile(debugOutboxFile, JSON.stringify({ ...entry, seq: Date.now() + Math.random(), at: Date.now() }) + '\n', { mode: 0o600 })
+    } catch (error) { logWarn('微信插件：写调试出站失败', error) }
+  }
+  function isDebugCaptureWindow() { return Date.now() - lastDebugAt < DEBUG_CAPTURE_WINDOW_MS }
+
+  async function scanDebugInbox() {
+    if (disposed) return
+    let entries
+    try { entries = await fs.readdir(debugInboxDir, { withFileTypes: true }) } catch { return }
+    for (const entry of entries) {
+      if (!entry.isFile() || !entry.name.endsWith('.json')) continue
+      const file = join(debugInboxDir, entry.name)
+      let value
+      try { value = JSON.parse(await fs.readFile(file, 'utf8')) } catch { continue }
+      try { await fs.unlink(file) } catch {}
+      if (!value || typeof value !== 'object') continue
+      if (value.resetCapture === true) { lastDebugAt = 0; continue }
+      const id = typeof value.id === 'string' && value.id ? value.id : entry.name.replace(/\.json$/, '')
+      if (!id || debugSeen.has(id)) continue
+      debugSeen.add(id)
+      lastDebugAt = Date.now()
+      const text = typeof value.text === 'string' ? value.text : ''
+      if (!text.trim()) { await appendDebugOutbox({ id, kind: 'reply', text: '调试消息为空。' }); continue }
+      // Same shape as a real inbound WeChat text message; __debugToken only
+      // changes where sendWechat writes the reply.
+      enqueueIntake({
+        message_id: 'debug-' + id + '-' + Date.now(),
+        from_user_id: account?.ownerUserId || 'debug-user',
+        message_type: 1,
+        item_list: [{ type: 1, text_item: { text } }],
+        __debugToken: id,
+      })
+    }
+  }
+
   async function readJson(file) {
     try { return JSON.parse(await fs.readFile(file, 'utf8')) } catch (error) { if (error?.code === 'ENOENT') return null; throw error }
   }
@@ -123,6 +228,10 @@ export function apply(ctx) {
   }
 
   async function sendWechat(toUserId, text, message) {
+    if (message?.__debugToken) {
+      await appendDebugOutbox({ id: message.__debugToken, kind: 'reply', text: String(text ?? '') })
+      return
+    }
     if (!account || !toUserId) return
     const contextToken = message?.context_token || store.contextTokens[toUserId] || undefined
     for (const part of chunkText(text)) {
@@ -164,7 +273,9 @@ export function apply(ctx) {
           })
           for (const message of msgs) {
             if (signal.aborted) return
-            try { await handleIncoming(message) } catch (error) { logWarn('微信插件：处理消息失败', error) }
+            // Enqueue only: the intake phase is ordered, but waiting for a
+            // turn's reply must not block getUpdates and follow-up messages.
+            enqueueIntake(message)
           }
           if (typeof response?.get_updates_buf === 'string' && response.get_updates_buf) { store.getUpdatesBuf = response.get_updates_buf; await saveStore() }
         } catch (err) {
@@ -186,7 +297,7 @@ export function apply(ctx) {
       try { const s = await linkService.setSessLevel(undefined); if (s?.status === 'completed') level = s.level } catch {}
       const harness = t.runtime === 'claude' ? 'Claude Code' : 'DSH'
       const workspace = t.workspaceId ? ((t.workspace || basename(t.cwd || '')) + ' · ' + (t.cwd || '')) : ('未分组 · ' + (t.cwd || ''))
-      const head = reason === 'first' ? '已连接会话' : reason === 'recreated' ? '原会话不存在，已新建会话' : '已切换会话'
+      const head = reason === 'first' ? '已连接会话' : reason === 'recreated' ? '原会话不存在，已新建会话' : reason === 'new' ? '已新建会话' : '已切换会话'
       const text = head + '\nHarness：' + harness + '\n会话：' + (t.title || '（未命名）') + '\n工作区：' + workspace + '\n权限：随行权（会话管理）' + (level && level !== 'none' ? '\n原有档位：' + levelLabel(level) : '')
       await reply(message, text)
     } catch (error) { logWarn('微信插件：发送会话播报失败', error) }
@@ -207,28 +318,44 @@ export function apply(ctx) {
     }
   }
 
-  async function handleIncoming(message) {
-    if (message?.message_type === 2) return
-    const sender = message?.from_user_id
-    if (!account || sender !== account.ownerUserId) return
-    const id = weixinMessageId(message)
-    if (!id || !rememberSeen(id)) return
-    if (message.context_token) { store.contextTokens[sender] = message.context_token; await saveStore() }
-    let text = ''
-    try { text = String(extractWeixinText(message) ?? '').trim() } catch {}
-    if (!text) { await reply(message, '目前只支持文字消息。'); return }
-    if (/^\/sess(?:\s|$)/.test(text)) { await handleSess(text, message); await saveStore(); return }
-    let before = null
-    try { before = await linkService.get() } catch {}
+  // 收件阶段串行（保证消息先后顺序、去重与切换判断稳定），但等待某一轮
+  // 的最终答复绝不占住这条链：下一条消息才能及时插话。
+  let intakeChain = Promise.resolve()
+  function enqueueIntake(message) {
+    intakeChain = intakeChain.then(() => handleIncoming(message).catch(error => { logWarn('微信插件：处理消息失败', error) }))
+    return intakeChain
+  }
+
+  // 当前正在等回复的轮次（target id → token）。同 target 的后续消息变成
+  // 插话（steer），只等一个最终答复；切到别的 target 则互不影响。
+  const activeTurns = new Map()
+  // `/new` 已经自动播报过新会话；旧目标那一轮结束后不要再来一条重复的
+  // "已切换会话" 通知。
+  let commandSwitchedTo = null
+
+  async function handleNew(text, message) {
+    const rest = text.trim().replace(/^\/new(?:\b|\s)/i, '').trim()
+    if (rest.length > 200) { await reply(message, '用法：/new [会话名称]\n名称最长 200 字。'); return }
     let out
-    try { out = await linkService.deliverText(text) } catch (error) { out = { status: 'failed', reason: errText(error) } }
+    try { out = await linkService.newSession(rest) } catch (error) { out = { status: 'failed', reason: errText(error) } }
+    if (out?.status !== 'completed') { await reply(message, '新建失败：' + (out?.reason || out?.status || '未知错误')); return }
+    // 上一段卡住的轮次不再占用“正在输入”；它迟到的 endTyping 旧令牌会被忽略。
+    resetTyping()
+    commandSwitchedTo = out.target?.id || out.created?.id || null
+    await sendNotice('new', message.from_user_id, message)
+  }
+
+  async function afterDelivery(message, before, out) {
+    const beforeId = before?.target?.id || null
     let after = null
     try { after = await linkService.get() } catch {}
-    const beforeId = before?.target?.id || null
     const afterId = after?.target?.id || null
     if (afterId && afterId !== beforeId) {
-      const reason = !beforeId ? 'first' : out?.recreated ? 'recreated' : 'switch'
-      await sendNotice(reason, sender, message)
+      if (afterId === commandSwitchedTo) commandSwitchedTo = null
+      else {
+        const reason = !beforeId ? 'first' : out?.recreated ? 'recreated' : 'switch'
+        await sendNotice(reason, message.from_user_id, message)
+      }
     }
     if (out?.status === 'completed') {
       await reply(message, out.reply || '（没有文字答复）')
@@ -242,6 +369,61 @@ export function apply(ctx) {
       if (fin?.deleted) await reply(message, '当前会话已删除。下一条消息会自动新建。')
     } catch (error) { logWarn('微信插件：结束本轮清理失败', error) }
     await saveStore()
+  }
+
+  async function handleIncoming(message) {
+    if (message?.message_type === 2 && !message.__debugToken) return
+    const sender = message?.from_user_id
+    if (!account || sender !== account.ownerUserId) return
+    const id = weixinMessageId(message)
+    if (!id || !rememberSeen(id)) return
+    if (message.context_token) { store.contextTokens[sender] = message.context_token; await saveStore() }
+    let text = ''
+    try { text = String(extractWeixinText(message) ?? '').trim() } catch {}
+    if (!text) { await reply(message, '目前只支持文字消息。'); return }
+    if (/^\/sess(?:\s|$)/.test(text)) { await handleSess(text, message); await saveStore(); return }
+    if (/^\/new(?:\s|$)/.test(text)) { await handleNew(text, message); await saveStore(); return }
+
+    let before = null
+    try { before = await linkService.get() } catch {}
+    const beforeId = before?.target?.id || null
+    const debug = Boolean(message.__debugToken)
+
+    if (beforeId && activeTurns.has(beforeId)) {
+      // 本轮还在处理：新消息作为插话送进同一轮，不单独发一份答复。
+      let out
+      try { out = await linkService.steerText(text) } catch (error) { out = { status: 'failed', reason: errText(error) } }
+      if (out?.status === 'delivered' || out?.status === 'completed' || out?.status === 'accepted') {
+        if (message.__debugToken) await appendDebugOutbox({ id: message.__debugToken, kind: 'steered', text: '已作为插话送入当前轮；本轮只发一份最终答复。' })
+        await saveStore()
+        return
+      }
+      await reply(message, '发送失败：' + (out?.reason || out?.status || '未知错误'))
+      await saveStore()
+      return
+    }
+
+    if (!beforeId) {
+      // 首次连接/自动重建：目标由 deliverText 顺手建出来，只能先等出结果。
+      const typingToken = debug ? null : beginTyping()
+      let out
+      try { out = await linkService.deliverText(text) } catch (error) { out = { status: 'failed', reason: errText(error) } }
+      if (typingToken !== null) void endTyping(typingToken)
+      await afterDelivery(message, before, out)
+      return
+    }
+
+    // 已有目标：发起一轮后立刻返回收件链，答复由后台等待并发送。
+    const token = {}
+    activeTurns.set(beforeId, token)
+    void (async () => {
+      const typingToken = debug ? null : beginTyping()
+      let out
+      try { out = await linkService.deliverText(text) } catch (error) { out = { status: 'failed', reason: errText(error) } }
+      if (typingToken !== null) void endTyping(typingToken)
+      if (activeTurns.get(beforeId) === token) activeTurns.delete(beforeId)
+      try { await afterDelivery(message, before, out) } catch (error) { logWarn('微信插件：发送本轮结果失败', error) }
+    })()
   }
 
   async function startLogin() {
@@ -315,6 +497,7 @@ export function apply(ctx) {
 
   async function disconnect() {
     stopMonitor(); cancelLogin()
+    resetTyping()
     account = null
     store = { getUpdatesBuf: '', contextTokens: {}, seenMessageIds: [] }
     try { await fs.rm(accountFile, { force: true }) } catch {}
@@ -340,6 +523,18 @@ export function apply(ctx) {
 
   if (linkService) {
     boot = load().catch(error => { logWarn('微信插件：初始化失败', error); mode = 'idle'; errorText = '初始化失败：' + errText(error) })
+    // 电脑端同步：session-manager 把电脑端的消息/回复推到微信，sink 负责
+    // 真正发送（调试窗口内改为写调试出站，避免测试打扰真实微信聊天）。
+    const sink = async (text) => {
+      if (isDebugCaptureWindow()) { await appendDebugOutbox({ id: 'push', kind: 'push', text: String(text ?? '') }); return }
+      if (!account) return
+      await sendWechat(account.ownerUserId, text)
+    }
+    let disposeSink = null
+    try { disposeSink = linkService.setSink(sink) } catch (error) { logWarn('微信插件：注册推送出口失败', error) }
+    void fs.mkdir(debugInboxDir, { recursive: true, mode: 0o700 }).catch(() => {})
+    debugTimer = setInterval(() => { void scanDebugInbox() }, 300)
+    debugTimer.unref?.()
     const routes = [ ['state', 'state'], ['login', 'login'], ['login/cancel', 'login-cancel'], ['login/verify', 'verify'], ['disconnect', 'disconnect'] ]
     if (ctx.webServer && typeof ctx.webServer.register === 'function') {
       for (const [sub, action] of routes) {
@@ -351,6 +546,10 @@ export function apply(ctx) {
         } catch (error) { logWarn('微信插件：注册设置接口失败 ' + path, error) }
       }
     }
-    ctx.effect(() => () => { disposed = true; stopMonitor(); cancelLogin() })
+    ctx.effect(() => () => {
+      disposed = true; stopMonitor(); cancelLogin(); resetTyping()
+      if (debugTimer) { clearInterval(debugTimer); debugTimer = null }
+      try { if (typeof disposeSink === 'function') disposeSink() } catch {}
+    })
   }
 }

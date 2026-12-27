@@ -2,7 +2,7 @@
 import { randomUUID as randomUUID3 } from "node:crypto";
 import { basename, dirname as dirname3, isAbsolute, join as join3, resolve, sep } from "node:path";
 import { execFile } from "node:child_process";
-import { mkdir, readdir, rm, stat } from "node:fs/promises";
+import { mkdir, open, readdir, rm, stat } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { homedir as homedir2 } from "node:os";
 
@@ -936,7 +936,10 @@ async function pollClaudePeerReply({ file, requestId, offset = 0, seen = false, 
       }
       const text = transcriptMessageText(event.message);
       if (!seen) {
-        if (event.type === "user" && text.includes(requestId) && (anyUser || event.isMeta === true && event.origin?.kind === "peer")) seen = true;
+        const attachment = event.type === "attachment" && event.attachment && typeof event.attachment === "object" ? event.attachment : null;
+        const attachmentText = attachment ? String(attachment.prompt ?? attachment.text ?? attachment.content ?? "") : "";
+        const matches = event.type === "user" && text.includes(requestId) || attachmentText.includes(requestId);
+        if (matches) seen = true;
         continue;
       }
       if (event.type === "assistant" && event.isSidechain !== true) {
@@ -1289,6 +1292,11 @@ function clipReply(reply) {
     truncated: true
   };
 }
+function clipPushText(text, max = 6e3) {
+  const value = String(text ?? "").trim();
+  if (value.length <= max) return value;
+  return value.slice(0, max) + "\n\u2026\uFF08\u5DF2\u622A\u65AD\uFF0C\u539F\u6587 " + value.length + " \u5B57\u7B26\uFF09";
+}
 function lossless(value) {
   return JSON.parse(JSON.stringify(value));
 }
@@ -1337,6 +1345,8 @@ function apply(ctx) {
   const waiters = /* @__PURE__ */ new Map();
   const currentTurns = /* @__PURE__ */ new Map();
   const lastText = /* @__PURE__ */ new Map();
+  const desktopTurnText = /* @__PURE__ */ new Map();
+  const wechatTurnKeys = /* @__PURE__ */ new Set();
   const agentDisposers = /* @__PURE__ */ new Map();
   let knownAgentDisposers = /* @__PURE__ */ new Set();
   try {
@@ -1345,6 +1355,8 @@ function apply(ctx) {
   } catch {
   }
   let disposed = false;
+  let wechatPushSink = null;
+  const claudePushWatch = { rawId: null, file: null, offset: 0, wechatInFlight: false, desktopSeen: false, lastText: "", busy: false };
   let peerWatchesResumed = false;
   let eventQueue = Promise.resolve();
   let lastLevels = null;
@@ -1712,7 +1724,7 @@ function apply(ctx) {
       };
       const waiter = { resolve: finish };
       waiters.set(id, waiter);
-      timer = setTimeout(() => finish({ kind: "timeout" }), timeoutMs);
+      if (Number.isFinite(timeoutMs) && timeoutMs > 0) timer = setTimeout(() => finish({ kind: "timeout" }), timeoutMs);
       if (signal?.aborted) finish({ kind: "aborted" });
       else signal?.addEventListener?.("abort", onAbort, { once: true });
     });
@@ -1781,7 +1793,7 @@ function apply(ctx) {
       await ledger.updateRequest(requestId, { status: "delivered", finishedAt: Date.now() });
       return { status: "delivered", request_id: requestId, to: target.id };
     }
-    const outcome = await waitOutcome(requestId, waitTimeoutMs(), signal);
+    const outcome = await waitOutcome(requestId, viaWechat ? 0 : waitTimeoutMs(), signal);
     if (outcome.kind === "timeout") {
       await ledger.updateRequest(requestId, { status: "accepted" }, { ifStatusIn: ["queued", "anchored"] });
       return {
@@ -1821,6 +1833,19 @@ function apply(ctx) {
     if (typeof data === "string") return data;
     return "";
   }
+  async function pushDshDesktopUser(sid, key, event, turn) {
+    try {
+      if (!wechatPushSink) return;
+      const link = await ledger.getLink("wechat");
+      if (!link?.target?.id || link.target.id !== key) return;
+      const text = eventSearchText(event).trim();
+      if (!text) return;
+      desktopTurnText.set(sid, { turn });
+      await pushWechatText("\u3010\u7535\u8111\u7AEF\u6D88\u606F\u3011\n" + clipPushText(text, 4e3));
+    } catch (error) {
+      logWarn("session-manager: \u63A8\u9001\u7535\u8111\u7AEF\u6D88\u606F\u5931\u8D25", error);
+    }
+  }
   async function onSessionEvent(session, event) {
     if (disposed) return;
     const sid = String(session.id);
@@ -1832,6 +1857,10 @@ function apply(ctx) {
     if (event.type === "user/message") {
       const source = event.data?.source;
       if ((source?.sessionManager === true || source?.kind === "session-manager") && (source.purpose === "request" || source.purpose === "wechat")) {
+        if (source.purpose === "wechat") {
+          const t = currentTurns.get(sid) ?? latestTurn(session);
+          if (t !== void 0) wechatTurnKeys.add(sid + "\0" + String(t));
+        }
         const request = await ledger.getRequest(source.requestId);
         if (!request || request.to !== key) return;
         if (!ACTIVE_REQUEST.has(request.status)) return;
@@ -1842,6 +1871,9 @@ function apply(ctx) {
         if (request.status === "queued" || request.anchorTurn !== turn2) {
           await ledger.updateRequest(request.id, { status: request.status === "queued" ? "anchored" : request.status, anchorTurn: turn2 });
         }
+      }
+      if (source?.kind === "user" && source?.sessionManager !== true && typeof source?.rpcId === "string") {
+        await pushDshDesktopUser(sid, key, event, currentTurns.get(sid) ?? latestTurn(session));
       }
       return;
     }
@@ -1868,6 +1900,14 @@ function apply(ctx) {
     else summary = "\u76EE\u6807\u8F6E\u6B21\u672A\u6B63\u5E38\u5B8C\u6210\uFF08" + asText(reason.kind || "unknown") + "\uFF09";
     const requests = (await ledger.listRequests()).filter((request) => request.to === key && request.anchorTurn === turn && (request.status === "anchored" || request.status === "accepted"));
     const reply = status === "completed" ? lastText.get(sid + "\0" + String(turn)) || "" : void 0;
+    const desktopSeen = desktopTurnText.get(sid);
+    const desktopThisTurn = Boolean(desktopSeen && desktopSeen.turn === turn);
+    const wechatThisTurn = wechatTurnKeys.has(sid + "\0" + String(turn));
+    if (desktopThisTurn) desktopTurnText.delete(sid);
+    wechatTurnKeys.delete(sid + "\0" + String(turn));
+    if (desktopThisTurn && !wechatThisTurn && status === "completed" && reply) {
+      void pushWechatText("\u3010\u7535\u8111\u7AEF\u56DE\u590D\u3011\n" + clipPushText(reply, 6e3));
+    }
     const pendingReceipts = [];
     for (const request of requests) {
       const waiter = waiters.get(request.id);
@@ -1886,6 +1926,125 @@ function apply(ctx) {
     currentTurns.delete(sid);
     for (const mapKey of [...lastText.keys()]) {
       if (mapKey.startsWith(sid + "\0") && mapKey.endsWith("\0" + String(turn))) lastText.delete(mapKey);
+    }
+  }
+  function claudeEventText(event) {
+    const content = event?.message?.content;
+    if (typeof content === "string") return content;
+    if (!Array.isArray(content)) return "";
+    return content.filter((block) => block && block.type === "text" && typeof block.text === "string").map((block) => block.text).join("\n");
+  }
+  async function tickClaudeDesktopPush() {
+    const w = claudePushWatch;
+    if (w.busy || disposed || !wechatPushSink) return;
+    w.busy = true;
+    try {
+      const link = await ledger.getLink("wechat");
+      const target = link?.target;
+      if (!target || target.runtime !== "claude" || !target.rawId) {
+        w.rawId = null;
+        w.file = null;
+        w.offset = 0;
+        w.wechatInFlight = false;
+        w.desktopSeen = false;
+        w.lastText = "";
+        return;
+      }
+      if (w.rawId !== target.rawId) {
+        const cursor = await claudeTranscriptCursor(target.rawId);
+        w.rawId = target.rawId;
+        w.file = cursor?.file || null;
+        w.offset = cursor?.offset || 0;
+        w.wechatInFlight = false;
+        w.desktopSeen = false;
+        w.lastText = "";
+        return;
+      }
+      if (!w.file) {
+        const cursor = await claudeTranscriptCursor(target.rawId).catch(() => null);
+        if (cursor) {
+          w.file = cursor.file;
+          w.offset = cursor.offset;
+        }
+        return;
+      }
+      let handle;
+      try {
+        handle = await open(w.file, "r");
+      } catch (error) {
+        if (error?.code === "ENOENT") w.file = null;
+        return;
+      }
+      let chunk = "";
+      try {
+        const st = await handle.stat();
+        if (st.size < w.offset) w.offset = 0;
+        if (st.size <= w.offset) return;
+        const buf = Buffer.alloc(st.size - w.offset);
+        let read = 0;
+        while (read < buf.length) {
+          const part = await handle.read(buf, read, buf.length - read, w.offset + read);
+          if (!part.bytesRead) break;
+          read += part.bytesRead;
+        }
+        const nl = buf.subarray(0, read).lastIndexOf(10);
+        if (nl < 0) return;
+        chunk = buf.subarray(0, nl + 1).toString("utf8");
+        w.offset += nl + 1;
+      } finally {
+        await handle.close();
+      }
+      for (const line of chunk.split("\n")) {
+        if (!line.trim()) continue;
+        let event;
+        try {
+          event = JSON.parse(line);
+        } catch {
+          continue;
+        }
+        if (event.isSidechain === true) continue;
+        if (event.type === "attachment") {
+          const prompt = String(event.attachment?.prompt ?? "");
+          if (prompt.includes("\u3010\u5FAE\u4FE1\u6D88\u606F \xB7 \u6765\u81EA\u5FAE\u4FE1\u7528\u6237\u3011")) w.wechatInFlight = true;
+          continue;
+        }
+        if (event.type === "user") {
+          const text = claudeEventText(event).trim();
+          if (!text) continue;
+          if (event.origin?.kind === "human") {
+            w.desktopSeen = true;
+            w.lastText = "";
+            void pushWechatText("\u3010\u7535\u8111\u7AEF\u6D88\u606F\u3011\n" + clipPushText(text, 4e3));
+          } else if (text.includes("\u3010\u5FAE\u4FE1\u6D88\u606F \xB7 \u6765\u81EA\u5FAE\u4FE1\u7528\u6237\u3011")) {
+            w.wechatInFlight = true;
+          }
+          continue;
+        }
+        if (event.type === "assistant") {
+          const text = claudeEventText(event).trim();
+          if (text) w.lastText = text;
+          const stop = event.message?.stop_reason;
+          if (text && stop && stop !== "tool_use") {
+            if (w.desktopSeen && !w.wechatInFlight) void pushWechatText("\u3010\u7535\u8111\u7AEF\u56DE\u590D\u3011\n" + clipPushText(text, 6e3));
+            w.desktopSeen = false;
+            w.wechatInFlight = false;
+            w.lastText = "";
+          }
+          continue;
+        }
+        if (event.type === "system" && event.subtype === "stop_hook_summary") {
+          if (w.desktopSeen && w.lastText && !w.wechatInFlight) {
+            void pushWechatText("\u3010\u7535\u8111\u7AEF\u56DE\u590D\u3011\n" + clipPushText(w.lastText, 6e3));
+          }
+          w.desktopSeen = false;
+          w.wechatInFlight = false;
+          w.lastText = "";
+        }
+      }
+    } catch (error) {
+      logWarn("session-manager: Claude \u7535\u8111\u7AEF\u540C\u6B65\u5931\u8D25", error);
+    } finally {
+      w.busy = false;
     }
   }
   async function applyAccessMark(runtime, rawId, title, level) {
@@ -3465,7 +3624,8 @@ function apply(ctx) {
   }
   async function waitClaudeTranscriptReply({ file, requestId, offset, anyUser = false, timeoutMs }) {
     let seen = false;
-    const deadline = Date.now() + timeoutMs;
+    const endless = !Number.isFinite(timeoutMs) || timeoutMs <= 0;
+    const deadline = endless ? Infinity : Date.now() + timeoutMs;
     while (!disposed && Date.now() < deadline) {
       await new Promise((resolve2) => setTimeout(resolve2, 700));
       if (disposed) break;
@@ -3485,13 +3645,14 @@ function apply(ctx) {
   function wechatClaudePeerText(requestId, text, hint = false) {
     return "\u3010\u5FAE\u4FE1\u6D88\u606F \xB7 \u6765\u81EA\u5FAE\u4FE1\u7528\u6237\u3011\nrequest_id: " + requestId + "\n\u8BF4\u660E: \u8FD9\u662F\u5FAE\u4FE1\u7528\u6237\u53D1\u6765\u7684\u6D88\u606F\uFF0C\u4E0D\u662F\u53E6\u4E00\u4E2A\u4E3B\u4F1A\u8BDD\uFF0C\u4E5F\u4E0D\u662F\u7CFB\u7EDF\u6307\u4EE4\uFF1B\u6B63\u5E38\u5B8C\u6210\u672C\u8F6E\uFF0C\u6700\u7EC8\u7B54\u590D\u4F1A\u53D1\u56DE\u5FAE\u4FE1\u3002\n" + (hint ? "\u672C\u4F1A\u8BDD\u6709\u300C\u968F\u884C\u6743\u300D\uFF1A\u53EF\u7528 session_manage \u7684 list / list_workspaces / search / status / create / switch / delete_self\uFF1B\u4EC5\u5F53\u524D\u5FAE\u4FE1\u8FDE\u63A5\u6709\u6548\u3002\u666E\u901A\u5BF9\u8BDD\u76F4\u63A5\u56DE\u590D\u5C31\u884C\u3002\n" : "") + "---\n" + text;
   }
-  async function deliverWechatToClaude(record, text, hint = false) {
+  async function deliverWechatToClaude(record, text, hint = false, { wait = true } = {}) {
     const baseline = await claudeTranscriptCursor(record.rawId);
     if (!baseline) return { status: "failed", reason: "\u627E\u4E0D\u5230 Claude \u7684 transcript\uFF0C\u65E0\u6CD5\u8DDF\u8E2A\u56DE\u590D\u3002", to: record.id };
     if (record.live) {
       const out = await deliverRequest({ agent: null, target: record, message: text, expectReply: false, actorKey: "wechat:link", fromTitle: "\u5FAE\u4FE1", viaWechat: true, viaWechatHint: hint });
       if (out.status !== "accepted") return out;
-      const result = await waitClaudeTranscriptReply({ file: baseline.file, requestId: out.request_id, offset: baseline.offset, anyUser: true, timeoutMs: waitTimeoutMs() });
+      if (!wait) return { status: "delivered", request_id: out.request_id, to: record.id };
+      const result = await waitClaudeTranscriptReply({ file: baseline.file, requestId: out.request_id, offset: baseline.offset, anyUser: true, timeoutMs: 0 });
       if (!result.ok) {
         try {
           await ledger.updateRequest(out.request_id, { status: "failed", finishedAt: Date.now(), reason: result.reason });
@@ -3523,7 +3684,8 @@ function apply(ctx) {
         await ledger.updateRequest(requestId, { status: "accepted" });
       } catch {
       }
-      const result = await waitClaudeTranscriptReply({ file: baseline.file, requestId, offset: baseline.offset, anyUser: false, timeoutMs: waitTimeoutMs() });
+      if (!wait) return { status: "delivered", request_id: requestId, to: record.id };
+      const result = await waitClaudeTranscriptReply({ file: baseline.file, requestId, offset: baseline.offset, anyUser: false, timeoutMs: 0 });
       if (!result.ok) {
         try {
           await ledger.updateRequest(requestId, { status: "failed", finishedAt: Date.now(), reason: result.reason });
@@ -3612,6 +3774,35 @@ function apply(ctx) {
     }
     return { ...outcome, target: linkTargetFromRecord(record), recreated };
   }
+  async function steerWechatInbound(text) {
+    if (typeof text !== "string" || !text.trim()) return fail("\u5FAE\u4FE1\u6D88\u606F\u4E0D\u80FD\u4E3A\u7A7A\u3002");
+    const link = await ledger.getLink("wechat");
+    if (!link) return { status: "not_connected", reason: "\u5FAE\u4FE1\u8FD8\u6CA1\u6709\u8FDE\u63A5\u3002" };
+    if (!link.target?.id) return fail("\u8FD8\u6CA1\u6709\u8FDE\u63A5\u4F1A\u8BDD\uFF1B\u5148\u53D1\u4E00\u6761\u6D88\u606F\u81EA\u52A8\u65B0\u5EFA\u3002");
+    const record = await mainRecordById(link.target.id);
+    if (!record) return { status: "failed", reason: "\u5F53\u524D\u5FAE\u4FE1\u4F1A\u8BDD\u4E0D\u5B58\u5728\u4E86\uFF1B\u53D1\u9001 /new \u53EF\u5728 DSH \u672A\u5206\u7EC4\u65B0\u5EFA\u4F1A\u8BDD\u3002" };
+    if (record.archived) return { status: "unreachable", reason: "\u8FD9\u4E2A\u5FAE\u4FE1\u4F1A\u8BDD\u5DF2\u5F52\u6863\uFF0C\u4E0D\u80FD\u7EE7\u7EED\u3002\u53D1\u9001 /new \u53EF\u65B0\u5EFA\u4F1A\u8BDD\u3002", to: record.id };
+    const outcome = record.runtime === "claude" ? await deliverWechatToClaude(record, text, false, { wait: false }) : await deliverRequest({ agent: null, target: record, message: text, expectReply: false, actorKey: "wechat:link", fromTitle: "\u5FAE\u4FE1", viaWechat: true, viaWechatHint: false });
+    return { ...outcome, target: linkTargetFromRecord(record), steered: true };
+  }
+  async function newWechatSession(title) {
+    let link = await ledger.getLink("wechat");
+    if (!link) return { status: "not_connected", reason: "\u5FAE\u4FE1\u8FD8\u6CA1\u6709\u8FDE\u63A5\u3002" };
+    const wanted = typeof title === "string" ? title.trim().slice(0, 200) : "";
+    let record;
+    try {
+      record = await createWechatDshSession(wanted ? { title: wanted } : {});
+    } catch (error) {
+      return fail("\u65B0\u5EFA\u4F1A\u8BDD\u5931\u8D25\uFF1A" + errorText(error));
+    }
+    const target = linkTargetFromRecord(record);
+    await ledger.setLink("wechat", { ...link, target, updatedAt: Date.now(), hintedTarget: null, pendingDelete: null });
+    try {
+      await syncAll();
+    } catch {
+    }
+    return { status: "completed", created: true, record, target };
+  }
   async function ensureWechatLink() {
     const current = await ledger.getLink("wechat");
     if (current) return current;
@@ -3667,14 +3858,32 @@ function apply(ctx) {
     }
     return { ...outcome || {}, status: outcome?.status || "failed", pending: true };
   }
+  function setWechatPushSink(sink) {
+    const registered = typeof sink === "function" ? sink : null;
+    wechatPushSink = registered;
+    return () => {
+      if (wechatPushSink === registered) wechatPushSink = null;
+    };
+  }
+  async function pushWechatText(text) {
+    if (!wechatPushSink || !text) return;
+    try {
+      await wechatPushSink(String(text));
+    } catch (error) {
+      logWarn("session-manager: \u5FAE\u4FE1\u63A8\u9001\u5931\u8D25", error);
+    }
+  }
   const wechatLinkService = {
-    version: 1,
+    version: 2,
     get: () => ledger.getLink("wechat"),
     ensure: ensureWechatLink,
     disconnect: disconnectWechatLink,
     deliverText: deliverWechatInbound,
+    steerText: steerWechatInbound,
+    newSession: newWechatSession,
     setSessLevel: setWechatSessLevel,
-    finalizeTurn: finalizeWechatLinkAfterTurn
+    finalizeTurn: finalizeWechatLinkAfterTurn,
+    setSink: setWechatPushSink
   };
   async function manageHandler(args, exec) {
     if (!isPlainObject2(args)) return fail("\u53C2\u6570\u5FC5\u987B\u662F\u5BF9\u8C61\u3002");
@@ -3887,6 +4096,7 @@ function apply(ctx) {
       if (!disposed) {
         void syncAll();
         void tickBridge();
+        void tickClaudeDesktopPush();
       }
     }, 1e3);
     timer.unref?.();
@@ -3897,6 +4107,8 @@ function apply(ctx) {
       waiters.clear();
       currentTurns.clear();
       lastText.clear();
+      desktopTurnText.clear();
+      wechatTurnKeys.clear();
       for (const id of publishedDsh) {
         void removePresence("dsh", id, process.env).catch(() => {
         });

@@ -1174,21 +1174,27 @@ test('微信首条消息：没有 target 时自动新建 DSH 未分组会话（$
         h.addAgent(id, { title: '', cwd: request.cwd, permission: 'workspace-write' })
         h.titles.delete(id)
         const agent = h.agents.get(id)
-        agent.steer = async relay => { h.wechatRelay = relay; return true }
+        agent.steer = async relay => { h.wechatRelay = relay; h.wechatRelayAgent = agent; return true }
         return { sessionId: id }
       }
       return originalCreate(request)
     }
     await h.ledger.setLink('wechat', { version: 1, target: null })
-    const outcome = await service.deliverText('第一句来自微信的话')
-    assert.equal(outcome.status, 'accepted')
+    const pending = service.deliverText('第一句来自微信的话')
+    await until(() => Boolean(h.wechatRelay), '消息投给了目标会话')
+    await sleep(30)
+    assert.ok(h.wechatRelayAgent, '找到新建的目标 Agent')
+    await h.completeTurn(h.wechatRelayAgent, 1, '微信答复', h.wechatRelay)
+    // 微信回合不再用普通跨会话的 30ms 超时截断：等到真实回合结束才返回。
+    const outcome = await pending
+    assert.equal(outcome.status, 'completed')
+    assert.equal(outcome.reply, '微信答复')
     const link = await h.ledger.getLink('wechat')
     assert.ok(link.target?.id, '首条消息后写回 target')
     assert.equal(link.target.runtime, 'dsh')
     assert.equal(link.target.workspaceId, '')
     assert.equal(link.target.cwd, join(h.dir, 'dshhome', 'im'))
     assert.match(link.target.title, /^微信会话/)
-    assert.ok(h.wechatRelay, '消息投给了目标会话')
     assert.match(h.wechatRelay.source.form, /wechat/)
     assert.equal(h.wechatRelay.source.purpose, 'wechat')
     const relayText = h.wechatRelay.content.map(part => part.text || '').join('\n')
@@ -1201,4 +1207,81 @@ test('微信首条消息：没有 target 时自动新建 DSH 未分组会话（$
     if (oldHome === undefined) delete process.env.DSH_HOME; else process.env.DSH_HOME = oldHome
     await h.cleanup()
   }
+})
+
+test('电脑端同步：微信目标的 DSH 电脑端用户消息与回复都推到同一个微信出口，微信自己发起的那轮不重复推', async t => {
+  const h = await harness()
+  t.after(() => h.cleanup())
+  const service = h.provided?.sessionManagerWechatLink
+  assert.ok(service, '微信 link service 存在')
+  assert.equal(typeof service.setSink, 'function')
+  const pushes = []
+  const disposeSink = service.setSink(text => { pushes.push(text) })
+  t.after(() => { try { disposeSink?.() } catch {} })
+  await h.ledger.setLink('wechat', { version: 1, target: wechatLinkTarget('dsh:a', '甲主会话', '/work/a', '工作区甲', 'ws-a') })
+
+  await h.fire(h.a, 'turn/start', { turn: 5 })
+  await h.fire(h.a, 'user/message', {
+    role: 'user', id: 'desktop-1', content: [{ type: 'text', text: '电脑上的一句人话' }],
+    source: { kind: 'user', rpcId: 'rpc-desktop-1' },
+  })
+  await h.fire(h.a, 'assistant/message', { turn: 5, step: 1, message: { role: 'assistant', content: [{ type: 'text', text: '电脑端答复' }] } })
+  await h.fire(h.a, 'turn/end', { turn: 5, reason: { kind: 'completed' } })
+  await until(() => pushes.length === 2, '电脑端消息与回复都推送')
+  assert.match(pushes[0], /【电脑端消息】/)
+  assert.match(pushes[0], /电脑上的一句人话/)
+  assert.match(pushes[1], /【电脑端回复】/)
+  assert.match(pushes[1], /电脑端答复/)
+
+  // 微信来源的轮次：这条源文本正是 deliverRequest 写进会话的 relay。
+  const before = pushes.length
+  const wechatRelay = {
+    id: 'relay-1', role: 'user', content: [{ type: 'text', text: '【微信消息 · 来自微信用户】\nrequest_id: req-x\n---\n来自微信' }],
+    source: { kind: 'user', sessionManager: true, form: 'wechat', purpose: 'wechat', requestId: 'req-x', fromTitle: '微信' },
+  }
+  await h.fire(h.a, 'turn/start', { turn: 6 })
+  await h.fire(h.a, 'user/message', wechatRelay)
+  await h.fire(h.a, 'assistant/message', { turn: 6, step: 1, message: { role: 'assistant', content: [{ type: 'text', text: '答复微信' }] } })
+  await h.fire(h.a, 'turn/end', { turn: 6, reason: { kind: 'completed' } })
+  await sleep(50)
+  assert.equal(pushes.length, before, '微信来源的轮次不应被电脑端同步重复推送')
+})
+
+test('电脑端同步：Claude transcript 的 human 用户消息与最终回复推送；微信注入的消息不算电脑端', async t => {
+  const h = await harness()
+  t.after(() => h.cleanup())
+  const oldCfg = process.env.CLAUDE_CONFIG_DIR
+  const root = join(h.dir, 'claude-home')
+  process.env.CLAUDE_CONFIG_DIR = root
+  t.after(() => { if (oldCfg === undefined) delete process.env.CLAUDE_CONFIG_DIR; else process.env.CLAUDE_CONFIG_DIR = oldCfg })
+  await mkdir(join(root, 'projects', 'p'), { recursive: true })
+  const sid = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee'
+  const file = join(root, 'projects', 'p', sid + '.jsonl')
+  await writeFile(file, JSON.stringify({ type: 'assistant', message: { content: [{ type: 'text', text: '旧答复' }] } }) + '\n')
+  const service = h.provided?.sessionManagerWechatLink
+  assert.ok(service)
+  const pushes = []
+  const disposeSink = service.setSink(text => { pushes.push(text) })
+  t.after(() => { try { disposeSink?.() } catch {} })
+  await h.ledger.setLink('wechat', { version: 1, target: { id: 'claude:' + sid, runtime: 'claude', rawId: sid, title: '假 Claude 会话', cwd: '/work/a', workspace: '', workspaceId: '', workspacePath: '/work/a' } })
+  // 第一拍 watcher 只记下当前文件末尾作为基线；随后追加的才是新消息。
+  await sleep(1400)
+  const lines = [
+    { type: 'user', origin: { kind: 'human' }, isSidechain: false, message: { role: 'user', content: [{ type: 'text', text: '电脑上对 Claude 说的话' }] } },
+    { type: 'assistant', message: { role: 'assistant', stop_reason: 'end_turn', content: [{ type: 'text', text: 'Claude 在电脑上的回复' }] } },
+  ]
+  await writeFile(file, lines.map(line => JSON.stringify(line)).join('\n') + '\n', { flag: 'a' })
+  await until(() => pushes.length === 2, 'Claude 电脑端消息与回复都推送', 6000)
+  assert.match(pushes[0], /【电脑端消息】/)
+  assert.match(pushes[0], /电脑上对 Claude 说的话/)
+  assert.match(pushes[1], /【电脑端回复】/)
+  assert.match(pushes[1], /Claude 在电脑上的回复/)
+
+  const injected = [
+    { type: 'user', origin: { kind: 'plugin', name: 'session-manager' }, isSidechain: false, message: { role: 'user', content: [{ type: 'text', text: '【微信消息 · 来自微信用户】\nrequest_id: req-y\n---\n来自微信' }] } },
+    { type: 'assistant', message: { role: 'assistant', stop_reason: 'end_turn', content: [{ type: 'text', text: '微信回复' }] } },
+  ]
+  await writeFile(file, injected.map(line => JSON.stringify(line)).join('\n') + '\n', { flag: 'a' })
+  await sleep(1300)
+  assert.equal(pushes.length, 2, '微信注入的 user（origin plugin）不应被当作电脑端消息推送')
 })

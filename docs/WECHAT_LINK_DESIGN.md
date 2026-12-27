@@ -7,7 +7,7 @@
 - 微信私聊**直接绑定一个 DSH 或 Claude 会话**，消息直接进入该会话；不增加 DSH「前台/调度」会话，不重复烧两遍模型 token。
 - 绑定会话自己用自然语言理解用户，直接调用它可用的 `session_manage` / `session_task`；不做 dsh-im 的斜杠命令兼容，不需要 `/sessionlist`、`/workspace` 等指令。
 - 新插件不依赖 dsh-im 运行时，不改 dsh-im；以后可以卸载或关闭 dsh-im。
-- 第一版只做微信；输入自然语言为主。**唯一的微信指令是 `/sess`**（设当前绑定会话的会话管理档位）；不做 `/new` 等其它指令。
+- 第一版只做微信；输入自然语言为主。微信指令是 `/sess`（设当前绑定会话的会话管理档位）；`/new [名称]` 是 2026-12-27 晚间新增的脱困指令（在 DSH 未分组新建并切换，见文末）。不做其它指令。
 
 ## 非目标
 
@@ -84,9 +84,9 @@ Harness: DSH / Claude Code
 - 可选附会话 ID，方便用户 `/sess` 或排查；不泄露其它会话内容。
 - `/sess` 直接改静态档位、不经过模型；随行权不受 `/sess` 影响。
 
-### 唯一的微信指令：`/sess`
+### 微信指令：`/sess`（`/new` 见文末）
 
-- **唯一要保留的微信指令**。规则沿用 Claude Code 的 `/sess`：不带参数看当前绑定会话的档位；`/sess n` 无、`/sess c` 联络、`/sess m` 管理。
+- **微信指令 `/sess`**。规则沿用 Claude Code 的 `/sess`：不带参数看当前绑定会话的档位；`/sess n` 无、`/sess c` 联络、`/sess m` 管理。
 - 这是用户设置**当前绑定会话的会话管理档位**（原三档），由微信插件在命令层处理，不交给模型；只允许 owner/allowlist 使用。
 - 输出同时显示静态档位和“连接中：随行权”的状态：effective = 静态 ∪ 随行权。`/sess n` 只清静态档位，连接期间随行权仍在；断开后归零。
 - 还没有 target（刚扫码，第一条消息尚未到）时：`/sess` 报“尚未连接会话，请先发一条消息自动新建”，不自动创建。
@@ -149,3 +149,15 @@ v1 的每个 target 第一条微信消息附一行：
 - 已实现：`packages/dsh-wechat-link` 设置页/扫码 QR（真实二维码）、登录状态机、getUpdates、owner 过滤、`/sess`、确定性播报、disconnect、账号/游标状态文件 0600；session-manager link service、随行权 overlay（DSH+Claude）、switch/delete_self、create access 限制、首条消息自动新建 DSH 未分组、cwd 存在自愈（DSH/Claude）与回落 DSH 未分组、DSH/Claude 投递。
 - 已真机：扫码 + 第一条微信消息 + 随行权回复链路（见上）；其余未做/未真机：运行权限 permissionMode 播报；快照 permission/model/preset；严格多消息/电脑并发隔离；图片文件；多 chat/chatKey；独立 wechat_switch 工具（用 session_manage switch）。
 - 代码与服务名以 `docs/IMPLEMENTATION.md` 和源文件为准。
+
+## 2026-12-27 晚间：六项修复与增强
+
+- **多消息 / 插话**：`getUpdates` 循环不再 `await handleIncoming` 的整轮答复；收件链只串行「判断 + 投递」，等答复放到后台。每个 link target 有一个 `activeTurns` 标记：同 target 的下一条消息走 `linkService.steerText`（DSH：`agent.steer` + `expectReply:false`；Claude：`deliverWechatToClaude(..., {wait:false})`，mailbox 或 peer socket），不再各自等一份答复——一轮只发一份最终答复。切到新 target（`switch` / `/new`）则另起一轮，互不阻塞。
+- **不再 120 秒截断微信轮**：DSH `deliverRequest` 对 `viaWechat` 传 `0` 表示一直等到回合结束（`waitOutcome` 没有定时器）；Claude 的 `waitClaudeTranscriptReply` 同样 `timeoutMs: 0`。普通跨会话请求仍是 120 秒默认。
+- **Claude 忙碌轮吸收消息**：`pollClaudePeerReply` 除 `user` 消息外，也把 `attachment.queued_command.prompt`（Claude Code 把中途消息吸收进当前轮时的 transcript 形态）里的 request_id 认作 `seen`；只有非 `tool_use` 终态的 assistant 文本才算 done。之前「你好」被 absorbed_mid_turn 后 seen 永远 false → 两次“等待 Claude 答复超时”。
+- **正在输入**：`dsh-wechat-link` 调 `getConfig` 取 `typing_ticket`，`sendTyping status=1` 开始，5 秒保活，`status=2` 结束；`typingRefs` 计还在等答复的轮次，归零才发 2。调试消息不发。
+- **`/new [名称]`**：微信命令层处理（不交给模型），在 `$DSH_HOME/im` 建 DSH 未分组会话并切换微信连接，回复确定性播报「已新建会话」。当前目标归档/失效时也能用，是脱困出口。`/sess` 不变。
+- **电脑端同步**：`sessionManagerWechatLink.setSink(fn)` 由微信插件注册；session-manager 在 DSH `session/event` 里认出电脑界面的人类消息（`source.kind==='user'` + `rpcId`、非 sessionManager）→ 推「【电脑端消息】」；`turn/end` 时如果这一轮没有微信请求，再推「【电脑端回复】」。Claude 用 transcript watcher（每 1 秒增量读 link target 的 `<uuid>.jsonl`）：`origin.kind === 'human'` 的用户消息 → 推；assistant 终态文本 → 若该轮有微信消息则不重复推。`origin.kind === 'plugin'/'peer'` 的微信注入不算电脑端。
+- **调试通道**：`$DSH_HOME/integrations/dsh-wechat-link/debug/inbox/*.json` 写入 `{id, text}` → 插件 300ms 扫入，构造与真实微信文字消息同形的入站（唯一区别 `__debugToken`，回复写 `debug/outbox.jsonl` 而不是发微信）。CLI：`node packages/dsh-wechat-link/bin/wechat-debug.mjs send "…" --timeout 120`（`status` / `tail N` / `reset-capture`）。真实目标与指纹（link target）是共享的；调试后要切回用户原本的会话。发送记录 10 分钟内 sink 推送也抓进 outbox，避免测试打扰真实微信。
+- **Claude 桌面端创建位置**：Claude 侧 `manageCreateClaude` 在 `CLAUDE_CODE_ENTRYPOINT` 含 `desktop` 时不再建 `claude --bg` 后台主会话（它不是「桌面端」），而是返回 `use_native_desktop_tool` + `suggested_start_session`，让该桌面会话用自己原生的 `mcp__ccd_session__start_session`（user_asked / fresh / cwd）在桌面端新建，再用 `session_manage switch(to=新会话标题或 id)` 切过去。Claude 插件源码改动在已有进程需 `/reload-plugins` 或新会话才加载。
+- **验证**：`npm test` 68 条全过（新增：吸收 attachment 的 peer poll；DSH 电脑端同步；Claude transcript 电脑端同步）。真机（调试通道）：Claude/DSH 各做了一次「sleep 25 后第一句完成」+ 中途插话「第二句收到」→ 第一句的最终回复包含两行，第二句被标为插话；DSH 首条回复、`/new 调试新建测试` + 新会话回复、超 120 秒的 Claude 长任务；微信 typing ticket/getConfig/sendTyping 1/2 返回 true。

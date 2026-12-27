@@ -79,3 +79,26 @@ test('Claude transcript poll：peer 消息后，thinking end_turn 不提前结�
   assert.equal(out.done, true)
   assert.equal(out.reply, '星期日')
 })
+
+test('Claude transcript poll：忙碌轮次被吸收成 queued_command 的微信消息也能识别并等到最终答复', async t => {
+  const root = await mkdtemp(path.join(tmpdir(), 'sm-peer-tx-absorbed-'))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const projects = path.join(root, 'projects')
+  await mkdir(path.join(projects, 'p'), { recursive: true })
+  const sessionId = '88888888-aaaa-bbbb-cccc-dddddddddddd'
+  const file = path.join(projects, 'p', sessionId + '.jsonl')
+  await writeFile(file, JSON.stringify({ type: 'assistant', message: { content: [{ type: 'text', text: '旧答复' }] } }) + '\n')
+  const env = { ...process.env, CLAUDE_CONFIG_DIR: root }
+  const cursor = await claudeTranscriptCursor(sessionId, { env })
+  const requestId = 'req-test-absorbed'
+  const lines = [
+    { type: 'attachment', attachment: { type: 'queued_command', prompt: '【微信消息 · 来自微信用户】\nrequest_id: ' + requestId + '\n---\n你好', origin: { kind: 'plugin', name: 'session-manager' }, sentAs: 'system' } },
+    { type: 'assistant', message: { stop_reason: 'tool_use', content: [{ type: 'text', text: '正在查' }, { type: 'tool_use', name: 'Bash' }] } },
+    { type: 'assistant', message: { stop_reason: 'end_turn', content: [{ type: 'text', text: '处理好了' }] } },
+  ]
+  await writeFile(file, lines.map(line => JSON.stringify(line)).join('\n') + '\n', { flag: 'a' })
+  const out = await pollClaudePeerReply({ file, requestId, offset: cursor.offset, seen: false })
+  assert.equal(out.seen, true)
+  assert.equal(out.done, true)
+  assert.equal(out.reply, '处理好了')
+})

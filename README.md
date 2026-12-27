@@ -26,7 +26,7 @@ DSH、Claude 与微信直连插件共用 `~/.dsh/session-manager/ledger.json`（
 - 连接指向的会话有「随行权」：不是第四档，只在该会话正是当前微信目标时生效；可用 `session_manage` 的 `list` / `list_workspaces` / `search` / `status` / `create` / `switch` / `delete_self`，`create` 的 `access` 只能是 none。断开或切走即消失，原静态档位不变；不给 `session_task`、grant/revoke、删别的会话、fork/归档等。
 - `switch(to)` 改微信连接指针（本轮答复仍回原聊天，下一条消息发给新目标）；`delete_self` 在本轮答复发出后删当前会话。首条连接/切换/丢失后重建会发一条确定性播报：Harness、会话名、工作区、权限（随行权 + 原静态档位）。
 - 每次微信入站先校验目标：不存在但原工作区/cwd 还在 → 同 runtime、同 cwd 自动新建；cwd 也没了 → DSH 未分组。归档目标只提示，不自动 unarchive。
-- 微信里唯一指令 `/sess [n|c|m]`：在命令层直接改当前绑定会话的静态档位，不经过模型；不带参数看当前档位，连接期间随行权一直生效。
+- 微信命令 `/sess [n|c|m]`：在命令层直接改当前绑定会话的静态档位，不经过模型；不带参数看当前档位，连接期间随行权一直生效。另有 `/new [名称]`：在 DSH 未分组新建并切换（见文末）。
 - 首条消息会附一句随行权能力提醒（每个目标只提醒一次）；之后每条消息都带微信来源头。
 - 微信账号/消息状态在新插件自己的 `~/.dsh/integrations/dsh-wechat-link/` 下，与 dsh-im 的配置分开。同一个微信 bot 账号不要同时在 dsh-im 和新插件在线。
 - `packages/dsh-wechat-link` 自带从 dsh-im（MIT）抽取的微信 API 与二维码渲染；`session-manager` 侧通过 `sessionManagerWechatLink` service 提供 link 状态/投递/自愈。设计见 [docs/WECHAT_LINK_DESIGN.md](docs/WECHAT_LINK_DESIGN.md)。
@@ -160,6 +160,22 @@ claude-sdk-resume 29e37fac-e288-48ab-8939-e25491a8e51e  # 直接恢复该 UUID
 - Claude 在线心跳来自插件；管理创建的后台主会话的 `running` 由 `claude agents --json` 状态刷新。外部普通终端会话只体现为 `occupied_by`（没有插件心跳时 `live:false`），不能被派任务；需先用 `resume` 接管（仅在无外部占用该 UUID 时）。未加载本插件的 Claude 历史会话同样不能派任务。
 - Claude 工具不暴露给未授权会话由 `tool.offer` 逐次决定；无授权会话看不到本插件工具定义或提示词。授权后出现、resume 时首个工具清单刷新、撤销后下一次调用被拒均有自动化测试；Claude 界面文字何时消失受宿主缓存影响，别把它当作安全边界。DSH 按 Agent 在下一次模型步重新取工具表。
 - 没有群聊/广播、子 Agent 管理、跨机器通信；不复制 Team 状态，不修改用户全局 Claude 设置。管理创建的执行权限采用用户在设置里指定的默认值/上限；Claude 新目录由 create 自动 mkdir 并写该目录 trust（用户已口头授权 manager 直接开新项目）。其他权限和审批由宿主按所选模式、规则与用户配置决定。
+
+## 微信直连：调试通道与 2026-12-27 晚间增强
+
+- 微信消息不再「第一条等完才收第二条」：收件串行，等答复放后台；同一目标还在等答复时，后续消息走插话（`linkService.steerText`），一轮只回一份最终答复。微信轮次不再被 120 秒跨会话超时截断。
+- 正在输入：`getConfig` 的 `typing_ticket` + `sendTyping`（1 开始 / 5 秒保活 / 2 结束）。
+- 新微信指令 `/new [名称]`：在 DSH 未分组（`$DSH_HOME/im`）新建 DSH 会话并切微信连接；会话失效/归档时也能用来脱困。`/sess` 不变。
+- 电脑端同步：当前微信目标在电脑界面里聊的消息与回复会以「【电脑端消息】/【电脑端回复】」推到微信（DSH 用 session events；Claude 用 transcript 增量 watcher）。微信自己的回合不重复推。
+- 调试通道（不经过真实微信，走同一条入站链路，回复写到本地 outbox）：
+  ```sh
+  cd "/Volumes/1T/AI 空间/session-manager"
+  node packages/dsh-wechat-link/bin/wechat-debug.mjs status
+  node packages/dsh-wechat-link/bin/wechat-debug.mjs send "请只回复：收到" --timeout 120
+  node packages/dsh-wechat-link/bin/wechat-debug.mjs tail 20
+  ```
+  它给「当前微信连接的目标」发消息；试完记得切回用户原本的会话。调试窗口 10 分钟内 sink 推送也记进 outbox，不打扰真实微信聊天。
+- Claude 侧 `session_manage create`：从 Claude Desktop 桌面端会话调用时不再建 `claude --bg` 后台主会话（那不是桌面端），而是返回 `use_native_desktop_tool` 指引与 `suggested_start_session`，让该会话用原生 `mcp__ccd_session__start_session` 在桌面端新建，再 `switch` 过去；桌面端插件需 `/reload-plugins` 或新会话才加载新代码。
 
 ## 目录
 

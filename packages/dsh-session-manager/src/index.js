@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path'
 import { execFile } from 'node:child_process'
-import { mkdir, readdir, rm, stat } from 'node:fs/promises'
+import { mkdir, open, readdir, rm, stat } from 'node:fs/promises'
 import { fileURLToPath } from 'node:url'
 import { homedir } from 'node:os'
 import { Ledger, defaultLedgerPath, LINK_ACTIONS } from '../../core/src/ledger.js'
@@ -160,6 +160,12 @@ function clipReply(reply) {
   }
 }
 
+function clipPushText(text, max = 6000) {
+  const value = String(text ?? '').trim()
+  if (value.length <= max) return value
+  return value.slice(0, max) + '\n…（已截断，原文 ' + value.length + ' 字符）'
+}
+
 // Tool results are validated by the host as lossless JSON. Optional object
 // properties with undefined values are omitted by JSON.stringify but still
 // fail that validation before rendering, so normalize at the tool boundary.
@@ -215,6 +221,11 @@ export function apply(ctx) {
   const waiters = new Map()
   const currentTurns = new Map()
   const lastText = new Map()
+  // DSH desktop-sync: a human message typed on the computer starts / steers a
+  // turn. We push that message and (when no WeChat request produced the reply)
+  // the turn's final reply to the WeChat chat.
+  const desktopTurnText = new Map()
+  const wechatTurnKeys = new Set()
   // The host only returns a bare Agent from ctx.agents.get(); its disposable
   // AgentHandle is kept by the agent-loop factory. Capture that teardown when
   // the agent is announced, so session_manage delete can truly free it.
@@ -225,6 +236,8 @@ export function apply(ctx) {
     if (live instanceof Set) knownAgentDisposers = new Set(live)
   } catch {}
   let disposed = false
+  let wechatPushSink = null
+  const claudePushWatch = { rawId: null, file: null, offset: 0, wechatInFlight: false, desktopSeen: false, lastText: '', busy: false }
   let peerWatchesResumed = false
   let eventQueue = Promise.resolve()
   let lastLevels = null
@@ -621,7 +634,9 @@ export function apply(ctx) {
       }
       const waiter = { resolve: finish }
       waiters.set(id, waiter)
-      timer = setTimeout(() => finish({ kind: 'timeout' }), timeoutMs)
+      // timeoutMs <= 0 means "wait for the turn to end" (WeChat follows a turn
+      // to completion; the user can still steer it with a follow-up message).
+      if (Number.isFinite(timeoutMs) && timeoutMs > 0) timer = setTimeout(() => finish({ kind: 'timeout' }), timeoutMs)
       if (signal?.aborted) finish({ kind: 'aborted' })
       else signal?.addEventListener?.('abort', onAbort, { once: true })
     })
@@ -699,7 +714,10 @@ export function apply(ctx) {
       await ledger.updateRequest(requestId, { status: 'delivered', finishedAt: Date.now() })
       return { status: 'delivered', request_id: requestId, to: target.id }
     }
-    const outcome = await waitOutcome(requestId, waitTimeoutMs(), signal)
+    // A WeChat turn may run for many minutes (long tasks, tools). Do not cut
+    // it off at the generic 120s cross-session wait: the turn end event is the
+    // reply signal, and WeChat typing keeps showing while we wait.
+    const outcome = await waitOutcome(requestId, viaWechat ? 0 : waitTimeoutMs(), signal)
     if (outcome.kind === 'timeout') {
       await ledger.updateRequest(requestId, { status: 'accepted' }, { ifStatusIn: ['queued', 'anchored'] })
       return {
@@ -744,6 +762,22 @@ export function apply(ctx) {
     return ''
   }
 
+  // A human message typed at the computer (DSH UI) arrives as source.kind
+  // 'user' with an rpcId and without the sessionManager flag. If its session
+  // is the current WeChat link target, mirror it to the WeChat chat. The turn
+  // end handler mirrors the reply unless a WeChat request owns that reply.
+  async function pushDshDesktopUser(sid, key, event, turn) {
+    try {
+      if (!wechatPushSink) return
+      const link = await ledger.getLink('wechat')
+      if (!link?.target?.id || link.target.id !== key) return
+      const text = eventSearchText(event).trim()
+      if (!text) return
+      desktopTurnText.set(sid, { turn })
+      await pushWechatText('【电脑端消息】\n' + clipPushText(text, 4000))
+    } catch (error) { logWarn('session-manager: 推送电脑端消息失败', error) }
+  }
+
   async function onSessionEvent(session, event) {
     if (disposed) return
     const sid = String(session.id)
@@ -755,6 +789,10 @@ export function apply(ctx) {
     if (event.type === 'user/message') {
       const source = event.data?.source
       if ((source?.sessionManager === true || source?.kind === 'session-manager') && (source.purpose === 'request' || source.purpose === 'wechat')) {
+        if (source.purpose === 'wechat') {
+          const t = currentTurns.get(sid) ?? latestTurn(session)
+          if (t !== undefined) wechatTurnKeys.add(sid + '\0' + String(t))
+        }
         const request = await ledger.getRequest(source.requestId)
         if (!request || request.to !== key) return
         if (!ACTIVE_REQUEST.has(request.status)) return
@@ -765,6 +803,11 @@ export function apply(ctx) {
         if (request.status === 'queued' || request.anchorTurn !== turn) {
           await ledger.updateRequest(request.id, { status: request.status === 'queued' ? 'anchored' : request.status, anchorTurn: turn })
         }
+      }
+      // A regular human submission from the DSH UI has source.kind === 'user'
+      // (with an rpcId) and no sessionManager flag.
+      if (source?.kind === 'user' && source?.sessionManager !== true && typeof source?.rpcId === 'string') {
+        await pushDshDesktopUser(sid, key, event, currentTurns.get(sid) ?? latestTurn(session))
       }
       return
     }
@@ -790,6 +833,14 @@ export function apply(ctx) {
     const requests = (await ledger.listRequests()).filter(request =>
       request.to === key && request.anchorTurn === turn && (request.status === 'anchored' || request.status === 'accepted'))
     const reply = status === 'completed' ? (lastText.get(sid + '\0' + String(turn)) || '') : undefined
+    const desktopSeen = desktopTurnText.get(sid)
+    const desktopThisTurn = Boolean(desktopSeen && desktopSeen.turn === turn)
+    const wechatThisTurn = wechatTurnKeys.has(sid + '\0' + String(turn))
+    if (desktopThisTurn) desktopTurnText.delete(sid)
+    wechatTurnKeys.delete(sid + '\0' + String(turn))
+    if (desktopThisTurn && !wechatThisTurn && status === 'completed' && reply) {
+      void pushWechatText('【电脑端回复】\n' + clipPushText(reply, 6000))
+    }
     const pendingReceipts = []
     for (const request of requests) {
       const waiter = waiters.get(request.id)
@@ -811,6 +862,107 @@ export function apply(ctx) {
     for (const mapKey of [...lastText.keys()]) {
       if (mapKey.startsWith(sid + '\0') && mapKey.endsWith('\0' + String(turn))) lastText.delete(mapKey)
     }
+  }
+
+  function claudeEventText(event) {
+    const content = event?.message?.content
+    if (typeof content === 'string') return content
+    if (!Array.isArray(content)) return ''
+    return content.filter(block => block && block.type === 'text' && typeof block.text === 'string').map(block => block.text).join('\n')
+  }
+
+  // Claude has no session event stream here: follow the transcript of the
+  // current WeChat target. A human message typed in the Claude UI has
+  // origin.kind === 'human'; WeChat input is injected as origin.kind ===
+  // 'plugin' / 'peer'. Push the human message and, unless a WeChat request
+  // owns that turn's reply, the final text reply to WeChat as well.
+  async function tickClaudeDesktopPush() {
+    const w = claudePushWatch
+    if (w.busy || disposed || !wechatPushSink) return
+    w.busy = true
+    try {
+      const link = await ledger.getLink('wechat')
+      const target = link?.target
+      if (!target || target.runtime !== 'claude' || !target.rawId) {
+        w.rawId = null; w.file = null; w.offset = 0; w.wechatInFlight = false; w.desktopSeen = false; w.lastText = ''
+        return
+      }
+      if (w.rawId !== target.rawId) {
+        const cursor = await claudeTranscriptCursor(target.rawId)
+        w.rawId = target.rawId
+        w.file = cursor?.file || null
+        w.offset = cursor?.offset || 0
+        w.wechatInFlight = false; w.desktopSeen = false; w.lastText = ''
+        return
+      }
+      if (!w.file) {
+        const cursor = await claudeTranscriptCursor(target.rawId).catch(() => null)
+        if (cursor) { w.file = cursor.file; w.offset = cursor.offset }
+        return
+      }
+      let handle
+      try { handle = await open(w.file, 'r') } catch (error) {
+        if (error?.code === 'ENOENT') w.file = null
+        return
+      }
+      let chunk = ''
+      try {
+        const st = await handle.stat()
+        if (st.size < w.offset) w.offset = 0
+        if (st.size <= w.offset) return
+        const buf = Buffer.alloc(st.size - w.offset)
+        let read = 0
+        while (read < buf.length) {
+          const part = await handle.read(buf, read, buf.length - read, w.offset + read)
+          if (!part.bytesRead) break
+          read += part.bytesRead
+        }
+        const nl = buf.subarray(0, read).lastIndexOf(10)
+        if (nl < 0) return
+        chunk = buf.subarray(0, nl + 1).toString('utf8')
+        w.offset += nl + 1
+      } finally { await handle.close() }
+
+      for (const line of chunk.split('\n')) {
+        if (!line.trim()) continue
+        let event
+        try { event = JSON.parse(line) } catch { continue }
+        if (event.isSidechain === true) continue
+        if (event.type === 'attachment') {
+          const prompt = String(event.attachment?.prompt ?? '')
+          if (prompt.includes('【微信消息 · 来自微信用户】')) w.wechatInFlight = true
+          continue
+        }
+        if (event.type === 'user') {
+          const text = claudeEventText(event).trim()
+          if (!text) continue
+          if (event.origin?.kind === 'human') {
+            w.desktopSeen = true
+            w.lastText = ''
+            void pushWechatText('【电脑端消息】\n' + clipPushText(text, 4000))
+          } else if (text.includes('【微信消息 · 来自微信用户】')) {
+            w.wechatInFlight = true
+          }
+          continue
+        }
+        if (event.type === 'assistant') {
+          const text = claudeEventText(event).trim()
+          if (text) w.lastText = text
+          const stop = event.message?.stop_reason
+          if (text && stop && stop !== 'tool_use') {
+            if (w.desktopSeen && !w.wechatInFlight) void pushWechatText('【电脑端回复】\n' + clipPushText(text, 6000))
+            w.desktopSeen = false; w.wechatInFlight = false; w.lastText = ''
+          }
+          continue
+        }
+        if (event.type === 'system' && event.subtype === 'stop_hook_summary') {
+          if (w.desktopSeen && w.lastText && !w.wechatInFlight) {
+            void pushWechatText('【电脑端回复】\n' + clipPushText(w.lastText, 6000))
+          }
+          w.desktopSeen = false; w.wechatInFlight = false; w.lastText = ''
+        }
+      }
+    } catch (error) { logWarn('session-manager: Claude 电脑端同步失败', error) } finally { w.busy = false }
   }
 
   async function applyAccessMark(runtime, rawId, title, level) {
@@ -2182,7 +2334,8 @@ export function apply(ctx) {
 
   async function waitClaudeTranscriptReply({ file, requestId, offset, anyUser = false, timeoutMs }) {
     let seen = false
-    const deadline = Date.now() + timeoutMs
+    const endless = !Number.isFinite(timeoutMs) || timeoutMs <= 0
+    const deadline = endless ? Infinity : Date.now() + timeoutMs
     while (!disposed && Date.now() < deadline) {
       await new Promise(resolve => setTimeout(resolve, 700))
       if (disposed) break
@@ -2204,13 +2357,16 @@ export function apply(ctx) {
       + '---\n' + text
   }
 
-  async function deliverWechatToClaude(record, text, hint = false) {
+  async function deliverWechatToClaude(record, text, hint = false, { wait = true } = {}) {
     const baseline = await claudeTranscriptCursor(record.rawId)
     if (!baseline) return { status: 'failed', reason: '找不到 Claude 的 transcript，无法跟踪回复。', to: record.id }
     if (record.live) {
       const out = await deliverRequest({ agent: null, target: record, message: text, expectReply: false, actorKey: 'wechat:link', fromTitle: '微信', viaWechat: true, viaWechatHint: hint })
       if (out.status !== 'accepted') return out
-      const result = await waitClaudeTranscriptReply({ file: baseline.file, requestId: out.request_id, offset: baseline.offset, anyUser: true, timeoutMs: waitTimeoutMs() })
+      // A follow-up sent while the first message of this WeChat turn is still
+      // running becomes steering input; its reply is the turn's single reply.
+      if (!wait) return { status: 'delivered', request_id: out.request_id, to: record.id }
+      const result = await waitClaudeTranscriptReply({ file: baseline.file, requestId: out.request_id, offset: baseline.offset, anyUser: true, timeoutMs: 0 })
       if (!result.ok) {
         try { await ledger.updateRequest(out.request_id, { status: 'failed', finishedAt: Date.now(), reason: result.reason }) } catch {}
         return { status: 'failed', reason: result.reason, to: record.id }
@@ -2227,7 +2383,8 @@ export function apply(ctx) {
       catch (error) { return { status: 'failed', reason: 'Claude peer 投递失败：' + errorText(error), to: record.id } }
       if (!sent?.delivered) return { status: 'failed', reason: 'Claude peer 未确认投递。', to: record.id }
       try { await ledger.updateRequest(requestId, { status: 'accepted' }) } catch {}
-      const result = await waitClaudeTranscriptReply({ file: baseline.file, requestId, offset: baseline.offset, anyUser: false, timeoutMs: waitTimeoutMs() })
+      if (!wait) return { status: 'delivered', request_id: requestId, to: record.id }
+      const result = await waitClaudeTranscriptReply({ file: baseline.file, requestId, offset: baseline.offset, anyUser: false, timeoutMs: 0 })
       if (!result.ok) {
         try { await ledger.updateRequest(requestId, { status: 'failed', finishedAt: Date.now(), reason: result.reason }) } catch {}
         return { status: 'failed', reason: result.reason, to: record.id }
@@ -2293,6 +2450,40 @@ export function apply(ctx) {
     return { ...outcome, target: linkTargetFromRecord(record), recreated }
   }
 
+  // Follow-up WeChat messages sent while the first message of a turn is still
+  // waiting become steering input for that same turn. They do not each wait
+  // for (and duplicate) the turn's final reply: the first message's waiter
+  // receives that single final text.
+  async function steerWechatInbound(text) {
+    if (typeof text !== 'string' || !text.trim()) return fail('微信消息不能为空。')
+    const link = await ledger.getLink('wechat')
+    if (!link) return { status: 'not_connected', reason: '微信还没有连接。' }
+    if (!link.target?.id) return fail('还没有连接会话；先发一条消息自动新建。')
+    const record = await mainRecordById(link.target.id)
+    if (!record) return { status: 'failed', reason: '当前微信会话不存在了；发送 /new 可在 DSH 未分组新建会话。' }
+    if (record.archived) return { status: 'unreachable', reason: '这个微信会话已归档，不能继续。发送 /new 可新建会话。', to: record.id }
+    const outcome = record.runtime === 'claude'
+      ? await deliverWechatToClaude(record, text, false, { wait: false })
+      : await deliverRequest({ agent: null, target: record, message: text, expectReply: false, actorKey: 'wechat:link', fromTitle: '微信', viaWechat: true, viaWechatHint: false })
+    return { ...outcome, target: linkTargetFromRecord(record), steered: true }
+  }
+
+  // `/new [名称]` from WeChat: create a DSH session in 未分组 (DSH_HOME/im)
+  // and point the WeChat link at it. This works even when the current target
+  // is archived, missing, or otherwise unable to answer.
+  async function newWechatSession(title) {
+    let link = await ledger.getLink('wechat')
+    if (!link) return { status: 'not_connected', reason: '微信还没有连接。' }
+    const wanted = typeof title === 'string' ? title.trim().slice(0, 200) : ''
+    let record
+    try { record = await createWechatDshSession(wanted ? { title: wanted } : {}) }
+    catch (error) { return fail('新建会话失败：' + errorText(error)) }
+    const target = linkTargetFromRecord(record)
+    await ledger.setLink('wechat', { ...link, target, updatedAt: Date.now(), hintedTarget: null, pendingDelete: null })
+    try { await syncAll() } catch {}
+    return { status: 'completed', created: true, record, target }
+  }
+
   async function ensureWechatLink() {
     const current = await ledger.getLink('wechat')
     if (current) return current
@@ -2340,14 +2531,29 @@ export function apply(ctx) {
     return { ...(outcome || {}), status: outcome?.status || 'failed', pending: true }
   }
 
+  // Outbound sink registered by dsh-wechat-link: pushes that originate on the
+  // computer (desktop-originated messages and replies) go to the same chat.
+  function setWechatPushSink(sink) {
+    const registered = typeof sink === 'function' ? sink : null
+    wechatPushSink = registered
+    return () => { if (wechatPushSink === registered) wechatPushSink = null }
+  }
+  async function pushWechatText(text) {
+    if (!wechatPushSink || !text) return
+    try { await wechatPushSink(String(text)) } catch (error) { logWarn('session-manager: 微信推送失败', error) }
+  }
+
   const wechatLinkService = {
-    version: 1,
+    version: 2,
     get: () => ledger.getLink('wechat'),
     ensure: ensureWechatLink,
     disconnect: disconnectWechatLink,
     deliverText: deliverWechatInbound,
+    steerText: steerWechatInbound,
+    newSession: newWechatSession,
     setSessLevel: setWechatSessLevel,
     finalizeTurn: finalizeWechatLinkAfterTurn,
+    setSink: setWechatPushSink,
   }
 
   async function manageHandler(args, exec) {
@@ -2524,7 +2730,7 @@ export function apply(ctx) {
     void syncAll()
     void tickBridge()
     void resumeClaudePeerWatches()
-    const timer = setInterval(() => { if (!disposed) { void syncAll(); void tickBridge() } }, 1000)
+    const timer = setInterval(() => { if (!disposed) { void syncAll(); void tickBridge(); void tickClaudeDesktopPush() } }, 1000)
     timer.unref?.()
     return () => {
       disposed = true
@@ -2533,6 +2739,8 @@ export function apply(ctx) {
       waiters.clear()
       currentTurns.clear()
       lastText.clear()
+      desktopTurnText.clear()
+      wechatTurnKeys.clear()
       for (const id of publishedDsh) { void removePresence('dsh', id, process.env).catch(() => {}) }
       publishedDsh.clear()
     }

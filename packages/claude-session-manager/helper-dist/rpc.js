@@ -577,7 +577,10 @@ async function pollClaudePeerReply({ file, requestId, offset = 0, seen = false, 
       }
       const text = transcriptMessageText(event.message);
       if (!seen) {
-        if (event.type === "user" && text.includes(requestId) && (anyUser || event.isMeta === true && event.origin?.kind === "peer")) seen = true;
+        const attachment = event.type === "attachment" && event.attachment && typeof event.attachment === "object" ? event.attachment : null;
+        const attachmentText = attachment ? String(attachment.prompt ?? attachment.text ?? attachment.content ?? "") : "";
+        const matches = event.type === "user" && text.includes(requestId) || attachmentText.includes(requestId);
+        if (matches) seen = true;
         continue;
       }
       if (event.type === "assistant" && event.isSidechain !== true) {

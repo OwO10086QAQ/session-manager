@@ -193,7 +193,7 @@ function parseRequest(text) {
 }
 
 const taskDescription = '向另一个主会话（DSH 或 Claude Code，可跨工作区）发一条具体请求或告知。to 用稳定 ID 或唯一标题；结果模糊会返回 candidates 且不发送。expect_reply 默认 true：接受后不用轮询、不重发，宿主会在目标完成这一轮后自动给发起会话投递一次可见回执。收到 accepted 后请先结束本轮，等回执作为下一条消息送达再继续，不要在同一回合 sleep 等。expect_reply=false 只投递，不等待答复。若目标是被 Claude Code 桌面端等外部进程占用、live:false 的 Claude 会话，会自动通过 Claude Code 原生 peer socket 投递：有可跟踪 transcript 时返回 status=accepted、via=claude-peer-socket、reply_receipt:auto（正常结束本轮等回执）；找不到 transcript 时返回 status=delivered、reply_receipt:none，此时回复只出现在目标会话里。'
-const manageDescription = '管理已授权给你的主会话（DSH 或 Claude Code）；一次只做一个 action。当前微信连接的会话有「随行权」：可用 list / list_workspaces / search / status / create / switch / delete_self；switch(to) 把微信连接切到另一个已有会话（下条微信消息生效），delete_self 在本轮回复发出后删除当前会话。随行权不能 grant/revoke，也不能删别的会话。list/list_workspaces/search/rename/status/grant/revoke/list_access 可跨宿主（list_workspaces 按 DSH 注册工作区 + Claude cwd 分组，含空工作区与未归属会话，一次返回全部；claude_desktop_workspaces 另列 Claude Desktop local 索引的文件夹，session 的 desktop_local 表示是否在该索引；list 支持 limit/offset 分页并带 last_activity_at；search 的 DSH 为全文/无索引扫描，Claude 匹配 title/aliases metadata + transcript 正文（逐会话扫描）；rename 改已有会话标题并保留档位前缀）；create/stop/resume/archive/unarchive 也可对任一宿主执行，路由由宿主插件自动处理；release 只操作由 Claude 管理进程持有的 Claude 会话。create 省略 runtime 就在当前宿主创建，runtime 可指定 dsh 或 claude；可设 workspace、title、model、reasoning_effort，并可附首条 message。还可选 access=none|contact|manage（默认 none）：新会话建好后由你转授，不能高于自己的档位；没授权它不会自动拿到工具。Claude 没有与 DSH 同义的 mode/provider，目标为 Claude 时传了会返回 unsupported。create 的默认执行权限与上限由用户的插件设置「管理会话创建的会话的默认权限」决定，默认完全权限（DSH danger-full-access / Claude bypassPermissions），也可设为工作区可写（workspace-write / acceptEdits）或只读（read-only / plan）。不比较管理者自己的权限，也不再向另一 agent 询问审批。省略 permission 用设置值；显式 permission 可更低或等同该设置上限，超过会 needs_user 并提示用户去设置调整；权限模式沿用保守上限映射，不会默默越级。Claude 的 create 使用 Claude Code 官方后台主会话（cli 来源）：新目录会自动创建并写入该目录的 Workspace trust，新会话会出现在普通 /resume，并写入 Claude Desktop 的 claude-code-sessions local 索引（桌面侧栏显示，返回 desktop_visible），可被用户直接查看。stop 对 SDK 持有的会话只停当前轮，对上述后台主会话则停止该后台进程但保留对话（可 resume）；两者都不碰外部活终端；release 只对由本插件持有且当前不忙、没有待办请求的 Claude 会话生效：停止/关闭它并交还，磁盘记录、UUID 与授权保留，之后终端可以 resume；resume 对后台主会话用同一 UUID 恢复，其他情况只在无其他活进程（含普通 Claude 终端的活动索引）时恢复；archive/unarchive 是目标宿主官方可逆归档；delete 永久删除目标会话（不可恢复），会先停住活动轮次、释放内存 Agent、移出工作区并删会话记录/缓存，不能删除自己；Claude 目标还会移除其桌面 local 记录并写 deleted_ 墓碑。rename 与 archive/unarchive 会同步 Claude Desktop local record 的 title/isArchived。grant 不能超过自己且不能给自己；revoke 只动自己发出的授权；不能改已有会话设置。'
+const manageDescription = '管理已授权给你的主会话（DSH 或 Claude Code）；一次只做一个 action。当前微信连接的会话有「随行权」：可用 list / list_workspaces / search / status / create / switch / delete_self；switch(to) 把微信连接切到另一个已有会话（下条微信消息生效），delete_self 在本轮回复发出后删除当前会话。随行权不能 grant/revoke，也不能删别的会话。list/list_workspaces/search/rename/status/grant/revoke/list_access 可跨宿主（list_workspaces 按 DSH 注册工作区 + Claude cwd 分组，含空工作区与未归属会话，一次返回全部；claude_desktop_workspaces 另列 Claude Desktop local 索引的文件夹，session 的 desktop_local 表示是否在该索引；list 支持 limit/offset 分页并带 last_activity_at；search 的 DSH 为全文/无索引扫描，Claude 匹配 title/aliases metadata + transcript 正文（逐会话扫描）；rename 改已有会话标题并保留档位前缀）；create/stop/resume/archive/unarchive 也可对任一宿主执行，路由由宿主插件自动处理；release 只操作由 Claude 管理进程持有的 Claude 会话。create 省略 runtime 就在当前宿主创建，runtime 可指定 dsh 或 claude；可设 workspace、title、model、reasoning_effort，并可附首条 message。如果当前 Claude 会话运行在 Claude Desktop 桌面端里：省略 runtime 的 create 不会建后台主会话，而会返回 use_native_desktop_tool 指引——请直接用你自带的 mcp__ccd_session__start_session（用 suggested_start_session 里的 args）在桌面端新建，再用 session_manage switch(to=新会话标题或 id) 切过去。还可选 access=none|contact|manage（默认 none）：新会话建好后由你转授，不能高于自己的档位；没授权它不会自动拿到工具。Claude 没有与 DSH 同义的 mode/provider，目标为 Claude 时传了会返回 unsupported。create 的默认执行权限与上限由用户的插件设置「管理会话创建的会话的默认权限」决定，默认完全权限（DSH danger-full-access / Claude bypassPermissions），也可设为工作区可写（workspace-write / acceptEdits）或只读（read-only / plan）。不比较管理者自己的权限，也不再向另一 agent 询问审批。省略 permission 用设置值；显式 permission 可更低或等同该设置上限，超过会 needs_user 并提示用户去设置调整；权限模式沿用保守上限映射，不会默默越级。Claude 的 create 使用 Claude Code 官方后台主会话（cli 来源）：新目录会自动创建并写入该目录的 Workspace trust，新会话会出现在普通 /resume，并写入 Claude Desktop 的 claude-code-sessions local 索引（桌面侧栏显示，返回 desktop_visible），可被用户直接查看。stop 对 SDK 持有的会话只停当前轮，对上述后台主会话则停止该后台进程但保留对话（可 resume）；两者都不碰外部活终端；release 只对由本插件持有且当前不忙、没有待办请求的 Claude 会话生效：停止/关闭它并交还，磁盘记录、UUID 与授权保留，之后终端可以 resume；resume 对后台主会话用同一 UUID 恢复，其他情况只在无其他活进程（含普通 Claude 终端的活动索引）时恢复；archive/unarchive 是目标宿主官方可逆归档；delete 永久删除目标会话（不可恢复），会先停住活动轮次、释放内存 Agent、移出工作区并删会话记录/缓存，不能删除自己；Claude 目标还会移除其桌面 local 记录并写 deleted_ 墓碑。rename 与 archive/unarchive 会同步 Claude Desktop local record 的 title/isArchived。grant 不能超过自己且不能给自己；revoke 只动自己发出的授权；不能改已有会话设置。'
 
 const taskSchema = {
   type: 'object',
@@ -692,6 +692,34 @@ export function register(on) {
     }
     const cwdRes = await createCwdFor(e.workspace)
     if (!cwdRes.ok) return cwdRes.out
+
+    // “没说在哪，就在当前所在的（桌面端）创建”：Claude Desktop 自带的
+    // mcp__ccd_session__start_session 建的才是桌面端会话。admin.create 的
+    // claude --bg 只是后台主会话，不能冒充同一位置。桌面端调用者被明确
+    // 引导去用原生工具（用户要的就是“在这里新建”）。
+    let entrypoint = ''
+    try {
+      const envOut = await host.processRun(['node', '-e', 'process.stdout.write(String(process.env.CLAUDE_CODE_ENTRYPOINT || ""))'], { timeoutMs: 4000 })
+      entrypoint = String(envOut?.stdout || '').trim()
+    } catch {}
+    if (/desktop/i.test(entrypoint)) {
+      const label = (e.title && String(e.title).trim()) || '新会话'
+      const brain = (e.message && String(e.message).trim()) || '先简短确认就绪，等用户继续交代。'
+      const background = '用户在微信里要求新建一个会话「' + label + '」，工作区 ' + cwdRes.cwd + '。'
+        + '这条请求来自一个已经在 Claude Desktop 桌面端里运行的会话；新会话也要开在桌面端，而不是后台主会话。'
+        + '用户接下来可以在桌面端或微信里继续这个会话。首要内容：' + brain
+      return {
+        status: 'use_native_desktop_tool',
+        reason: '你当前在 Claude Desktop（' + entrypoint + '）。session_manage 的 create 只建 Claude Code 后台主会话（claude --bg），不是桌面端会话；这里没有创建任何会话。'
+          + '请直接用本会话自带的 mcp__ccd_session__start_session 新建桌面端会话（参数见 suggested_start_session），拿到新会话后在 session_manage 用 switch(to=新会话的标题或 id) 把微信切过去。'
+          + '如果你确实要的是后台主会话（与当前桌面端无关），请说明后再用 admin.create 的路子。',
+        suggested_start_session: {
+          initiation: 'user_asked', title: label.slice(0, 60), cwd: cwdRes.cwd,
+          prompt: brain, background, context: 'fresh',
+        },
+      }
+    }
+
     const payload = { cwd: cwdRes.cwd }
     if (e.title !== undefined) payload.title = e.title.trim()
     if (e.model !== undefined) payload.model = e.model.trim()

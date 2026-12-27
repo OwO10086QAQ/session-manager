@@ -130,7 +130,20 @@ export async function pollClaudePeerReply({ file, requestId, offset = 0, seen = 
       try { event = JSON.parse(line) } catch { continue }
       const text = transcriptMessageText(event.message)
       if (!seen) {
-        if (event.type === 'user' && text.includes(requestId) && (anyUser || (event.isMeta === true && event.origin?.kind === 'peer'))) seen = true
+        // A busy Claude turn does not always keep a cross-session message as a
+        // plain user row. Claude Code may absorb it into the running turn as an
+        // attachment (queued_command) whose prompt carries the same request id.
+        // Both forms mean the message reached the turn; keep waiting for its
+        // final text answer either way.
+        const attachment = event.type === 'attachment' && event.attachment && typeof event.attachment === 'object'
+          ? event.attachment
+          : null
+        const attachmentText = attachment
+          ? String(attachment.prompt ?? attachment.text ?? attachment.content ?? '')
+          : ''
+        const matches = (event.type === 'user' && text.includes(requestId))
+          || (attachmentText.includes(requestId))
+        if (matches) seen = true
         continue
       }
       if (event.type === 'assistant' && event.isSidechain !== true) {
