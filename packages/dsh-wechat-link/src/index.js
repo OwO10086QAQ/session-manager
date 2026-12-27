@@ -80,6 +80,7 @@ export function apply(ctx) {
   let monitor = null
   let monitorIssue = ''
   let store = { getUpdatesBuf: '', contextTokens: {}, seenMessageIds: [], recentOutbound: [] }
+  let storeWriteQueue = Promise.resolve()
   let disposed = false
 
   // ---- 调试通道：用文件收件箱/出站日志模拟"用户在微信发消息" ----
@@ -205,7 +206,14 @@ export function apply(ctx) {
     await fs.writeFile(tmp, JSON.stringify(value, null, 2) + '\n', { mode: 0o600 })
     await fs.rename(tmp, file)
   }
-  async function saveStore() { try { await writeJson(stateFile, { ...store, seenMessageIds: store.seenMessageIds.slice(-MAX_SEEN) }) } catch (error) { logWarn('微信插件：保存接收状态失败', error) } }
+  function saveStore() {
+    const write = async () => {
+      try { await writeJson(stateFile, { ...store, seenMessageIds: store.seenMessageIds.slice(-MAX_SEEN) }) }
+      catch (error) { logWarn('微信插件：保存接收状态失败', error) }
+    }
+    storeWriteQueue = storeWriteQueue.then(write, write)
+    return storeWriteQueue
+  }
   async function saveAccount() { if (!account) return; await writeJson(accountFile, account) }
   function rememberSeen(id) {
     if (!id) return false
@@ -552,17 +560,6 @@ export function apply(ctx) {
     if (!account || sender !== account.ownerUserId) return
     const id = weixinMessageId(message)
     tr.id = id
-    try {
-      void fs.writeFile('/tmp/sm-wechat-msg-shape.json', JSON.stringify({
-        messageId: message.message_id, topKeys: Object.keys(message),
-        items: (message.item_list || []).map(item => ({
-          type: item?.type, keys: Object.keys(item || {}), msgId: item?.msg_id,
-          refKeys: item?.ref_msg ? Object.keys(item.ref_msg) : null,
-          refTitle: item?.ref_msg?.title ? { length: String(item.ref_msg.title).length } : null,
-          refItem: item?.ref_msg?.message_item ? { keys: Object.keys(item.ref_msg.message_item), msgId: item.ref_msg.message_item.msg_id, type: item.ref_msg.message_item.type } : null,
-        })),
-      }, null, 2)).catch(() => {})
-    } catch {}
     if (!id || !rememberSeen(id)) return
     if (message.context_token) { store.contextTokens[sender] = message.context_token; await saveStore() }
     let text = ''
