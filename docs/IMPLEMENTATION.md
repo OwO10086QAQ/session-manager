@@ -254,7 +254,7 @@
 - **`/sess`**：微信插件命令层处理、不进模型；`/sess` 看静态档位，`/sess n` = `revokeAllByUser`，`/sess c|m` = `grantByUser`；提示里同时说“微信连接中：随行权生效”。没有 target 时不创建，只回提示。
 - **确定性播报**：首条连接/切到新会话/失效重建后，微信插件发「已连接会话 / 已切换会话 / 原会话不存在，已新建会话」+ Harness（DSH / Claude Code）、会话名、工作区（未分组写「未分组 · cwd」）、权限（随行权 + 原静态档位）。
 - **测试**：新增 3 条 Node 测试（随行权工具可见性与白名单/switch、断开恢复原 contact、首条消息自动新建未分组 + 微信来源 + /sess 设档）；Node 65 / Claude 13 / `claude plugin validate` 全过。
-- **真实 UI 验证**：`plugin_manager install_bundle` 后条目 `include:dsh-wechat-link` active；用 CUA 在 DSH 设置里看到「微信」section 与页面（未连接 → 等待扫码），点击后真实二维码出现（5:00 倒计时）且可重新生成/取消。**还没做真实微信扫码确认**，所以真机收消息/自动新建/切换播报只到单元/接口级，未做微信端到端。
+- **真实 UI 验证**：`plugin_manager install_bundle` 后条目 `include:dsh-wechat-link` active；用 CUA 在 DSH 设置里看到「微信」section 与页面（未连接 → 等待扫码），点击后真实二维码出现（5:00 倒计时）且可重新生成/取消。真机微信扫码后，微信发「测试，本条由微信发出」成功进入新会话：`session_manage list` 随行权查到 `dsh:session-811a91a6-c0ff-479c-94ea-407e75e230b9`「微信会话 · 12-27 19:02」，cwd `/Users/owo/.dsh/im`，`workspace_id:""`，`access:"none"`，`your_access:"linked"`，`live:true`；来源头/随行权提醒均在首条消息里。切换/接续/旧会话丢失重建等其它路径仍未真机验证。
 - **已知边界**：只做文字（extractWeixinText 的语音转文字同路）；图片/文件只回“目前只支持文字消息”。单 bot/owner 私聊，没有 chatKey 多 chat。播报还没读运行权限 permissionMode；重建快照未存 permission/model/preset。没有单独的 wechat_switch 工具（用 session_manage switch）。没有 `chatKey` 字段。dsh-im 与新插件同一 bot 不要同时在线上。
 
 ## 主要文件

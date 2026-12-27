@@ -1,6 +1,6 @@
 # 微信直连会话与「随行权」（2026-12-27，v1 已实现）
 
-> 状态：**v1 已实现（2026-12-27）**。实现：`packages/dsh-wechat-link`（微信插件）+ `packages/dsh-session-manager` 的 `sessionManagerWechatLink` service。下方是最终设计与实际实现的对照；未做项见末尾「v1 实际实现 / 未做」。真实微信扫码确认尚未做，当前验证到设置页/二维码 + Node 单测。
+> 状态：**v1 已实现（2026-12-27）**。实现：`packages/dsh-wechat-link`（微信插件）+ `packages/dsh-session-manager` 的 `sessionManagerWechatLink` service。下方是最终设计与实际实现的对照；未做项见末尾「v1 实际实现 / 未做」。真实微信扫码已通过（2026-12-27 19:02）：首条微信消息自动新建 DSH 未分组会话 `dsh:session-811a91a6-c0ff-479c-94ea-407e75e230b9`（cwd `/Users/owo/.dsh/im`，`workspace_id:""`）；随行权 `list` 返回 `your_access:"linked"`。
 
 ## 目标
 
@@ -147,5 +147,5 @@ v1 的每个 target 第一条微信消息附一行：
 ## v1 实际实现 / 未做
 
 - 已实现：`packages/dsh-wechat-link` 设置页/扫码 QR（真实二维码）、登录状态机、getUpdates、owner 过滤、`/sess`、确定性播报、disconnect、账号/游标状态文件 0600；session-manager link service、随行权 overlay（DSH+Claude）、switch/delete_self、create access 限制、首条消息自动新建 DSH 未分组、cwd 存在自愈（DSH/Claude）与回落 DSH 未分组、DSH/Claude 投递。
-- 未做/未真机：真实微信扫码确认与端到端收发（只验证了二维码显示）；运行权限 permissionMode 播报；快照 permission/model/preset；严格多消息/电脑并发隔离；图片文件；多 chat/chatKey；独立 wechat_switch 工具（用 session_manage switch）。
+- 已真机：扫码 + 第一条微信消息 + 随行权回复链路（见上）；其余未做/未真机：运行权限 permissionMode 播报；快照 permission/model/preset；严格多消息/电脑并发隔离；图片文件；多 chat/chatKey；独立 wechat_switch 工具（用 session_manage switch）。
 - 代码与服务名以 `docs/IMPLEMENTATION.md` 和源文件为准。
