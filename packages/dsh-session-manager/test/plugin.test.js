@@ -1315,6 +1315,19 @@ test('微信等待被重载中断时静默：aborted 结果带 silent 且不再�
   } finally { await h.cleanup() }
 })
 
+test('微信引用匹配：用用户自己的消息原文；不得匹配引用之后才发出的 AI 回复', async () => {
+  const { findRecentQuoteText } = await import('../../dsh-wechat-link/src/index.js')
+  const qid = '7542962923016423688'
+  const inbound = [{ fromUserId: 'u', text: '解释一下', at: 1798382502321, messageIds: [String(Number(qid))] }]
+  const outbound = [
+    { toUserId: 'u', text: '收到。这条就是我的普通回复……', sentAt: 1798382481013, completedAt: 1798382481398, messageIds: ['7542962834876644000'] },
+    { toUserId: 'u', text: '这次成功了 ✅ …本次误匹配的 AI 回复', sentAt: 1798382511683, completedAt: 1798382512156, messageIds: ['7542962963905911000'] },
+  ]
+  const ref = { messageId: qid }
+  assert.equal(findRecentQuoteText('u', ref, inbound, outbound, 1798382520000), '解释一下')
+  assert.equal(findRecentQuoteText('u', ref, [], outbound, 1798382520000), null, '不能匹配到引用之后才发出的 AI 回复')
+})
+
 test('session_task files：同机绝对路径只附地址（不复制），必须在；相对路径拒绝', async () => {
   const h = await harness({ waitMs: 30 })
   try {
