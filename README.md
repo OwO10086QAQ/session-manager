@@ -75,7 +75,7 @@ node packages/dsh-session-manager/lib/access-cli.js revoke dsh:<sessionId>
 cd "/Volumes/1T/AI 空间/session-manager"
 npm install
 npm run build          # 生成 DSH 的 lib、Claude 的 hooks 和 DSH 浏览器 bundle
-npm run test:all       # Node 58 条 + Claude mods 12 条
+npm run test:all       # Node 58 条 + Claude mods 13 条
 node packages/claude-session-manager/scripts/install-short-command.js   # 给当前用户安装 `/sess` 快捷命令
 npm run test:claude    # 需要 PATH 中有支持 mods 的 claude 2.1.287+
 claude plugin validate packages/claude-session-manager

@@ -222,6 +222,7 @@ export function apply(ctx) {
     if (live instanceof Set) knownAgentDisposers = new Set(live)
   } catch {}
   let disposed = false
+  let peerWatchesResumed = false
   let eventQueue = Promise.resolve()
   let lastLevels = null
   let pendingMarkTargets = new Set()
@@ -1098,6 +1099,25 @@ export function apply(ctx) {
     try { await deliverReceiptEntries([{ request: { id: requestId }, status: 'failed', reason }]) } catch (error) { logWarn('session-manager: 投递 Claude peer 超时回执失败', error) }
   }
 
+  async function resumeClaudePeerWatches() {
+    if (peerWatchesResumed) return
+    peerWatchesResumed = true
+    try {
+      const requests = await ledger.listRequests()
+      for (const request of requests) {
+        if (request.status !== 'accepted' || !request.peerWatch) continue
+        if (!String(request.from || '').startsWith('dsh:')) continue
+        const watch = request.peerWatch
+        if (!watch.file || !Number.isFinite(watch.offset)) continue
+        void watchClaudePeerReply({
+          requestId: request.id,
+          baseline: { file: watch.file, offset: watch.offset },
+          timeoutMs: Math.max(0, Number(watch.deadline || 0) - Date.now()),
+        }).catch(error => logWarn('session-manager: 恢复 Claude peer 回执 watcher 失败', error))
+      }
+    } catch (error) { logWarn('session-manager: 扫描待恢复的 Claude peer 回执失败', error) }
+  }
+
   async function deliverViaClaudePeer({ agent, target, message, expectReply }) {
     const actorKey = sessionKey(agent.session.id)
     const fromTitle = (await titleOf(agent.session.id)) || '（未命名发起会话）'
@@ -1120,13 +1140,14 @@ export function apply(ctx) {
       return { ok: false, error: errorText(error) }
     }
     if (!sent?.delivered) return { ok: false, error: 'helper 未确认 peer 投递。' }
+    const peerWatch = watching ? { file: baseline.file, offset: baseline.offset, deadline: Date.now() + waitTimeoutMs() } : null
     try {
       await ledger.createRequest({ id: requestId, from: actorKey, fromTitle, to: target.id, toTitle: target.title || '（未命名目标会话）', expectReply: watching })
-      await ledger.updateRequest(requestId, { status: watching ? 'accepted' : 'delivered', finishedAt: watching ? undefined : Date.now() })
+      await ledger.updateRequest(requestId, { status: watching ? 'accepted' : 'delivered', peerWatch, finishedAt: watching ? undefined : Date.now() })
     } catch {}
     try { activityCache.delete(target.rawId) } catch {}
     if (watching) {
-      void watchClaudePeerReply({ requestId, baseline, timeoutMs: waitTimeoutMs() }).catch(error => logWarn('session-manager: Claude peer 回执 watcher 失败', error))
+      void watchClaudePeerReply({ requestId, baseline, timeoutMs: Math.max(0, peerWatch.deadline - Date.now()) }).catch(error => logWarn('session-manager: Claude peer 回执 watcher 失败', error))
       return { ok: true, out: {
         status: 'accepted', to: target.id, request_id: requestId,
         via: 'claude-peer-socket', peer: { pid: sent.pid ?? null, entrypoint: sent.entrypoint ?? null },
@@ -2164,6 +2185,7 @@ export function apply(ctx) {
   ctx.effect(() => {
     void syncAll()
     void tickBridge()
+    void resumeClaudePeerWatches()
     const timer = setInterval(() => { if (!disposed) { void syncAll(); void tickBridge() } }, 1000)
     timer.unref?.()
     return () => {

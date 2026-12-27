@@ -355,7 +355,7 @@ var Ledger = class {
       const request = state.requests.find((entry) => entry.id === id);
       if (!request) return { write: false, value: { changed: false, request: null } };
       if (ifStatusIn && !ifStatusIn.includes(request.status)) return { write: false, value: { changed: false, request } };
-      const allowed = ["status", "anchorTurn", "receiptSentAt", "finishedAt", "reason", "expectReply"];
+      const allowed = ["status", "anchorTurn", "receiptSentAt", "finishedAt", "reason", "expectReply", "peerWatch"];
       let changed = false;
       for (const key of allowed) {
         if (Object.prototype.hasOwnProperty.call(patch, key) && request[key] !== patch[key]) {

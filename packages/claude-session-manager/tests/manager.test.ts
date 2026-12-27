@@ -572,3 +572,16 @@ test('session_task：peer 占用目标 accepted 后 tick 轮询 transcript 并�
   expect(backend.getRequest(out.request_id).status).toBe('completed')
   expect(backend.mailbox.claude.some(e => e.envelope.kind === 'receipt' && e.envelope.text.includes('星期日'))).toBe(true)
 })
+
+test('tick 从 ledger 的 accepted+peerWatch 恢复 watcher（重载后无需重发）', async ($, on) => {
+  const backend = makeBackend()
+  backend.grantUser('claude:c1', 'contact')
+  backend.peerPoll = { offset: 123, seen: true, done: true, reply: '恢复回复' }
+  backend.handle('ledger.createRequest', { record: { id: 'req-restore', from: 'claude:c1', fromTitle: 'C · 你好', to: 'claude:z', toTitle: '占用目标', expectReply: true } })
+  backend.handle('ledger.updateRequest', { id: 'req-restore', patch: { status: 'accepted', peerWatch: { file: '/fake/transcript.jsonl', offset: 5, deadline: Date.now() + 60000 } } })
+  const clock = await startHost($, on, { backend, current: { id: 'c1' }, cwd: '/work/c1' })
+  await clock.advance(1200)
+  expect(backend.getRequest('req-restore').status).toBe('completed')
+  expect(backend.mailbox.claude.some(e => e.envelope.kind === 'receipt' && e.envelope.text.includes('恢复回复'))).toBe(true)
+  expect(backend.peerCalls.length).toBe(0)
+})

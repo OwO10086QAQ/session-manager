@@ -261,6 +261,7 @@ function register(on) {
   const states = /* @__PURE__ */ new Map();
   const titles = /* @__PURE__ */ new Map();
   const peerWatches = /* @__PURE__ */ new Map();
+  const peerResumeSids = /* @__PURE__ */ new Set();
   function stateFor(sid) {
     let st = states.get(sid);
     if (!st) {
@@ -486,6 +487,16 @@ function register(on) {
       }
     }
   }
+  async function resumePeerWatches(sid) {
+    const self = sessionKey(sid);
+    const requests = await ledger.listRequests();
+    for (const request of requests) {
+      const watch = request.peerWatch;
+      if (request.status !== "accepted" || !watch || request.from !== self) continue;
+      if (!watch.file || !Number.isFinite(watch.offset) || peerWatches.has(request.id)) continue;
+      peerWatches.set(request.id, { requestId: request.id, file: watch.file, offset: watch.offset, seen: false, deadline: Number(watch.deadline) || Date.now() + PEER_REPLY_TIMEOUT_MS });
+    }
+  }
   async function tick() {
     if (ticking) return;
     ticking = true;
@@ -495,6 +506,13 @@ function register(on) {
       });
       lastId = sid;
       const st = stateFor(sid);
+      if (!peerResumeSids.has(sid)) {
+        peerResumeSids.add(sid);
+        try {
+          await resumePeerWatches(sid);
+        } catch {
+        }
+      }
       await publish(sid);
       const level = await ledger.levelOf(sessionKey(sid));
       if (st.lastLevelSeen !== level) await invalidateOffers();
@@ -605,13 +623,14 @@ function register(on) {
       return { ok: false, error: errorText(error) };
     }
     if (!sent?.delivered) return { ok: false, error: "helper \u672A\u786E\u8BA4 peer \u6295\u9012\u3002" };
+    const watchEntry = watching ? { file: cursor.file, offset: cursor.offset, deadline: Date.now() + PEER_REPLY_TIMEOUT_MS } : null;
     try {
       await ledger.createRequest({ id: requestId, from: auth.key, fromTitle, to: rec.id, toTitle: rec.title || "\uFF08\u672A\u547D\u540D\u76EE\u6807\u4F1A\u8BDD\uFF09", expectReply: watching });
-      await ledger.updateRequest(requestId, { status: watching ? "accepted" : "delivered", finishedAt: watching ? void 0 : Date.now() });
+      await ledger.updateRequest(requestId, { status: watching ? "accepted" : "delivered", peerWatch: watchEntry, finishedAt: watching ? void 0 : Date.now() });
     } catch {
     }
     if (watching) {
-      peerWatches.set(requestId, { requestId, file: cursor.file, offset: cursor.offset, seen: false, deadline: Date.now() + PEER_REPLY_TIMEOUT_MS });
+      peerWatches.set(requestId, { requestId, ...watchEntry, seen: false });
       return { ok: true, out: {
         status: "accepted",
         to: rec.id,

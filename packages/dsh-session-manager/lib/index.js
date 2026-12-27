@@ -354,7 +354,7 @@ var Ledger = class {
       const request = state.requests.find((entry) => entry.id === id);
       if (!request) return { write: false, value: { changed: false, request: null } };
       if (ifStatusIn && !ifStatusIn.includes(request.status)) return { write: false, value: { changed: false, request } };
-      const allowed = ["status", "anchorTurn", "receiptSentAt", "finishedAt", "reason", "expectReply"];
+      const allowed = ["status", "anchorTurn", "receiptSentAt", "finishedAt", "reason", "expectReply", "peerWatch"];
       let changed = false;
       for (const key of allowed) {
         if (Object.prototype.hasOwnProperty.call(patch, key) && request[key] !== patch[key]) {
@@ -1132,6 +1132,7 @@ function apply(ctx) {
   } catch {
   }
   let disposed = false;
+  let peerWatchesResumed = false;
   let eventQueue = Promise.resolve();
   let lastLevels = null;
   let pendingMarkTargets = /* @__PURE__ */ new Set();
@@ -2054,6 +2055,26 @@ function apply(ctx) {
       logWarn("session-manager: \u6295\u9012 Claude peer \u8D85\u65F6\u56DE\u6267\u5931\u8D25", error);
     }
   }
+  async function resumeClaudePeerWatches() {
+    if (peerWatchesResumed) return;
+    peerWatchesResumed = true;
+    try {
+      const requests = await ledger.listRequests();
+      for (const request of requests) {
+        if (request.status !== "accepted" || !request.peerWatch) continue;
+        if (!String(request.from || "").startsWith("dsh:")) continue;
+        const watch = request.peerWatch;
+        if (!watch.file || !Number.isFinite(watch.offset)) continue;
+        void watchClaudePeerReply({
+          requestId: request.id,
+          baseline: { file: watch.file, offset: watch.offset },
+          timeoutMs: Math.max(0, Number(watch.deadline || 0) - Date.now())
+        }).catch((error) => logWarn("session-manager: \u6062\u590D Claude peer \u56DE\u6267 watcher \u5931\u8D25", error));
+      }
+    } catch (error) {
+      logWarn("session-manager: \u626B\u63CF\u5F85\u6062\u590D\u7684 Claude peer \u56DE\u6267\u5931\u8D25", error);
+    }
+  }
   async function deliverViaClaudePeer({ agent, target, message, expectReply }) {
     const actorKey = sessionKey(agent.session.id);
     const fromTitle = await titleOf(agent.session.id) || "\uFF08\u672A\u547D\u540D\u53D1\u8D77\u4F1A\u8BDD\uFF09";
@@ -2075,9 +2096,10 @@ function apply(ctx) {
       return { ok: false, error: errorText(error) };
     }
     if (!sent?.delivered) return { ok: false, error: "helper \u672A\u786E\u8BA4 peer \u6295\u9012\u3002" };
+    const peerWatch = watching ? { file: baseline.file, offset: baseline.offset, deadline: Date.now() + waitTimeoutMs() } : null;
     try {
       await ledger.createRequest({ id: requestId, from: actorKey, fromTitle, to: target.id, toTitle: target.title || "\uFF08\u672A\u547D\u540D\u76EE\u6807\u4F1A\u8BDD\uFF09", expectReply: watching });
-      await ledger.updateRequest(requestId, { status: watching ? "accepted" : "delivered", finishedAt: watching ? void 0 : Date.now() });
+      await ledger.updateRequest(requestId, { status: watching ? "accepted" : "delivered", peerWatch, finishedAt: watching ? void 0 : Date.now() });
     } catch {
     }
     try {
@@ -2085,7 +2107,7 @@ function apply(ctx) {
     } catch {
     }
     if (watching) {
-      void watchClaudePeerReply({ requestId, baseline, timeoutMs: waitTimeoutMs() }).catch((error) => logWarn("session-manager: Claude peer \u56DE\u6267 watcher \u5931\u8D25", error));
+      void watchClaudePeerReply({ requestId, baseline, timeoutMs: Math.max(0, peerWatch.deadline - Date.now()) }).catch((error) => logWarn("session-manager: Claude peer \u56DE\u6267 watcher \u5931\u8D25", error));
       return { ok: true, out: {
         status: "accepted",
         to: target.id,
@@ -3250,6 +3272,7 @@ function apply(ctx) {
   ctx.effect(() => {
     void syncAll();
     void tickBridge();
+    void resumeClaudePeerWatches();
     const timer = setInterval(() => {
       if (!disposed) {
         void syncAll();
