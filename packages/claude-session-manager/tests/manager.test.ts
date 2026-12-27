@@ -18,6 +18,7 @@ function makeBackend() {
   const relayCalls = []
   const peerCalls = []
   const settings = { createdSessionPermission: 'full' }
+  let wechatLink = null
   const grants = []
   let grantSeq = 0
   let seq = 0
@@ -32,6 +33,7 @@ function makeBackend() {
     grants,
     levels,
     grantUser(key, level) { levels.set(key, level) },
+    setWechatLink(value) { wechatLink = value },
     getRequest(id) { return requests.get(id) || null },
     publishPresence(record) {
       const list = presence[record.runtime]
@@ -43,6 +45,7 @@ function makeBackend() {
     handle(method, a) {
       switch (method) {
         case 'ledger.levelOf': return levels.get(a.key) || 'none'
+        case 'ledger.getLink': return wechatLink
         case 'ledger.levels': return [...levels.entries()]
         case 'ledger.getSettings': return { ...settings }
         case 'ledger.listGrants': {
@@ -242,6 +245,38 @@ test('session_task 经 Claude 官方 send 投递给同宿主目标，结束时�
   expect(submitted[0]).toContain('这是最终答复')
   expect(submitted[0]).toContain(requestId)
   expect(backend.getRequest(requestId).receiptSentAt).toBeGreaterThan(0)
+})
+
+test('session_task files：同机绝对路径附在请求文本里，相对路径被拒绝', async ($, on) => {
+  const backend = makeBackend()
+  const current = { id: 'c1' }
+  const sent = []
+  const clock = await startHost($, on, { backend, current, setup(register) {
+    register('session.send', ($, e) => { sent.push(e); return { isDelivered: true } })
+  } })
+  backend.grantUser('claude:c1', 'manage')
+  backend.publishPresence({ runtime: 'claude', id: 'claude:c2', rawId: 'c2', title: 'Claude 目标', cwd: '/work/c2', live: true })
+  await clock.advance(1200)
+  const raw = await $.tool.call({ tool: TASK_FULL, to: 'Claude 目标', message: '看看这个文件', files: ['/tmp/from-claude.txt'] })
+  const out = JSON.parse(raw.result)
+  expect(out.status).toBe('accepted')
+  await clock.advance(1200)
+  expect(sent.length).toBe(1)
+  expect(sent[0].text).toContain('/tmp/from-claude.txt')
+  expect(sent[0].text).toContain('同机文件路径 · 未复制，可直接读取')
+  const bad = JSON.parse((await $.tool.call({ tool: TASK_FULL, to: 'Claude 目标', message: 'x', files: ['relative/file.txt'] })).result)
+  expect(bad.status).toBe('failed')
+})
+
+test('随行权 send_file：linked Claude 会话经 relay.manage 发当前微信文件', async ($, on) => {
+  const backend = makeBackend()
+  const current = { id: 'c1' }
+  await startHost($, on, { backend, current })
+  backend.setWechatLink({ target: { id: 'claude:c1' } })
+  const out = JSON.parse((await $.tool.call({ tool: MANAGE_FULL, action: 'send_file', path: '/tmp/a.zip' })).result)
+  expect(out.status).toBe('completed')
+  expect(backend.relayCalls.length).toBe(1)
+  expect(backend.relayCalls[0]).toMatchObject({ fromId: 'claude:c1', fromCwd: '/work/c1', args: { action: 'send_file', path: '/tmp/a.zip' } })
 })
 
 test('发给自己这个 Claude 会话的请求走 prompt.submit，不走无法投递到自身的 session.send', async ($, on) => {

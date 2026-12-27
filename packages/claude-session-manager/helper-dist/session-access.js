@@ -17,7 +17,7 @@ var CREATED_SESSION_PERMISSION_LEVELS = Object.freeze(["full", "workspace", "rea
 var DEFAULT_CREATED_SESSION_PERMISSION = "full";
 var LEVEL_RANK = { contact: 1, manage: 2 };
 var STATE_VERSION = 1;
-var LINK_ACTIONS = Object.freeze(["list", "list_workspaces", "search", "status", "create", "switch", "delete_self"]);
+var LINK_ACTIONS = Object.freeze(["list", "list_workspaces", "search", "status", "create", "switch", "delete_self", "send_file"]);
 function defaultLedgerPath(env = process.env) {
   if (env.DSH_SESSION_MANAGER_LEDGER) return env.DSH_SESSION_MANAGER_LEDGER;
   const home = env.DSH_HOME || join(homedir(), ".dsh");

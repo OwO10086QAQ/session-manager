@@ -1200,6 +1200,9 @@ test('微信首条消息：没有 target 时自动新建 DSH 未分组会话（$
     const relayText = h.wechatRelay.content.map(part => part.text || '').join('\n')
     assert.match(relayText, /【微信消息 · 来自微信用户】/)
     assert.match(relayText, /第一句来自微信的话/)
+    assert.match(relayText, /send_file/)
+    assert.match(relayText, /微信不能把文字和文件放在同一条里/)
+    assert.match(relayText, /只回“好，等你发文件”/)
     const set = await service.setSessLevel('contact')
     assert.equal(set.status, 'completed')
     assert.equal(set.effective_level, 'contact')
@@ -1226,6 +1229,43 @@ test('微信同轮插话：steerText 的文本提醒模型把本轮之前几条�
     assert.match(text, /同轮插话/)
     assert.match(text, /最终只会发送本轮最后一段助手文字/)
     assert.match(text, /把本轮之前几条微信消息的答复也写进最终答复/)
+  } finally { await h.cleanup() }
+})
+
+test('session_task files：同机绝对路径只附地址（不复制），必须在；相对路径拒绝', async () => {
+  const h = await harness({ waitMs: 30 })
+  try {
+    await h.ledger.grantByUser('dsh:a', 'contact')
+    const file = join(h.dir, '给乙的文件.txt')
+    await writeFile(file, 'same machine')
+    const out = await h.invoke(h.a, 'session_task', { to: 'dsh:b', message: '看看这个文件', files: [file], expect_reply: false })
+    assert.ok(out.status === 'delivered' || out.status === 'accepted')
+    await until(() => h.b.steered.length > 0, '目标收到带路径的请求')
+    const relayText = h.b.steered.at(-1).content.map(part => part.text || '').join('\n')
+    assert.match(relayText, /同机文件路径 · 未复制，可直接读取/)
+    assert.ok(relayText.includes(file))
+    const bad = await h.invoke(h.a, 'session_task', { to: 'dsh:b', message: 'x', files: ['relative/file.txt'] })
+    assert.equal(bad.status, 'failed')
+    assert.match(bad.reason, /绝对路径/)
+  } finally { await h.cleanup() }
+})
+
+test('随行权 send_file：当前微信连接会话把本机文件通过文件 sink 发给微信', async () => {
+  const h = await harness({ waitMs: 30 })
+  try {
+    const service = h.provided?.sessionManagerWechatLink
+    assert.ok(service)
+    let sentPaths = null
+    service.setFileSink(async paths => { sentPaths = paths; return { status: 'completed', files: paths.map(path => ({ path, name: 'x' })) } })
+    await h.ledger.setLink('wechat', { version: 1, target: wechatLinkTarget('dsh:a', '甲主会话', '/work/a', '工作区甲', 'ws-a') })
+    await until(() => Boolean(h.tool(h.a, 'session_manage')), '随行权出现')
+    const file = join(h.dir, '发给微信.zip')
+    await writeFile(file, 'zip-bytes')
+    const out = await h.invoke(h.a, 'session_manage', { action: 'send_file', path: file })
+    assert.equal(out.status, 'completed')
+    assert.deepEqual(sentPaths, [file])
+    const missing = await h.invoke(h.a, 'session_manage', { action: 'send_file', path: join(h.dir, 'nope.bin') })
+    assert.equal(missing.status, 'failed')
   } finally { await h.cleanup() }
 })
 

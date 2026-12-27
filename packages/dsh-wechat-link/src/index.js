@@ -11,6 +11,7 @@ export const inject = ['sessionManagerWechatLink', 'webServer']
 
 const QR_TTL_MS = 5 * 60 * 1000
 const MAX_SEEN = 200
+const MAX_WECHAT_FILE_BYTES = 100 * 1024 * 1024
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
 
 function errText(error) { return String(error?.message || error || '未知错误') }
@@ -54,6 +55,7 @@ export function apply(ctx) {
   const dataDir = process.env.DSH_WECHAT_LINK_DIR || join(process.env.DSH_HOME || join(homedir(), '.dsh'), 'integrations', 'dsh-wechat-link')
   const accountFile = join(dataDir, 'account.json')
   const stateFile = join(dataDir, 'state.json')
+  const inboxRoot = join(dataDir, 'inbox')
   let account = null
   let mode = 'idle'
   let errorText = ''
@@ -243,6 +245,108 @@ export function apply(ctx) {
     try { await sendWechat(message.from_user_id, text, message) } catch (error) { logWarn('微信插件：发送回复失败', error) }
   }
 
+  function humanFileSize(bytes) {
+    const n = Number(bytes) || 0
+    if (n < 1024) return n + ' B'
+    if (n < 1024 * 1024) return (n / 1024).toFixed(1) + ' KB'
+    return (n / 1024 / 1024).toFixed(1) + ' MB'
+  }
+
+  function imageFileExtension(buf) {
+    if (buf.length >= 8 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) return '.png'
+    if (buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return '.jpg'
+    if (buf.length >= 6 && buf.subarray(0, 6).toString('ascii').startsWith('GIF8')) return '.gif'
+    if (buf.length >= 12 && buf.subarray(0, 4).toString('ascii') === 'RIFF' && buf.subarray(8, 12).toString('ascii') === 'WEBP') return '.webp'
+    return '.bin'
+  }
+
+  function safeWechatFileName(name, fallback) {
+    let value = basename(String(name || '').replace(/\\/g, '/'))
+    value = value.replace(/[\u0000-\u001f<>:"|?*]/g, '_').trim()
+    if (!value || value === '.' || value === '..') value = fallback
+    return value.slice(0, 120) || fallback
+  }
+
+  async function stageWechatAttachments(message) {
+    const fileSources = []
+    const imageSources = []
+    const errors = []
+    try { for (const source of (api.inboundFiles(message) || [])) fileSources.push(source) } catch (error) { errors.push('读取文件列表失败：' + errText(error)) }
+    try { for (const source of (api.inboundImages(message) || [])) imageSources.push(source) } catch (error) { errors.push('读取图片列表失败：' + errText(error)) }
+    if (!fileSources.length && !imageSources.length) return { entries: [], errors }
+    await fs.mkdir(inboxRoot, { recursive: true, mode: 0o700 })
+    const dir = await fs.mkdtemp(join(inboxRoot, 'wx-'))
+    const entries = []
+    let seq = 0
+    for (const source of fileSources) {
+      seq += 1
+      const original = String(source?.name || ('file-' + seq))
+      try {
+        if (Number.isFinite(source?.size) && source.size > MAX_WECHAT_FILE_BYTES) throw new Error('超过 100 MB')
+        const raw = await source.load({})
+        const bytes = Buffer.isBuffer(raw) ? raw : Buffer.from(raw)
+        if (bytes.length > MAX_WECHAT_FILE_BYTES) throw new Error('超过 100 MB')
+        const path = join(dir, String(seq).padStart(2, '0') + '-' + safeWechatFileName(original, 'file-' + seq))
+        await fs.writeFile(path, bytes, { mode: 0o600 })
+        entries.push({ kind: 'file', name: original, size: bytes.length, path })
+      } catch (error) { errors.push(original + '（' + errText(error) + '）') }
+    }
+    for (const source of imageSources) {
+      seq += 1
+      let original = String(source?.name || ('image-' + seq))
+      try {
+        const raw = await source.load({ maxBytes: MAX_WECHAT_FILE_BYTES })
+        const bytes = Buffer.isBuffer(raw) ? raw : Buffer.from(raw)
+        if (bytes.length > MAX_WECHAT_FILE_BYTES) throw new Error('超过 100 MB')
+        if (!/\.[A-Za-z0-9]{1,8}$/.test(original)) original += imageFileExtension(bytes)
+        const path = join(dir, String(seq).padStart(2, '0') + '-' + safeWechatFileName(original, 'image-' + seq))
+        await fs.writeFile(path, bytes, { mode: 0o600 })
+        entries.push({ kind: 'image', name: original, size: bytes.length, path })
+      } catch (error) { errors.push(original + '（' + errText(error) + '）') }
+    }
+    return { entries, errors, dir }
+  }
+
+  function attachmentBlock(entries, errors, hadText) {
+    const lines = []
+    if (entries.length) {
+      const what = entries.some(e => e.kind === 'image') ? '文件/图片' : '文件'
+      lines.push('【微信附件】用户发来 ' + entries.length + ' 个' + what + (hadText ? '（带文字说明）' : '（没有文字说明）') + '：')
+      entries.forEach((e, i) => lines.push((i + 1) + '. ' + (e.kind === 'image' ? '图片' : '文件') + ' ' + e.name + ' · ' + humanFileSize(e.size) + ' · ' + e.path))
+      lines.push('同一台电脑上的绝对路径，可直接读取；只保存了这一份。')
+    }
+    if (errors.length) lines.push('附件接收失败：' + errors.join('；') + '（可让用户重发）')
+    return lines.join('\n')
+  }
+
+  function isWechatImageName(name) { return /\.(png|jpe?g|gif|webp)$/i.test(String(name || '')) }
+
+  async function sendWechatFilePaths(paths) {
+    if (!account) throw new Error('微信还没有连接。')
+    if (!Array.isArray(paths) || !paths.length) throw new Error('没有文件路径。')
+    const toUserId = account.ownerUserId
+    const contextToken = store.contextTokens[toUserId] || undefined
+    const sent = []
+    for (const path of paths) {
+      const info = await fs.stat(path)
+      if (!info.isFile()) throw new Error('不是普通文件：' + path)
+      if (info.size > MAX_WECHAT_FILE_BYTES) throw new Error('文件大于 100 MB：' + path)
+      const bytes = await fs.readFile(path)
+      const fileName = basename(path)
+      const request = { baseUrl: account.baseUrl, token: account.token, toUserId, file: { fileName, bytes }, contextToken, signal: undefined }
+      const image = isWechatImageName(fileName)
+      if (isDebugCaptureWindow()) {
+        await appendDebugOutbox({ id: 'file-' + Date.now(), kind: 'file', text: path })
+      } else if (image) {
+        try { await api.sendImage(request) } catch (error) { await api.sendFile(request) }
+      } else {
+        await api.sendFile(request)
+      }
+      sent.push({ name: fileName, size: bytes.length, path, kind: image ? 'image' : 'file' })
+    }
+    return { status: 'completed', files: sent }
+  }
+
   function startMonitor() {
     if (!account || monitor || disposed) return
     const controller = new AbortController()
@@ -380,9 +484,17 @@ export function apply(ctx) {
     if (message.context_token) { store.contextTokens[sender] = message.context_token; await saveStore() }
     let text = ''
     try { text = String(extractWeixinText(message) ?? '').trim() } catch {}
-    if (!text) { await reply(message, '目前只支持文字消息。'); return }
-    if (/^\/sess(?:\s|$)/.test(text)) { await handleSess(text, message); await saveStore(); return }
-    if (/^\/new(?:\s|$)/.test(text)) { await handleNew(text, message); await saveStore(); return }
+    const staged = await stageWechatAttachments(message)
+    if (!text && !staged.entries.length) {
+      await reply(message, staged.errors.length ? ('文件接收失败：' + staged.errors.join('；') + '。请重新发送。') : '目前只支持文字消息。')
+      await saveStore(); return
+    }
+    if (!staged.entries.length && /^\/sess(?:\s|$)/.test(text)) { await handleSess(text, message); await saveStore(); return }
+    if (!staged.entries.length && /^\/new(?:\s|$)/.test(text)) { await handleNew(text, message); await saveStore(); return }
+    if (staged.entries.length || staged.errors.length) {
+      const block = attachmentBlock(staged.entries, staged.errors, Boolean(text))
+      text = text ? (text + '\n\n' + block) : block
+    }
 
     let before = null
     try { before = await linkService.get() } catch {}
@@ -532,6 +644,8 @@ export function apply(ctx) {
     }
     let disposeSink = null
     try { disposeSink = linkService.setSink(sink) } catch (error) { logWarn('微信插件：注册推送出口失败', error) }
+    let disposeFileSink = null
+    try { disposeFileSink = linkService.setFileSink(sendWechatFilePaths) } catch (error) { logWarn('微信插件：注册文件出口失败', error) }
     void fs.mkdir(debugInboxDir, { recursive: true, mode: 0o700 }).catch(() => {})
     debugTimer = setInterval(() => { void scanDebugInbox() }, 300)
     debugTimer.unref?.()
@@ -550,6 +664,7 @@ export function apply(ctx) {
       disposed = true; stopMonitor(); cancelLogin(); resetTyping()
       if (debugTimer) { clearInterval(debugTimer); debugTimer = null }
       try { if (typeof disposeSink === 'function') disposeSink() } catch {}
+      try { if (typeof disposeFileSink === 'function') disposeFileSink() } catch {}
     })
   }
 }

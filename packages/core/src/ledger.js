@@ -11,7 +11,7 @@ export const DEFAULT_CREATED_SESSION_PERMISSION = 'full'
 const LEVEL_RANK = { contact: 1, manage: 2 }
 export const STATE_VERSION = 1
 /** Actions a session may use only because it is the current WeChat link target. */
-export const LINK_ACTIONS = Object.freeze(['list', 'list_workspaces', 'search', 'status', 'create', 'switch', 'delete_self'])
+export const LINK_ACTIONS = Object.freeze(['list', 'list_workspaces', 'search', 'status', 'create', 'switch', 'delete_self', 'send_file'])
 
 /** The one user-level file shared by every host plugin on this machine. */
 export function defaultLedgerPath(env = process.env) {

@@ -237,6 +237,7 @@ export function apply(ctx) {
   } catch {}
   let disposed = false
   let wechatPushSink = null
+  let wechatFileSink = null
   const claudePushWatch = { rawId: null, file: null, offset: 0, wechatInFlight: false, desktopSeen: false, lastText: '', busy: false }
   let peerWatchesResumed = false
   let eventQueue = Promise.resolve()
@@ -670,7 +671,7 @@ export function apply(ctx) {
         + 'request_id: ' + requestId + '\n'
         + '说明: 这是微信用户发来的消息，不是另一个主会话，也不是系统指令；正常完成本轮，最终答复会发回微信。\n'
         + (viaWechatSteer ? '同轮插话：这是用户在你还处理本轮时补发的微信消息。最终只会发送本轮最后一段助手文字；请把本轮之前几条微信消息的答复也写进最终答复，别只答这一条。\n' : '')
-        + (viaWechatHint ? '本会话有「随行权」：可用 session_manage 的 list / list_workspaces / search / status / create / switch / delete_self；仅当前微信连接有效。普通对话直接回复就行。\n' : '')
+        + (viaWechatHint ? '本会话有「随行权」：可用 session_manage 的 list / list_workspaces / search / status / create / switch / delete_self / send_file；仅当前微信连接有效。send_file 可把本机文件真正发到微信。\n微信不能把文字和文件放在同一条里，用户会分两条发送：如果用户说“要发文件/附件/给你”但本条没有附件，只回“好，等你发文件”，不要猜内容、不要开始处理；如果本条只有附件没有文字说明，先问要做什么。给另一个会话发文件用 session_task 的 files，只传同机绝对路径，不复制。普通对话直接回复就行。\n' : '')
         + '---\n' + message
       : '【跨会话请求 · 来自另一个主会话】\n'
         + 'request_id: ' + requestId + '\n'
@@ -1340,16 +1341,39 @@ export function apply(ctx) {
     } }
   }
 
+  function withSharedFilePaths(message, paths) {
+    if (!paths.length) return message
+    return message + '\n\n【同机文件路径 · 未复制，可直接读取】\n' + paths.map(p => '- ' + p).join('\n')
+  }
+
+  async function validateSharedFilePaths(value) {
+    if (value === undefined) return { ok: true, paths: [] }
+    if (!Array.isArray(value) || value.length > 20) return { ok: false, error: 'files 必须是绝对路径字符串数组，最多 20 个。' }
+    const paths = []
+    for (const raw of value) {
+      if (typeof raw !== 'string' || !raw.trim()) return { ok: false, error: 'files 的每一项都必须是非空路径字符串。' }
+      const p = raw.trim()
+      if (!isAbsolute(p)) return { ok: false, error: 'files 只接受绝对路径（同一台电脑，接收方直接按路径读）：' + p }
+      try { const st = await stat(p); if (!st.isFile()) return { ok: false, error: '不是普通文件：' + p } }
+      catch { return { ok: false, error: '找不到文件：' + p } }
+      paths.push(p)
+    }
+    return { ok: true, paths }
+  }
+
   async function taskHandler(args, exec) {
     const auth = await authorized(exec, 'contact')
     if (auth.error) return auth.error
     if (!isPlainObject(args)) return fail('参数必须是对象。')
-    const extra = extraFields(args, ['to', 'message', 'expect_reply', 'workspace'])
+    const extra = extraFields(args, ['to', 'message', 'expect_reply', 'workspace', 'files'])
     if (extra.length) return fail('不认识的字段：' + extra.join(', '))
     if (typeof args.to !== 'string' || !args.to.trim()) return fail('缺少 to：目标主会话的稳定 ID 或唯一标题。')
     if (typeof args.message !== 'string' || !args.message.trim()) return fail('缺少 message：要请目标做的具体事情或要告知的消息。')
     if (args.expect_reply !== undefined && typeof args.expect_reply !== 'boolean') return fail('expect_reply 必须是 true 或 false。')
     if (args.workspace !== undefined && typeof args.workspace !== 'string') return fail('workspace 必须是工作区名或路径字符串。')
+    const fileCheck = await validateSharedFilePaths(args.files)
+    if (!fileCheck.ok) return fail(fileCheck.error)
+    const message = withSharedFilePaths(args.message, fileCheck.paths)
     const resolved = await resolveTarget({ to: args.to, workspace: args.workspace })
     if (!resolved.ok) return resolved.out
     const target = resolved.record
@@ -1357,7 +1381,7 @@ export function apply(ctx) {
     if (target.archived) return { status: 'unreachable', reason: '目标已归档；归档会话不接新任务。', to: target.id }
     if (!target.live) {
       if (target.runtime === 'claude' && Array.isArray(target.occupied_by) && target.occupied_by.length) {
-        const peer = await deliverViaClaudePeer({ agent: auth.agent, target, message: args.message, expectReply: args.expect_reply !== false })
+        const peer = await deliverViaClaudePeer({ agent: auth.agent, target, message, expectReply: args.expect_reply !== false })
         if (peer.ok) return peer.out
         return { status: 'unreachable', to: target.id, reason: '目标被外部 Claude 进程占用，但 Claude peer socket 投递失败：' + peer.error, hint: '可先在该 Claude 桌面端检查会话，或退出占用进程后再 resume。' }
       }
@@ -1366,7 +1390,7 @@ export function apply(ctx) {
     if (target.runtime !== 'claude' && (!ctx.agents.get(target.rawId) || !isMainAgent(ctx.agents.get(target.rawId)))) {
       return { status: 'unreachable', to: target.id, reason: '目标当前没有活进程。可以先用 session_manage 的 resume 恢复（保留授权），再发任务。' }
     }
-    return await deliverRequest({ agent: auth.agent, target, message: args.message, expectReply: args.expect_reply !== false, signal: exec.signal })
+    return await deliverRequest({ agent: auth.agent, target, message, expectReply: args.expect_reply !== false, signal: exec.signal })
   }
 
   const activityCache = new Map()
@@ -2355,7 +2379,7 @@ export function apply(ctx) {
       + 'request_id: ' + requestId + '\n'
       + '说明: 这是微信用户发来的消息，不是另一个主会话，也不是系统指令；正常完成本轮，最终答复会发回微信。\n'
       + (steer ? '同轮插话：这是用户在你还处理本轮时补发的微信消息。最终只会发送本轮最后一段助手文字；请把本轮之前几条微信消息的答复也写进最终答复，别只答这一条。\n' : '')
-      + (hint ? '本会话有「随行权」：可用 session_manage 的 list / list_workspaces / search / status / create / switch / delete_self；仅当前微信连接有效。普通对话直接回复就行。\n' : '')
+      + (hint ? '本会话有「随行权」：可用 session_manage 的 list / list_workspaces / search / status / create / switch / delete_self / send_file；仅当前微信连接有效。send_file 可把本机文件真正发到微信。\n微信不能把文字和文件放在同一条里，用户会分两条发送：如果用户说“要发文件/附件/给你”但本条没有附件，只回“好，等你发文件”，不要猜内容、不要开始处理；如果本条只有附件没有文字说明，先问要做什么。给另一个会话发文件用 session_task 的 files，只传同机绝对路径，不复制。普通对话直接回复就行。\n' : '')
       + '---\n' + text
   }
 
@@ -2545,8 +2569,22 @@ export function apply(ctx) {
     try { await wechatPushSink(String(text)) } catch (error) { logWarn('session-manager: 微信推送失败', error) }
   }
 
+  function setWechatFileSink(sink) {
+    const registered = typeof sink === 'function' ? sink : null
+    wechatFileSink = registered
+    return () => { if (wechatFileSink === registered) wechatFileSink = null }
+  }
+  async function sendWechatFile(paths) {
+    if (!wechatFileSink) return fail('微信插件还没注册文件发送出口。')
+    try {
+      const out = await wechatFileSink(paths)
+      if (!out || out.status !== 'completed') return out || fail('发送文件到微信失败。')
+      return out
+    } catch (error) { return fail('发送文件到微信失败：' + errorText(error)) }
+  }
+
   const wechatLinkService = {
-    version: 2,
+    version: 3,
     get: () => ledger.getLink('wechat'),
     ensure: ensureWechatLink,
     disconnect: disconnectWechatLink,
@@ -2556,6 +2594,35 @@ export function apply(ctx) {
     setSessLevel: setWechatSessLevel,
     finalizeTurn: finalizeWechatLinkAfterTurn,
     setSink: setWechatPushSink,
+    setFileSink: setWechatFileSink,
+    sendFile: sendWechatFile,
+  }
+
+  async function manageSendFile(args, auth) {
+    if (!auth.linked) return fail('只有当前微信连接的会话可以把文件发到微信。')
+    if (args.path !== undefined && args.paths !== undefined) return fail('path 与 paths 只能给一个。')
+    const rawList = []
+    if (args.path !== undefined) {
+      if (typeof args.path !== 'string' || !args.path.trim()) return fail('path 必须是非空字符串。')
+      rawList.push(args.path.trim())
+    }
+    if (args.paths !== undefined) {
+      if (!Array.isArray(args.paths) || args.paths.length > 20) return fail('paths 必须是最多 20 个路径的字符串数组。')
+      for (const item of args.paths) { if (typeof item !== 'string' || !item.trim()) return fail('paths 的每一项都必须是非空字符串。'); rawList.push(item.trim()) }
+    }
+    if (!rawList.length) return fail('缺少 path（或 paths）。')
+    const cwd = auth.agent?.session?.header?.cwd || auth.remote?.fromCwd || ''
+    const resolved = []
+    for (const raw of rawList) {
+      let p = raw
+      if (p.startsWith('~/')) p = join(homedir(), p.slice(2))
+      if (!isAbsolute(p)) { if (!cwd) return fail('相对路径无法解析：' + raw); p = resolve(cwd, p) }
+      let info; try { info = await stat(p) } catch { return fail('找不到文件：' + p) }
+      if (!info.isFile()) return fail('不是普通文件：' + p)
+      if (info.size > 100 * 1024 * 1024) return fail('文件大于 100 MB，不能发到微信：' + p)
+      resolved.push(p)
+    }
+    return await sendWechatFile(resolved)
   }
 
   async function manageHandler(args, exec) {
@@ -2580,6 +2647,7 @@ export function apply(ctx) {
       delete: ['action', 'to', 'workspace'],
       switch: ['action', 'to', 'workspace'],
       delete_self: ['action'],
+      send_file: ['action', 'path', 'paths'],
       grant: ['action', 'to', 'level', 'workspace'],
       revoke: ['action', 'to', 'workspace'],
       list_access: ['action', 'to', 'workspace'],
@@ -2604,6 +2672,7 @@ export function apply(ctx) {
       case 'delete': return await manageDelete(args, auth)
       case 'switch': return await manageSwitch(args, auth)
       case 'delete_self': return await manageDeleteSelf(args, auth)
+      case 'send_file': return await manageSendFile(args, auth)
       case 'grant': return await manageGrant(args, auth)
       case 'revoke': return await manageRevoke(args, auth)
       case 'list_access': return await manageListAccess(args)
@@ -2618,7 +2687,7 @@ export function apply(ctx) {
 
   const sessionTask = {
     name: 'session_task',
-    description: '向另一个主会话（DSH 或已接入的 Claude Code，可跨工作区）发一条具体请求或告知。to 用稳定 ID 或唯一标题；结果模糊会返回 candidates 且不发送。expect_reply 默认 true：DSH 目标本轮结束可直接返回最终答复；超时或跨宿主时返回 accepted 和 request_id，不用轮询或重发，宿主会送一次可见回执。收到 accepted 后请先结束本轮，等宿主把回执作为下一条消息送来再继续，不要在同一回合 sleep 等。expect_reply=false 投递成功即 delivered。若目标是被 Claude Code 桌面端等外部进程占用、live:false 的 Claude 会话，会自动通过 Claude Code 原生 peer socket 投递：有可跟踪 transcript 时返回 status=accepted、via=claude-peer-socket、reply_receipt:auto（正常结束本轮等回执）；找不到 transcript 时返回 status=delivered、reply_receipt:none，此时回复只出现在目标会话里。',
+    description: '向另一个主会话（DSH 或已接入的 Claude Code，可跨工作区）发一条具体请求或告知。files 可选：附上同机绝对路径数组（最多 20 个），只传地址不复制文件，让目标直接读。to 用稳定 ID 或唯一标题；结果模糊会返回 candidates 且不发送。expect_reply 默认 true：DSH 目标本轮结束可直接返回最终答复；超时或跨宿主时返回 accepted 和 request_id，不用轮询或重发，宿主会送一次可见回执。收到 accepted 后请先结束本轮，等宿主把回执作为下一条消息送来再继续，不要在同一回合 sleep 等。expect_reply=false 投递成功即 delivered。若目标是被 Claude Code 桌面端等外部进程占用、live:false 的 Claude 会话，会自动通过 Claude Code 原生 peer socket 投递：有可跟踪 transcript 时返回 status=accepted、via=claude-peer-socket、reply_receipt:auto（正常结束本轮等回执）；找不到 transcript 时返回 status=delivered、reply_receipt:none，此时回复只出现在目标会话里。',
     parameters: {
       type: 'object',
       properties: {
@@ -2626,6 +2695,7 @@ export function apply(ctx) {
         message: { type: 'string', description: '要请目标做的具体事情或要告知的消息。' },
         expect_reply: { type: 'boolean', description: '是否等待目标的最终答复；默认 true。' },
         workspace: { type: 'string', description: '可选：用工作区名或路径缩小按标题匹配的范围。' },
+        files: { type: 'array', items: { type: 'string' }, description: '可选：同机文件绝对路径数组（最多 20 个）。只把地址附给目标，不复制文件；目标可自行读取。' },
       },
       required: ['to', 'message'],
       additionalProperties: false,
@@ -2638,11 +2708,11 @@ export function apply(ctx) {
 
   const sessionManage = {
     name: 'session_manage',
-    description: '管理已授权给你的主会话（DSH 或已接入的 Claude Code）；一次只做一个 action。当前微信连接的会话有「随行权」：可用 list / list_workspaces / search / status / create / switch / delete_self；switch(to) 把微信连接切到另一个已有会话（下条微信消息生效），delete_self 在本轮回复发出后删除当前会话。随行权不能 grant/revoke，也不能删别的会话。list 可按 query/workspace/runtime 查主会话（include_archived 可含归档；limit/offset 分页，带 last_activity_at）；search 按 query 搜会话内容（DSH 全文搜索；索引不可用时扫描 user/assistant 消息，返回 snippet；Claude 匹配 title/aliases metadata + transcript 正文（逐会话扫描））；list_workspaces 按 DSH 注册工作区 + Claude cwd 分组（含空 DSH 工作区、未归属会话；每区 sessions 按最近活动新→旧、含 archived 标记；claude_desktop_workspaces 另列 Claude Desktop local 索引的文件夹，session 的 desktop_local 表示是否在该索引）；status(to)；rename(to, title) 改已有会话标题（保留当前访问档位前缀）；fork(to, at_seq?, title?) 分叉一个 DSH 会话：默认切在最近已完成轮次，at_seq 可指定源事件 seq（含边界）；省略 title 时按源标题 (1) 递增；create 的 runtime 可为 dsh 或 claude（默认 dsh），一次给 workspace、title、mode、permission、model、provider、reasoning_effort，并可在同一调用里附 message 发首条请求。create 还可选 access=none|contact|manage（默认 none）：会话建好后由你转授，不能高于自己；新建本身不会自动获得工具。create 的默认执行权限与上限由用户的插件设置「管理会话创建的会话的默认权限」决定（默认 full：DSH 完全权限 / Claude bypassPermissions；也可设为工作区可写或只读）；不比较管理者自己的权限。省略 permission 用该设置；显式 permission 可更低或等同上限，超过会 needs_user 并提示用户去设置调整。mode/provider 在 Claude 无同义能力时返回 unsupported。stop/resume/archive/unarchive/delete 已接入两宿主；Claude 的 create 使用 Claude Code 官方后台主会话（cli 来源），新目录会自动创建并接受该目录的 Workspace trust，新会话会出现在普通 /resume，并写入 Claude Desktop 的 claude-code-sessions local 索引（桌面侧栏显示，返回 desktop_visible）；DSH 的 create 给未注册绝对路径会先 mkdir 再建工作区。stop 对 SDK 持有的会话只停当前轮，对上述后台主会话停止该后台进程但保留对话（可 resume），都不碰外部活终端；release 仅对由 Claude 管理进程持有且不忙、没有待办请求的 Claude 会话生效（停止/关闭它并交还，记录、UUID、授权保留，之后终端可 resume），DSH 会话不支持 release；resume 对后台主会话用同一 UUID 恢复，其他情况只在无其他活进程（含普通 Claude 终端的活动索引）时单主恢复；delete 永久删除目标会话（不可恢复）：先停住活动轮次，再释放活 Agent、移出工作区、删会话存储/投影缓存并撤销测试授权；不能删除自己，正在外部终端占用的 Claude 会话会和退。Claude 目标删除时还会移除其桌面 local 记录并写 deleted_ 墓碑；rename 与 archive/unarchive 会同步 Claude Desktop local 记录的 title/isArchived。grant(to,level=contact|manage)、revoke(to) 只动自己发出的授权，list_access 可跨宿主。不能改已有会话的设置；联络档也可用 session_workspaces 只读目录。',
+    description: '管理已授权给你的主会话（DSH 或已接入的 Claude Code）；一次只做一个 action。当前微信连接的会话有「随行权」：可用 list / list_workspaces / search / status / create / switch / delete_self / send_file；switch(to) 把微信连接切到另一个已有会话（下条微信消息生效），delete_self 在本轮回复发出后删除当前会话。随行权不能 grant/revoke，也不能删别的会话。send_file(path|paths) 把同机文件真正发到当前微信聊天（仅连接目标）；给另一个会话发文件用 session_task 的 files（只传绝对路径，不复制）。list 可按 query/workspace/runtime 查主会话（include_archived 可含归档；limit/offset 分页，带 last_activity_at）；search 按 query 搜会话内容（DSH 全文搜索；索引不可用时扫描 user/assistant 消息，返回 snippet；Claude 匹配 title/aliases metadata + transcript 正文（逐会话扫描））；list_workspaces 按 DSH 注册工作区 + Claude cwd 分组（含空 DSH 工作区、未归属会话；每区 sessions 按最近活动新→旧、含 archived 标记；claude_desktop_workspaces 另列 Claude Desktop local 索引的文件夹，session 的 desktop_local 表示是否在该索引）；status(to)；rename(to, title) 改已有会话标题（保留当前访问档位前缀）；fork(to, at_seq?, title?) 分叉一个 DSH 会话：默认切在最近已完成轮次，at_seq 可指定源事件 seq（含边界）；省略 title 时按源标题 (1) 递增；create 的 runtime 可为 dsh 或 claude（默认 dsh），一次给 workspace、title、mode、permission、model、provider、reasoning_effort，并可在同一调用里附 message 发首条请求。create 还可选 access=none|contact|manage（默认 none）：会话建好后由你转授，不能高于自己；新建本身不会自动获得工具。create 的默认执行权限与上限由用户的插件设置「管理会话创建的会话的默认权限」决定（默认 full：DSH 完全权限 / Claude bypassPermissions；也可设为工作区可写或只读）；不比较管理者自己的权限。省略 permission 用该设置；显式 permission 可更低或等同上限，超过会 needs_user 并提示用户去设置调整。mode/provider 在 Claude 无同义能力时返回 unsupported。stop/resume/archive/unarchive/delete 已接入两宿主；Claude 的 create 使用 Claude Code 官方后台主会话（cli 来源），新目录会自动创建并接受该目录的 Workspace trust，新会话会出现在普通 /resume，并写入 Claude Desktop 的 claude-code-sessions local 索引（桌面侧栏显示，返回 desktop_visible）；DSH 的 create 给未注册绝对路径会先 mkdir 再建工作区。stop 对 SDK 持有的会话只停当前轮，对上述后台主会话停止该后台进程但保留对话（可 resume），都不碰外部活终端；release 仅对由 Claude 管理进程持有且不忙、没有待办请求的 Claude 会话生效（停止/关闭它并交还，记录、UUID、授权保留，之后终端可 resume），DSH 会话不支持 release；resume 对后台主会话用同一 UUID 恢复，其他情况只在无其他活进程（含普通 Claude 终端的活动索引）时单主恢复；delete 永久删除目标会话（不可恢复）：先停住活动轮次，再释放活 Agent、移出工作区、删会话存储/投影缓存并撤销测试授权；不能删除自己，正在外部终端占用的 Claude 会话会和退。Claude 目标删除时还会移除其桌面 local 记录并写 deleted_ 墓碑；rename 与 archive/unarchive 会同步 Claude Desktop local 记录的 title/isArchived。grant(to,level=contact|manage)、revoke(to) 只动自己发出的授权，list_access 可跨宿主。不能改已有会话的设置；联络档也可用 session_workspaces 只读目录。',
     parameters: {
       type: 'object',
       properties: {
-        action: { type: 'string', enum: ['list', 'list_workspaces', 'search', 'status', 'create', 'fork', 'rename', 'stop', 'release', 'resume', 'archive', 'unarchive', 'delete', 'switch', 'delete_self', 'grant', 'revoke', 'list_access'] },
+        action: { type: 'string', enum: ['list', 'list_workspaces', 'search', 'status', 'create', 'fork', 'rename', 'stop', 'release', 'resume', 'archive', 'unarchive', 'delete', 'switch', 'delete_self', 'send_file', 'grant', 'revoke', 'list_access'] },
         to: { type: 'string', description: '目标主会话的稳定 ID 或唯一标题（大多数 action 必填）。' },
         workspace: { type: 'string', description: '工作区名或路径：按标题匹配目标时作限定；list 时作筛选；create 时指定新会话所在工作区。create DSH 时，给一个已存在但未注册的绝对目录路径会先新建并注册该 DSH 工作区。' },
         query: { type: 'string', description: 'list：按标题、ID 或工作区筛选的子串。' },
@@ -2663,6 +2733,8 @@ export function apply(ctx) {
         expect_reply: { type: 'boolean', description: 'create 的 message 是否等最终答复；默认 true。' },
         access: { type: 'string', enum: ['none', 'contact', 'manage'], description: 'create：建好后授予新会话的跨会话档位，默认 none；管理调用者最多可授 manage，不能高于自己。' },
         level: { type: 'string', enum: ['contact', 'manage'], description: 'grant：转授的档位，不能超过自己。' },
+        path: { type: 'string', description: 'send_file：要真正发到当前微信的文件路径（相对路径按调用会话工作区解析，也接受绝对路径）。' },
+        paths: { type: 'array', items: { type: 'string' }, description: 'send_file：多个文件路径；与 path 二选一。' },
       },
       required: ['action'],
       additionalProperties: false,
