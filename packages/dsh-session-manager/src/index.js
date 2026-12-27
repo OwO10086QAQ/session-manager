@@ -8,6 +8,8 @@ import { enqueue, listEnvelopes, claim, readPresence, publishPresence, removePre
 import { attachAccessRoutes } from './access-api.js'
 import { stripAccessTitleMark, titleWithAccessMark } from '../../core/src/access-marks.js'
 import { claudeTranscriptCursor, pollClaudePeerReply } from '../../claude-session-manager/helper/peer-message.js'
+import { listDesktopSessions, desktopFolderOf } from '../../claude-session-manager/helper/claude-desktop.js'
+import { searchClaudeTranscripts } from '../../claude-session-manager/helper/claude-transcript-search.js'
 
 export const name = 'dsh-session-manager'
 export const inject = [
@@ -1316,6 +1318,25 @@ export function apply(ctx) {
           match_type: 'metadata',
         })
       }
+      if (results.length < limit) {
+        let hits = []
+        try { hits = await searchClaudeTranscripts(q, { limit: Math.max(limit, 20) }) } catch {}
+        const byRaw = new Map(records.filter(record => record.runtime === 'claude').map(record => [String(record.rawId || '').toLowerCase(), record]))
+        for (const hit of hits) {
+          const record = byRaw.get(String(hit.sessionId || '').toLowerCase())
+          if (!record) continue
+          if (args.workspace !== undefined && !workspaceMatches(record, args.workspace)) continue
+          if (results.some(result => result.id === record.id)) continue
+          results.push({
+            ...publicSession(record, levels.get(record.id)),
+            snippet: hit.snippet,
+            match_type: 'content',
+            match_time: hit.match_time ?? null,
+            match_seq: null,
+          })
+          if (results.length >= limit) break
+        }
+      }
     }
     return {
       status: 'completed', query: q,
@@ -1323,8 +1344,8 @@ export function apply(ctx) {
       next_cursor: nextCursor,
       search_mode: usedFallback ? 'scan' : 'index',
       note: usedFallback
-        ? '当前部署的 session-query 全文索引未启用（openAt:never）；DSH 结果改为逐会话扫描 user/assistant 消息并取最近匹配，next_cursor 不适用。Claude 仍只用 title/aliases/firstPrompt 做 metadata 匹配。'
-        : 'DSH 结果为全文搜索（snippet）；Claude Code 无官方全文搜索 API，只用 title/aliases/firstPrompt 做 metadata 匹配。',
+        ? '当前部署的 session-query 全文索引未启用（openAt:never）；DSH 结果改为逐会话扫描 user/assistant 消息并取最近匹配，next_cursor 不适用。Claude 结果为 title/aliases metadata + 转写正文的最近匹配（逐会话扫描，无官方全文搜索 API）。'
+        : 'DSH 结果为全文搜索（snippet）；Claude 结果为 title/aliases metadata + 转写正文的最近匹配（逐会话扫描，无官方全文搜索 API）。',
     }
   }
 
@@ -1364,10 +1385,15 @@ export function apply(ctx) {
 
   async function manageListWorkspaces(args, auth) {
     const records = await getMainRecords()
+    let desktopRecords = []
+    try { desktopRecords = await listDesktopSessions() } catch {}
+    const desktopById = new Map()
+    for (const record of desktopRecords) if (record?.cliSessionId) desktopById.set('claude:' + record.cliSessionId, record)
     const workspaces = (await ctx.workspaceRegistry.list()) || []
     const levels = await ledger.levels()
     const byWorkspace = new Map(workspaces.map(workspace => [String(workspace.id), []]))
     const claudeGroups = new Map()
+    const desktopGroups = new Map()
     const unassigned = []
     for (const record of records) {
       if (record.runtime === 'claude') {
@@ -1375,6 +1401,12 @@ export function apply(ctx) {
         const group = claudeGroups.get(groupPath) || []
         group.push(record)
         claudeGroups.set(groupPath, group)
+        if (desktopById.has(record.id)) {
+          const desktopPath = desktopFolderOf(desktopById.get(record.id)) || groupPath
+          const desktopGroup = desktopGroups.get(desktopPath) || []
+          desktopGroup.push(record)
+          desktopGroups.set(desktopPath, desktopGroup)
+        }
         continue
       }
       const bucket = record.workspaceId && byWorkspace.has(String(record.workspaceId))
@@ -1387,8 +1419,9 @@ export function apply(ctx) {
     const pub = record => {
       const out = publicSession(record, levels.get(record.id))
       out.last_activity_at = activity.get(record.id) ?? null
+      out.desktop_local = desktopById.has(record.id)
       if (!brief) return out
-      return { id: out.id, title: out.title, runtime: out.runtime, live: out.live, archived: out.archived, access: out.access, last_activity_at: out.last_activity_at }
+      return { id: out.id, title: out.title, runtime: out.runtime, live: out.live, archived: out.archived, access: out.access, last_activity_at: out.last_activity_at, desktop_local: out.desktop_local }
     }
     return {
       status: 'completed', your_access: auth.level,
@@ -1412,17 +1445,30 @@ export function apply(ctx) {
         session_count: list.length,
         live_count: list.filter(record => record.live).length,
         archived_count: list.filter(record => record.archived).length,
+        desktop_session_count: list.filter(record => desktopById.has(record.id)).length,
+        sessions: list.map(pub),
+      })),
+      claude_desktop_workspaces: [...desktopGroups].map(([path, list]) => ({
+        title: path ? basename(path) : '',
+        path,
+        runtime: 'claude',
+        source: 'claude-desktop-local-index',
+        session_count: list.length,
+        live_count: list.filter(record => record.live).length,
+        archived_count: list.filter(record => record.archived).length,
         sessions: list.map(pub),
       })),
       unassigned_sessions: unassigned.map(pub),
       total_workspaces: workspaces.length,
       total_claude_workspaces: claudeGroups.size,
+      total_claude_desktop_workspaces: desktopGroups.size,
+      claude_desktop_record_count: desktopRecords.length,
       total_sessions: records.length,
       ordering: '每个 sessions 数组按最近活动新→旧顺序（DSH 用 sessionQuery.listSessions 顺序）；last_activity_at 是 DSH 最近用户 prompt 时间或 Claude lastModified，可为 null；含 archived 会话，按 archived 字段判断。',
       brief,
       note: brief
         ? 'brief 视图：每条 session 仅 id/title/runtime/live/archived/access/last_activity_at；要 cwd/workspace_id 等完整字段传 brief:false，或 manage 用 session_manage action=list_workspaces。'
-        : 'workspaces 是 DSH 注册工作区（含空区）；claude_workspaces 按 Claude 会话的 cwd 分组（Claude Code 无注册工作区 API，空目录不可枚举）；unassigned_sessions 是不属于 DSH 注册工作区或运行时不在上两类的会话。',
+        : 'workspaces 是 DSH 注册工作区（含空区）；claude_workspaces 按所有 Claude 会话的 cwd 分组（Claude Code 无注册工作区 API，空目录不可枚举）；claude_desktop_workspaces 是 Claude Code 桌面端 claude-code-sessions local_* 索引里的文件夹分组（与桌面侧栏一致，仅桌面端收养的会话；可能为空），每条 session 的 desktop_local 表示它是否在该索引中；unassigned_sessions 是不属于 DSH 注册工作区或运行时不在上两类的会话。',
     }
   }
 
@@ -1515,7 +1561,7 @@ export function apply(ctx) {
       if (args[field] !== undefined) requested[field] = args[field]
     }
     const actual = { ...created.actual, runtime: 'claude', cwd: created.actual?.cwd || cwdRes.cwd, permission: requestedMode, permission_source: permissionSource }
-    const meta = { session_id: created.session.id, requested, actual, init: created.init || null }
+    const meta = { session_id: created.session.id, requested, actual, init: created.init || null, ...(created.desktop ? { desktop: created.desktop, desktop_visible: Boolean(created.desktop.registered) } : {}) }
     if (access !== 'none') {
       try {
         await ledger.grantBySession({ from: auth.actorKey, to: created.session.id, level: access, sourceSession: auth.actorKey })
@@ -2094,7 +2140,7 @@ export function apply(ctx) {
 
   const sessionManage = {
     name: 'session_manage',
-    description: '管理已授权给你的主会话（DSH 或已接入的 Claude Code）；一次只做一个 action。list 可按 query/workspace/runtime 查主会话（include_archived 可含归档；limit/offset 分页，带 last_activity_at）；search 按 query 搜会话内容（DSH 全文搜索；索引不可用时扫描 user/assistant 消息，返回 snippet；Claude 只匹配 title/aliases metadata）；list_workspaces 按 DSH 注册工作区 + Claude cwd 分组（含空 DSH 工作区、未归属会话；每区 sessions 按最近活动新→旧、含 archived 标记）；status(to)；rename(to, title) 改已有会话标题（保留当前访问档位前缀）；fork(to, at_seq?, title?) 分叉一个 DSH 会话：默认切在最近已完成轮次，at_seq 可指定源事件 seq（含边界）；省略 title 时按源标题 (1) 递增；create 的 runtime 可为 dsh 或 claude（默认 dsh），一次给 workspace、title、mode、permission、model、provider、reasoning_effort，并可在同一调用里附 message 发首条请求。create 还可选 access=none|contact|manage（默认 none）：会话建好后由你转授，不能高于自己；新建本身不会自动获得工具。create 的默认执行权限与上限由用户的插件设置「管理会话创建的会话的默认权限」决定（默认 full：DSH 完全权限 / Claude bypassPermissions；也可设为工作区可写或只读）；不比较管理者自己的权限。省略 permission 用该设置；显式 permission 可更低或等同上限，超过会 needs_user 并提示用户去设置调整。mode/provider 在 Claude 无同义能力时返回 unsupported。stop/resume/archive/unarchive/delete 已接入两宿主；Claude 的 create 使用 Claude Code 官方后台主会话（cli 来源），新目录会自动创建并接受该目录的 Workspace trust，新会话会出现在普通 /resume；DSH 的 create 给未注册绝对路径会先 mkdir 再建工作区。stop 对 SDK 持有的会话只停当前轮，对上述后台主会话停止该后台进程但保留对话（可 resume），都不碰外部活终端；release 仅对由 Claude 管理进程持有且不忙、没有待办请求的 Claude 会话生效（停止/关闭它并交还，记录、UUID、授权保留，之后终端可 resume），DSH 会话不支持 release；resume 对后台主会话用同一 UUID 恢复，其他情况只在无其他活进程（含普通 Claude 终端的活动索引）时单主恢复；delete 永久删除目标会话（不可恢复）：先停住活动轮次，再释放活 Agent、移出工作区、删会话存储/投影缓存并撤销测试授权；不能删除自己，正在外部终端占用的 Claude 会话会和退。grant(to,level=contact|manage)、revoke(to) 只动自己发出的授权，list_access 可跨宿主。不能改已有会话的设置；联络档也可用 session_workspaces 只读目录。',
+    description: '管理已授权给你的主会话（DSH 或已接入的 Claude Code）；一次只做一个 action。list 可按 query/workspace/runtime 查主会话（include_archived 可含归档；limit/offset 分页，带 last_activity_at）；search 按 query 搜会话内容（DSH 全文搜索；索引不可用时扫描 user/assistant 消息，返回 snippet；Claude 匹配 title/aliases metadata + transcript 正文（逐会话扫描））；list_workspaces 按 DSH 注册工作区 + Claude cwd 分组（含空 DSH 工作区、未归属会话；每区 sessions 按最近活动新→旧、含 archived 标记；claude_desktop_workspaces 另列 Claude Desktop local 索引的文件夹，session 的 desktop_local 表示是否在该索引）；status(to)；rename(to, title) 改已有会话标题（保留当前访问档位前缀）；fork(to, at_seq?, title?) 分叉一个 DSH 会话：默认切在最近已完成轮次，at_seq 可指定源事件 seq（含边界）；省略 title 时按源标题 (1) 递增；create 的 runtime 可为 dsh 或 claude（默认 dsh），一次给 workspace、title、mode、permission、model、provider、reasoning_effort，并可在同一调用里附 message 发首条请求。create 还可选 access=none|contact|manage（默认 none）：会话建好后由你转授，不能高于自己；新建本身不会自动获得工具。create 的默认执行权限与上限由用户的插件设置「管理会话创建的会话的默认权限」决定（默认 full：DSH 完全权限 / Claude bypassPermissions；也可设为工作区可写或只读）；不比较管理者自己的权限。省略 permission 用该设置；显式 permission 可更低或等同上限，超过会 needs_user 并提示用户去设置调整。mode/provider 在 Claude 无同义能力时返回 unsupported。stop/resume/archive/unarchive/delete 已接入两宿主；Claude 的 create 使用 Claude Code 官方后台主会话（cli 来源），新目录会自动创建并接受该目录的 Workspace trust，新会话会出现在普通 /resume，并写入 Claude Desktop 的 claude-code-sessions local 索引（桌面侧栏显示，返回 desktop_visible）；DSH 的 create 给未注册绝对路径会先 mkdir 再建工作区。stop 对 SDK 持有的会话只停当前轮，对上述后台主会话停止该后台进程但保留对话（可 resume），都不碰外部活终端；release 仅对由 Claude 管理进程持有且不忙、没有待办请求的 Claude 会话生效（停止/关闭它并交还，记录、UUID、授权保留，之后终端可 resume），DSH 会话不支持 release；resume 对后台主会话用同一 UUID 恢复，其他情况只在无其他活进程（含普通 Claude 终端的活动索引）时单主恢复；delete 永久删除目标会话（不可恢复）：先停住活动轮次，再释放活 Agent、移出工作区、删会话存储/投影缓存并撤销测试授权；不能删除自己，正在外部终端占用的 Claude 会话会和退。Claude 目标删除时还会移除其桌面 local 记录并写 deleted_ 墓碑；rename 与 archive/unarchive 会同步 Claude Desktop local 记录的 title/isArchived。grant(to,level=contact|manage)、revoke(to) 只动自己发出的授权，list_access 可跨宿主。不能改已有会话的设置；联络档也可用 session_workspaces 只读目录。',
     parameters: {
       type: 'object',
       properties: {
@@ -2107,7 +2153,7 @@ export function apply(ctx) {
         limit: { type: 'integer', minimum: 1, maximum: 200, description: 'list：每页条数，默认 50，最大 200。' },
         offset: { type: 'integer', minimum: 0, description: 'list：分页偏移，默认 0；用返回的 next_offset 翻页。' },
         cursor: { type: 'string', description: 'search：DSH 全文搜索的上一页 next_cursor。' },
-        brief: { type: 'boolean', description: 'list_workspaces：true 只回精简会话字段（id/title/runtime/live/archived/access/last_activity_at）；默认 false 全量。session_workspaces 工具默认 true。' },
+        brief: { type: 'boolean', description: 'list_workspaces：true 只回精简会话字段（id/title/runtime/live/archived/access/last_activity_at/desktop_local）；默认 false 全量。session_workspaces 工具默认 true。' },
         title: { type: 'string', description: 'create/fork/rename：会话标题（rename 必填，长度≤200）；fork 省略时按源标题 (1) 递增。' },
         at_seq: { type: 'integer', minimum: 0, description: 'fork：可选，源会话某个事件的 seq（含边界）。省略时取最近已完成轮次；分叉可含正在进行的轮次（宿主会补 closers）。' },
         mode: { type: 'string', description: 'create：DSH 的 agent preset / 模式 id；Claude 无独立同义 mode。' },
@@ -2131,7 +2177,7 @@ export function apply(ctx) {
 
   const sessionWorkspaces = {
     name: 'session_workspaces',
-    description: '只读目录（联络档即可）：一次列出 DSH 注册工作区（含空工作区）和 Claude Code cwd 分组，以及各区的全部主会话。默认 brief：每会话仅 id/title/runtime/live/archived/access/last_activity_at（更省上下文）；brief:false 回完整字段（含 cwd/workspace_id 等）。等价于 session_manage action=list_workspaces。',
+    description: '只读目录（联络档即可）：一次列出 DSH 注册工作区（含空工作区）和 Claude Code cwd 分组、Claude Desktop local 索引文件夹（claude_desktop_workspaces），以及各区的全部主会话（session 带 desktop_local）。默认 brief：每会话仅 id/title/runtime/live/archived/access/last_activity_at/desktop_local（更省上下文）；brief:false 回完整字段（含 cwd/workspace_id 等）。等价于 session_manage action=list_workspaces。',
     parameters: { type: 'object', properties: { brief: { type: 'boolean', description: '默认 true 精简会话字段；false 回完整字段。' } }, additionalProperties: false },
     output: outputShape,
     execute: async (args, exec) => {

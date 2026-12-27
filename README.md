@@ -21,9 +21,9 @@ DSH 与 Claude 两个插件共用 `~/.dsh/session-manager/ledger.json`（可用 
 | 能力 | DSH 管理者 | Claude 管理者 |
 |---|---|---|
 | `session_task` 找会话并发请求/消息；唯一标题才发送，重名返回 candidates | 支持，目标可见任务、发起方可收到自动回执；若 Claude 目标被 Claude Code 桌面端等外部进程占用（live:false + occupied_by），自动走 Claude Code 原生 peer socket：有 transcript 时返回 accepted 并自动回执（reply_receipt:auto），否则 delivered/no receipt | 支持（同上） |
-| `session_manage` 的 `list` / `list_workspaces` / `search` / `status` / `rename` / grant / revoke / list_access | 支持；`list` 支持 `limit/offset` 分页（默认 50、最大 200）并带 `last_activity_at`；`search` 搜索会话内容（DSH 全文，索引不可用时扫描消息；Claude 只做 metadata）；`rename(to,title)` 保留档位前缀；`list_workspaces` 按 DSH 注册工作区 + Claude cwd 分组（含空 DSH 工作区、`unassigned_sessions`、归档标记、`workspace_id`、计数） | 支持（manage）；Claude 管理者的 `list_workspaces` / `search` / `rename` 经 relay 转 DSH；contact 仍看不到 `session_manage`（用 `/sess m` 升 manage），但可用只读 `session_workspaces` |
-| `session_workspaces` 只读目录 | 联络/管理档均可见；默认 `brief:true`：每会话仅 id/title/runtime/live/archived/access/last_activity_at（~18KB；`brief:false` 回全量 cwd/workspace_id 等）。一次返回 DSH 注册工作区 + Claude cwd 分组和全部主会话 | 联络/管理档均可见；默认 brief；经 relay 调 DSH 的 `list_workspaces`（只读） |
-| `create` 一次设工作区、标题、模型、推理等级等；执行权限省略时用用户的「管理会话创建的会话的默认权限」，显式只可等于或更低；可选 `access`（`none` / `contact` / `manage`，默认 `none`，不得高于自己），可附首条请求 | 对 DSH、Claude 均可（Claude 无同义 mode/provider 时明确 `unsupported`；DSH 给一个已存在但未注册的绝对目录时会自动新建工作区） | 对 DSH、Claude 均可；Claude 新建是普通 `/resume` 可见的用户级后台主会话（cli 来源）；与 DSH 管理者读同一份用户设置 |
+| `session_manage` 的 `list` / `list_workspaces` / `search` / `status` / `rename` / grant / revoke / list_access | 支持；`list` 支持 `limit/offset` 分页（默认 50、最大 200）并带 `last_activity_at`；`search` 搜索会话内容（DSH 全文，索引不可用时扫描消息；Claude 为标题/别名 metadata + transcript 正文，逐会话扫描）；`rename(to,title)` 保留档位前缀；`list_workspaces` 按 DSH 注册工作区 + Claude cwd 分组（含空 DSH 工作区、`unassigned_sessions`、归档标记、`workspace_id`、计数）；另带 `claude_desktop_workspaces`（Claude Desktop local 索引文件夹）与每条 session 的 `desktop_local` | 支持（manage）；Claude 管理者的 `list_workspaces` / `search` / `rename` 经 relay 转 DSH；contact 仍看不到 `session_manage`（用 `/sess m` 升 manage），但可用只读 `session_workspaces` |
+| `session_workspaces` 只读目录 | 联络/管理档均可见；默认 `brief:true`：每会话仅 id/title/runtime/live/archived/access/last_activity_at（~18KB；`brief:false` 回全量 cwd/workspace_id 等）。一次返回 DSH 注册工作区 + Claude cwd 分组、`claude_desktop_workspaces` 和全部主会话（session 带 `desktop_local`） | 联络/管理档均可见；默认 brief；经 relay 调 DSH 的 `list_workspaces`（只读） |
+| `create` 一次设工作区、标题、模型、推理等级等；执行权限省略时用用户的「管理会话创建的会话的默认权限」，显式只可等于或更低；可选 `access`（`none` / `contact` / `manage`，默认 `none`，不得高于自己），可附首条请求 | 对 DSH、Claude 均可（Claude 无同义 mode/provider 时明确 `unsupported`；DSH 给一个已存在但未注册的绝对目录时会自动新建工作区） | 对 DSH、Claude 均可；Claude 新建是普通 `/resume` 可见的用户级后台主会话（cli 来源），并写入 Claude Desktop local 索引（桌面侧栏重启后可见，返回 `desktop_visible`）；与 DSH 管理者读同一份用户设置 |
 | `fork`（仅 DSH） | 支持：`action=fork, to, at_seq?, title?`——分叉一个 DSH 会话；默认切在最近已完成轮次，`at_seq` 可指定含边界的源事件 seq。子会话附到源 workspace；省略 `title` 时按 DSH 客户端规则递增源标题（如 `标题 (1)`→`(2)`）；Claude 目标明确拒绝 | 不支持（`session_manage` 的 Claude 管理者没有这个 action；Claude Code 自身分叉不由此插件提供） |
 | `stop` / `release` / `resume` / `archive` / `unarchive` | 对 DSH、Claude 目标均接入；DSH→Claude 的完整生命周期已真机验过；`release` 仅对 Claude 会话有效，DSH 目标 `unsupported` | 对 DSH、Claude 目标均接入；对 DSH 真机验过 stop/archive/unarchive，resume 仅自动化测试，未做正向真机 |
 
@@ -31,7 +31,7 @@ DSH 与 Claude 两个插件共用 `~/.dsh/session-manager/ledger.json`（可用 
 
 - Claude 侧 `resume` / `archive` 会在启动或改写前查看 Claude Code 的活动索引 `~/.claude/sessions/*.json`（支持 `CLAUDE_CONFIG_DIR`），只把 `sessionId` 相同且 PID 仍存活的记录当作占用。因此你在普通终端开着的会话会返回 `needs_user`，不会并发抢写；已死进程的残留索引不拦截，索引读不了则按“无法确认”拒绝恢复/归档。`list` / `status` 还返回 `occupied_by`（进程占用，不等于可投递的 `live`），方便管理者看见谁正开着它。
 - `session_manage action=release` 只释放本插件持有、当前不忙且没有未完成跨会话请求的 Claude 会话：关闭 SDK 子进程，或停止管理创建的后台主会话，然后移出持有表并清掉 presence；transcript、UUID 与授权都保留。之后可在终端用 `claude --resume <uuid>` 继续。对 SDK 持有的会话，`stop` 只中断当前轮，进程仍由插件持有，要交还就先 `stop` 不忙后再 `release`；对管理创建的后台主会话，`stop` 会停止该后台进程但保留对话，可用 `resume` 以同一 UUID 唤醒。DSH 会话没有这种持有关系，`release` 返回 `unsupported`。
-| `delete` | **支持**：先停活动轮/待办 → 用创建时捕获的 `AgentHandle.dispose()` 释放活 Agent → 从 workspace `detachSession` → 删 session 存储目录与 projcache → 立即删 DSH presence、撤销该目标全部授权；返回 `deleted:true, session_dirs, detached_workspaces, revoked_grants`。不能删自己；插件重载前已在内存的旧活 Agent 没有 dispose handle 时返回 `needs_user`，不假删 | **支持**：`admin.delete`（官方 SDK `deleteSession`）：停活动轮/关闭持有进程 → 删记录 → 清 held/bgKnown/presence → `listSessions` 复核。不能删自己；仍被外部终端占用的返回 `needs_user` |
+| `delete` | **支持**：先停活动轮/待办 → 用创建时捕获的 `AgentHandle.dispose()` 释放活 Agent → 从 workspace `detachSession` → 删 session 存储目录与 projcache → 立即删 DSH presence、撤销该目标全部授权；返回 `deleted:true, session_dirs, detached_workspaces, revoked_grants`。不能删自己；插件重载前已在内存的旧活 Agent 没有 dispose handle 时返回 `needs_user`，不假删 | **支持**：`admin.delete`（官方 SDK `deleteSession`）：停活动轮/关闭持有进程 → 删记录 → 清 held/bgKnown/presence → `listSessions` 复核，并移除 Claude Desktop local 记录（写 `deleted_` 墓碑）。不能删自己；仍被外部终端占用的返回 `needs_user` |
 | 用户入口：DSH 模型菜单「会话管理：无 / 联络 / 管理」；设置页只列已授权会话并解除授权；标题前有档位标记（`M · …` / `C · …`） | 已实现并真机验证 | Claude Code 内用 `/sess [n|c|m]`（`n` 无 / `c` 联络 / `m` 管理，无参数看当前档位）；不是左右键交互选择器 |
 
 授权档位只有 `contact`（联络，见 `session_task` 和只读 `session_workspaces`）与 `manage`（管理，三个工具都可见）。管理档可在不超过自己档位的范围内转授，不能改自己、不能撤用户或别的来源给的授权；来源断链后其转授失效。授权变更后，下一次真正执行还会实时重验账本，不靠模型「看见没看见」。
@@ -48,6 +48,17 @@ DSH「设置 → 会话管理」顶部有「管理会话创建的会话的默认
 - Claude Code 跨会话收件：2.1.358 默认按 permission mode class 判断是否 hold。现在三处都带 `crossSessionInbound: accept`：`--bg` 创建用 `--settings`；SDK resume 的 `startup options.settings` 也带；本机 `~/.claude/settings.json` 也设 `accept`（用户明确要求不要为安全牺牲便利，保留）。这样 manager 和普通 Claude 会话互发不再等 5 分钟过期。
 - 实现备注：m04715 那套「用 Claude 当前 mode/rules 与调用者权限比较、Claude→DSH 只能只读」已在 m05403 被本节的用户设置策略取代；`state.get` 权限快照不再用于创建。
 - Team 协作与会话管理是两层，互不授予。`dsh-team-autonomy` 是独立插件；管理工具没有 team 参数。
+
+### Claude Code 桌面版对齐（2026-12-27）
+
+- 桌面端（当前 Claude-3p）另有 `~/Library/Application Support/Claude-3p/claude-code-sessions/<account>/<org>/local_<cliSessionId>.json` 的 `recordKind:"ccd"` 索引；只建 CLI 会话（`--bg`）不会出现在桌面侧栏。旧 `~/Library/Application Support/Claude` 还有另一个 store——现在按最近 local 文件 mtime 选活跃 app，不会混旧 33 条。
+- **新建**：Claude `create` 成功后写最小 local record（cliSessionId/cwd/folderPlace/title/permissionMode/时间等，`adoptedFromOtherSurface:true`），返回 `desktop_visible:true`。桌面端不 watch 索引，重启 Claude 窗口后侧栏才出现新文件夹/会话；DSH 的 list_workspaces 即时可见。
+- **删除**：`admin.delete` 成功后写 `deleted_<sid>`（13 位时间戳；已有墓碑不覆盖）并 unlink `local_<sid>.json`；重启桌面端后会话/文件夹消失。rename / archive / unarchive 也同步 local 的 title / isArchived。
+- **搜索**：Claude 搜索结果除 title/aliases metadata 外，逐会话扫 `~/.claude/projects/*/<uuid>.jsonl` 的 user/assistant text（跳 meta/tool/thinking），带 snippet + match_time；无官方全文索引，不持久化。
+- **文件夹**：`list_workspaces` 新增 `claude_desktop_workspaces`（从桌面 local 索引进来的真实文件夹分组）、`total_claude_desktop_workspaces`、`claude_desktop_record_count`；每条 session 加 `desktop_local`，`claude_workspaces` 组加 `desktop_session_count`。旧 `claude_workspaces` 仍是全部 Claude cwd 分组，不变。
+- 真机：新建临时目录 `/private/tmp/sm-desktop-align-1798355964910` 的「桌面端对齐 E2E（新建）」→ `desktop_visible:true` → 重启 Claude 后 AX 侧栏出现该文件夹/会话；delete → local 变 `deleted_<sid>` 且 transcript 删，重启侧栏消失。手动测试 local 已清理，恢复原始 3 条/2 文件夹。
+- 测试：新增 `claude-desktop.test.js` 3 条、`claude-transcript-search.test.js` 1 条；Node 62 / Claude 13。
+- 限制：均为 Claude Desktop 内部存储格式，非公开 API，升级可能变；桌面端要重启窗口才重读 local 索引；没有 local 索引时 create 仍成功但 `desktop.registered:false`。
 
 ## 授权：用户入口
 
@@ -75,7 +86,7 @@ node packages/dsh-session-manager/lib/access-cli.js revoke dsh:<sessionId>
 cd "/Volumes/1T/AI 空间/session-manager"
 npm install
 npm run build          # 生成 DSH 的 lib、Claude 的 hooks 和 DSH 浏览器 bundle
-npm run test:all       # Node 58 条 + Claude mods 13 条
+npm run test:all       # Node 62 条 + Claude mods 13 条
 node packages/claude-session-manager/scripts/install-short-command.js   # 给当前用户安装 `/sess` 快捷命令
 npm run test:claude    # 需要 PATH 中有支持 mods 的 claude 2.1.287+
 claude plugin validate packages/claude-session-manager

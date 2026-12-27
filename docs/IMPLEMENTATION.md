@@ -163,14 +163,14 @@
 - 用户反馈测试消息“好像在排队，要不把排队改成插话”。按 DSH `dsh-agent` README：`followup()` 排 next-turn；`steer()` 提交 next-step input 并唤醒。Claude Code `prompt.submit` 类型：`wait` 缺省或 true 是等空闲，`wait:false` 会 “enters the running turn … at next step”。
 - 改法：DSH `deliverRequest` 与 `drainDshMailbox` 的请求投递由 `targetAgent.followup(relay)` 改 `targetAgent.steer(relay)`（2 处）；Claude 插件 `processMailbox` 的 request/self `host.promptSubmit({ text, asUser:true })` 加 `wait:false`。**回执路径（DSH deliverReceiptEntries / drain receipt 与 Claude 的 receipt promptSubmit）保持 followup/默认 wait，没有改。**
 - 边界：Claude→Claude 走官方 `host.send`（`SessionSendArgs` 只有 to/text），没有 wait/steer 参数，仍排队；DSH→Claude 的 self 路径和 DSH→DSH 请求都已是插话。steer 不会强杀正在进行的工具调用，只在下一个 step 合入。
-- 测试（Node 58 / Claude 13）：harness agent 加 `steer()` 记 `steered` 并同步进 `followups`；‘唯一标题’用例断言请求 `h.b.steered.length===1`、回执 `h.a.steered.length===0`；Claude 自投递用例断言 `submitted[0].wait === false`。原有测试全部通过。
+- 测试（Node 62 / Claude 13）：harness agent 加 `steer()` 记 `steered` 并同步进 `followups`；‘唯一标题’用例断言请求 `h.b.steered.length===1`、回执 `h.a.steered.length===0`；Claude 自投递用例断言 `submitted[0].wait === false`。原有测试全部通过。
 
 ### Claude 后台主会话 stop 后请求卡 accepted（2026-12-24 巡检，已修）
 
 - 巡检：`session_manage create runtime=claude` 新建临时 Claude，发 sleep30 请求；`status.running` 后 `session_manage stop` → `stopped:true, settled:true`，1s 后 running false，但 ledger 请求仍 accepted；随后 resume 该会话仍 accepted，永不结算。
 - 根因：DSH `manageStop` 的 Claude 分支在 `admin.stop` 后只 4s 轮询等待，不处理 leftover active 请求。Claude 后台主会话 stop 会杀进程，Claude 插件没机会跑 `settleTurn`（aborted→stopped），所以 pending 请求永不写 stopped。
 - 修：抽出可导出的 `settleStoppedRequests(targetId, requests, { ledger, waiters, deliverReceiptEntries })`；DSH 分支原逻辑改用它；Claude 分支在等待后把 leftover active 请求结算 stopped（写 finishedAt/reason；host waiter 则写 receiptSentAt 并 resolve；否则发 stopped 回执），返回加 `stopped_requests`。
-- 验证：reload DSH 后在仍 accepted 的临时 Claude 再 stop → `stopped_requests:1`；ledger `req-1a82d92a…` accepted→stopped（reason 目标当前轮被停止，receiptSentAt 写入），`pending_requests:0`、running false；delete 成功（revoked_grants 0）。Node 58（新增 settleStoppedRequests 单测）/ Claude 13 全过。
+- 验证：reload DSH 后在仍 accepted 的临时 Claude 再 stop → `stopped_requests:1`；ledger `req-1a82d92a…` accepted→stopped（reason 目标当前轮被停止，receiptSentAt 写入），`pending_requests:0`、running false；delete 成功（revoked_grants 0）。Node 62（新增 settleStoppedRequests 单测）/ Claude 13 全过。
 
 ### `session_manage list_workspaces`（2026-12-24 用户反馈）
 
@@ -179,7 +179,7 @@
 - `publicSession` 增 `workspace_id`（普通 list 也可见）。每区 sessions 按 `sessionQuery.listSessions()` 的最近优先顺序（DSH 未暴露绝对活动时间，返回 ordering 明示）；含 archived 会话并带 archived 标记，不做 50 条截断。
 - Claude 侧 `manageSchema.action` 加 `list_workspaces`，`manageHandler` 见该 action 直接 `manageOnDsh(e)` → `relay.manage` → DSH 的 manageHandler（同一条 manage 权限校验），所以 Claude 管理者的 list_workspaces 用的也是同一份 DSH 工作区+Claude cwd 数据。
 - 已知限制：contact 档只有 `session_task`，仍看不到 session_manage / list_workspaces（可用 `/sess m` 升 manage；如要 contact 只读入口需另加工具/权限面）。
-- 测试（Node 58 / Claude 13）：新增 `list_workspaces` 端到端用例，新建空工作区、游离 cwd 会话、归档一个会话，断言 3 个 DSH 工作区、空区仍在、unassigned 单列、workspace_id/archived/access 正确；并加一条 Claude presence 会话断言 claude_workspaces 按 cwd 分组、total_claude_workspaces/total_sessions 正确。
+- 测试（Node 62 / Claude 13）：新增 `list_workspaces` 端到端用例，新建空工作区、游离 cwd 会话、归档一个会话，断言 3 个 DSH 工作区、空区仍在、unassigned 单列、workspace_id/archived/access 正确；并加一条 Claude presence 会话断言 claude_workspaces 按 cwd 分组、total_claude_workspaces/total_sessions 正确。
 - **实测**：写完并 `npm run build` 后曾遇到 `plugin_manager set_plugin` 失败（`HMR transactions cannot be nested`，旧插件仍 active；本会话/subagent/另一个 DSH 会话都试过，仍失败）；稍后再次 `set_plugin enable` 成功（`application: applied`），真机 `list_workspaces` 返回 `total_workspaces=4, total_claude_workspaces=15, total_sessions=80, unassigned_sessions=11`；DSH 四区为 AI 空间/DeepSeek/Obsidian Plugins/iSunshine（会话数 10/10/8/9，共 37），Claude 15 个 cwd 分组共 32 个会话，11 个 DSH 会话不在注册工作区。一次调用即可拿到 DSH 工作区 + Claude cwd 分组的全量（主会话）。
 
 ### 常用功能补齐：rename / contact 只读目录 / 分页+活动时间 / 搜索（2026-12-25）
@@ -191,7 +191,7 @@
 - 真机：reload 后 `session_workspaces` 返回 4/15/80；`list limit:3` 返回 3 条/next_offset 3，`last_activity_at` 存在；`search "工作区"` 在索引禁用下 fallback 成功（3.66s，snippet+seq）。admin-daemon 复用了旧进程；当时 managed_by_plugin=0，SIGTERM 安全重启后 Claude 的 `last_activity_at`（lastModified）出现。
 - 测试：Node **56**（新增 rename、list 分页+活动时间、search 索引 mock、search disabled fallback；contact session_workspaces 断言加在现有 visibility 用例）/ Claude **10**；`claude plugin validate` 通过（仅可选 icon 警告）、`git diff --check` 通过。
 - **Claude 真机（2026-12-25 00:15–00:21，Claude 9989 测试会话）**：contact 时工具清单有 `session_workspaces` + `session_task`、没有 `session_manage`；实际调 `session_workspaces` 得到 4 个工作区/15 cwd 组/80 会话/15 个 claude_workspaces。用户提醒当前会话是 manage 后临时给 9989 manage 实测：`list limit:2` / `offset:2` 正常（total=27 是 Claude 本地合并视图：26 个 Claude + 1 个在线 DSH；看全部 DSH 用 session_workspaces/list_workspaces）；`search 工作区` 返回 `search_mode:'scan'`、`match_type:'content'`、snippet/match_seq；`rename` 自己为「Claude 实测会话」返回 `M · Claude 实测会话`。
-- **发现并修**：Claude 管理者的 `list` 中 DSH 来源行缺 `last_activity_at` 字段（Claude 行有数字）→ Claude `publicSession` 对无 lastModified 的行显式给 `last_activity_at:null`，并在 release→resume 重新加载后验证 3 行字段都在（DSH 行 null）。测完已把 9989 降回 contact（标题 `C · Claude 实测会话`）。修复后 Node 58 / Claude 13 仍全过。
+- **发现并修**：Claude 管理者的 `list` 中 DSH 来源行缺 `last_activity_at` 字段（Claude 行有数字）→ Claude `publicSession` 对无 lastModified 的行显式给 `last_activity_at:null`，并在 release→resume 重新加载后验证 3 行字段都在（DSH 行 null）。测完已把 9989 降回 contact（标题 `C · Claude 实测会话`）。修复后 Node 62 / Claude 13 仍全过。
 - **顺手度优化（2026-12-25 00:30）**：实测初版 `list` 默认 7.7s、`limit:3` 6.6s、`session_workspaces` 7.65s——逐条 `titleOf`（readTitle）~4.0s + 逐条 `observeSession` 活动时间。改 `getMainRecords` 用 `Promise.all(titleOf)`、`lastActivities()` 批量并行，并加 `titleCache` 15s TTL（applyAccessMark/manageRename/manageCreate/manageFork 成功后写回，避免读旧标题）与 DSH `activityCache` 15s TTL。结果：热 `list` 6–10ms、`list_workspaces` 144ms、`session_workspaces` 150ms；冷启动首次 `list` 约 3.3s、activity 冷约 3.8s（15s 内复用）。`readTitleSnapshots` 批量 API 试过没更快（3.66s），已回退保持简单。
 - **注意力优化**：`session_workspaces` 默认 `brief:true`，每会话只回 7 字段（id/title/runtime/live/archived/access/last_activity_at），payload 33→18.2KB（−45%）；`brief:false` 回全量；`session_manage list_workspaces` 仍默认全量。schema/描述同步，Claude 转发保留 brief（单测断言 default true / false）。
 - Claude 9989 contact 真机（release→resume 加载 brief 版后）：默认 `session_workspaces` 返回 brief=true、7 个字段、约 1.65 万字符；`brief:false` 含 `workspace_id` 等、约 3.3 万字符。
@@ -217,6 +217,17 @@
 - 测试：`peer-message.test.js` 2 条（peer 发送 + transcript poll thinking→text）；Claude manager.test 12 条（新增 watcher accepted→tick completed 自动回执）；Node **58** / Claude **12**。
 - 重载恢复（2026-12-27 15:00）：把 `peerWatch{file,offset,deadline}` 写进 ledger（`updateRequest` allowed 增 peerWatch；publicRequest 不含）。DSH `ctx.effect` 启动时 `resumeClaudePeerWatches()` 扫 accepted+peerWatch+from=dsh:，按剩余 deadline 重启 watcher；Claude tick 首次见 session 时 `resumePeerWatches(sid)` 恢复 from===self 的 accepted peerWatch。实测 accepted 后立即 reload：无需重发，`req-7b11a3fa…` 在 beforeReload 后 1.8s completed；Claude 单测预置 accepted+peerWatch tick 恢复。
 - 限制：已修重载丢失 watcher（见上）；找不到 transcript 时仍退回 delivered/none；仍为 Claude Code 内部协议，可能随版本变。
+
+### Claude Code 桌面版对齐（2026-12-27）
+
+- 缺口核实：Claude Desktop（当前 Claude-3p）有独立的 `~/Library/Application Support/Claude-3p/claude-code-sessions/<account>/<org>/local_<cliSessionId>.json`（`recordKind:"ccd"`）索引；只有 3 条 local 会话/2 文件夹，而 CLI 有 40 条 transcript/16 cwd。仅 `claude --bg` 创建的会话不在桌面侧栏。旧 `~/Library/Application Support/Claude` 还有 33 条旧 local（久未改），不能混入。
+- 存储适配：新增 `helper/claude-desktop.js`。按 `claude-code-sessions` 最新 local 文件 mtime 选活跃 app store（当前 Claude-3p；`CLAUDE_DESKTOP_DIR` 仅测试覆盖），读 `local_*.json`；`registerDesktopSession` 写最小 record（`recordKind:ccd, sessionId:local_<uuid>, cliSessionId, cwd, originCwd, folderPlace, gitAnchorsFolderRealpath, title, titleSetAtMs, createdAt,lastActivityAt,lastFocusedAt,lastTurnEdgeAt,indexedAt,isArchived:false, permissionMode,completedTurns:0, adoptedFromOtherSurface:true, fromCliTranscript:true...`；920 字节已被桌面端接受）。`updateDesktopSession` 写 title/isArchived；`tombstoneDesktopSessions` 写 13 位时间戳 `deleted_<sid>`（已有墓碑保留，不覆盖）再 unlink local。
+- 接入：`admin.create` 成功 → `registerDesktopSession`（成功 `desktop_visible:true`，无桌面索引时 `registered:false` 不影响 create）→ DSH `manageCreateClaude` 透传 `desktop` / `desktop_visible`；`admin.delete` 成功 → tombstone，返回 `desktop_records_removed`；`renameTitle` → 更新 local title；`archive/unarchive` → 更新 local isArchived。
+- 搜索：新增 `helper/claude-transcript-search.js`，逐会话扫 `~/.claude/projects/*/<uuid>.jsonl` 的 user/assistant text（跳过 meta/sidechain/tool/thinking），取每会话最近命中 + snippet + match_time；`manageSearch` 在 metadata 结果之后合并 content 命中（workspace 过滤、按 id 去重、受 limit 限制）。无官方全文索引、不持久化。
+- 文件夹：`manageListWorkspaces` 调 `listDesktopSessions()`，每条 session 加 `desktop_local`；新增 `claude_desktop_workspaces`（按 folderPlace/cwd 分组，与桌面侧栏一致）、`total_claude_desktop_workspaces`、`claude_desktop_record_count`；`claude_workspaces` 各增 `desktop_session_count`；旧 `claude_workspaces` 仍是全部 Claude cwd 分组。brief 也带 desktop_local。`session_manage`/`session_workspaces` 两侧描述同步。
+- 真机（桌面端 app 启动时才读索引，写完/删完重启窗口才更新侧栏）：`session_manage create` 新目录 `/private/tmp/sm-desktop-align-1798355964910`、`acceptEdits`、标题「桌面端对齐 E2E（新建）」→ `desktop_visible:true`、`desktop.files` 一条 → 重启 Claude 后 AX 侧栏出现该 folder + 会话；`delete` → transcript 删、`deleted_6c0df112…`、`desktop_records_removed:1` → 重启侧栏消失；实验用 local_87f… 已清除，恢复 3 条/2 文件夹。搜索「星期日」命中 9989（snippet 星期日）与 f120。
+- 测试：`claude-desktop.test.js` 3 条（register/list/update/tombstone；已有墓碑不覆盖；两个 app store 选最近活跃）；`claude-transcript-search.test.js` 1 条（meta 跳过/timestamp/snippet）；Node **62** / Claude **13** 全过（list_workspaces 的 brief 字段断言加 desktop_local）。
+- 限制：Claude Desktop local 索引是内部存储格式（app 20.3155.1 / Claude Code 2.1.358 实测），升级可能变；桌面端不 watch，新建/删除后需重启 Claude 窗口才能看见；无桌面索引时 create 仍成功但 desktop.registered:false；不改写旧 Claude app 的 store。
 
 ## 与 v0.3 设计相比的边界 / 未兑现
 

@@ -378,16 +378,16 @@ function defaultSessionManagerDir(env = process.env) {
 function safeId(id) {
   return String(id).replace(/[^a-zA-Z0-9._-]/g, "_").slice(0, 160) || "unknown";
 }
-async function atomicWrite(path3, value) {
-  await fs2.mkdir(dirname2(path3), { recursive: true });
-  const tmp = path3 + ".tmp-" + process.pid + "-" + randomUUID2();
+async function atomicWrite(path5, value) {
+  await fs2.mkdir(dirname2(path5), { recursive: true });
+  const tmp = path5 + ".tmp-" + process.pid + "-" + randomUUID2();
   await fs2.writeFile(tmp, JSON.stringify(value), { mode: 384 });
-  await fs2.rename(tmp, path3);
+  await fs2.rename(tmp, path5);
 }
 async function publishPresence(record, env = process.env) {
   if (!RUNTIMES.includes(record.runtime)) throw new Error("unknown runtime");
   if (!record.id) throw new Error("presence needs id");
-  const path3 = join2(defaultSessionManagerDir(env), "presence", record.runtime, safeId(record.id) + ".json");
+  const path5 = join2(defaultSessionManagerDir(env), "presence", record.runtime, safeId(record.id) + ".json");
   const value = {
     runtime: record.runtime,
     id: record.id,
@@ -397,7 +397,7 @@ async function publishPresence(record, env = process.env) {
     live: record.live !== false,
     updatedAt: Date.now()
   };
-  await atomicWrite(path3, value);
+  await atomicWrite(path5, value);
   return value;
 }
 async function removePresence(runtime, id, env = process.env) {
@@ -431,8 +431,8 @@ async function readPresence(runtime, { env = process.env, maxAgeMs = 9e4 } = {})
 async function enqueue(runtime, value, env = process.env) {
   if (!RUNTIMES.includes(runtime)) throw new Error("unknown runtime");
   const envelope = { ...value, id: value.id || "env-" + randomUUID2(), runtime, createdAt: value.createdAt || Date.now() };
-  const path3 = join2(defaultSessionManagerDir(env), "mailbox", "to-" + runtime, safeId(envelope.id) + ".json");
-  await atomicWrite(path3, envelope);
+  const path5 = join2(defaultSessionManagerDir(env), "mailbox", "to-" + runtime, safeId(envelope.id) + ".json");
+  await atomicWrite(path5, envelope);
   return envelope;
 }
 async function listEnvelopes(runtime, env = process.env) {
@@ -447,19 +447,19 @@ async function listEnvelopes(runtime, env = process.env) {
   const out = [];
   for (const name2 of names) {
     if (!name2.endsWith(".json")) continue;
-    const path3 = join2(dir, name2);
+    const path5 = join2(dir, name2);
     try {
-      out.push({ envelope: JSON.parse(await fs2.readFile(path3, "utf8")), path: path3 });
+      out.push({ envelope: JSON.parse(await fs2.readFile(path5, "utf8")), path: path5 });
     } catch {
     }
   }
   return out.sort((a, b) => a.envelope.createdAt - b.envelope.createdAt);
 }
-async function claim(runtime, path3) {
-  const work = path3 + ".work-" + process.pid + "-" + randomUUID2();
+async function claim(runtime, path5) {
+  const work = path5 + ".work-" + process.pid + "-" + randomUUID2();
   try {
-    await fs2.rename(path3, work);
-    return { path: work, discard: () => fs2.unlink(work), release: () => fs2.rename(work, path3) };
+    await fs2.rename(path5, work);
+    return { path: work, discard: () => fs2.unlink(work), release: () => fs2.rename(work, path5) };
   } catch (e) {
     if (e.code === "ENOENT") return null;
     throw e;
@@ -935,6 +935,196 @@ async function pollClaudePeerReply({ file, requestId, offset = 0, seen = false }
   } finally {
     await handle.close();
   }
+}
+
+// packages/claude-session-manager/helper/claude-desktop.js
+import { promises as fs4 } from "node:fs";
+import os2 from "node:os";
+import path3 from "node:path";
+function appDataRoots(env) {
+  if (env.CLAUDE_DESKTOP_DIR) return [env.CLAUDE_DESKTOP_DIR];
+  const home = env.HOME || os2.homedir();
+  if (process.platform === "darwin") return [path3.join(home, "Library", "Application Support")];
+  if (process.platform === "win32") return [env.APPDATA || path3.join(home, "AppData", "Roaming")];
+  return [env.XDG_CONFIG_HOME || path3.join(home, ".config")];
+}
+async function storeDirsForApp(appDir) {
+  const store = path3.join(appDir, "claude-code-sessions");
+  const out = [];
+  let accounts;
+  try {
+    accounts = await fs4.readdir(store, { withFileTypes: true });
+  } catch {
+    return out;
+  }
+  for (const account of accounts) {
+    if (!account.isDirectory()) continue;
+    let orgs;
+    try {
+      orgs = await fs4.readdir(path3.join(store, account.name), { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const org of orgs) if (org.isDirectory()) out.push(path3.join(store, account.name, org.name));
+  }
+  return out.sort();
+}
+async function storeRecency(dirs) {
+  let max = 0;
+  for (const dir of dirs) {
+    let entries;
+    try {
+      entries = await fs4.readdir(dir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const entry of entries) {
+      if (!entry.isFile() || !(entry.name.startsWith("local_") || entry.name.startsWith("deleted_"))) continue;
+      try {
+        const st = await fs4.stat(path3.join(dir, entry.name));
+        if (st.mtimeMs > max) max = st.mtimeMs;
+      } catch {
+      }
+    }
+    try {
+      const st = await fs4.stat(dir);
+      if (st.mtimeMs > max) max = st.mtimeMs;
+    } catch {
+    }
+  }
+  return max;
+}
+async function desktopStoreDirs({ env = process.env, all = false } = {}) {
+  const apps = [];
+  for (const root of appDataRoots(env)) {
+    let names = [];
+    if (env.CLAUDE_DESKTOP_DIR) names = [root];
+    else {
+      try {
+        names = (await fs4.readdir(root, { withFileTypes: true })).filter((e) => e.isDirectory() && /^claude/i.test(e.name)).map((e) => path3.join(root, e.name));
+      } catch {
+        continue;
+      }
+    }
+    for (const appDir of names) {
+      const dirs = await storeDirsForApp(appDir);
+      if (dirs.length) apps.push({ appDir, dirs, recency: await storeRecency(dirs) });
+    }
+  }
+  if (!apps.length) return [];
+  if (env.CLAUDE_DESKTOP_DIR || all) return [...new Set(apps.flatMap((app) => app.dirs))].sort();
+  apps.sort((a, b) => b.recency - a.recency || (/-3p$/.test(b.appDir) ? 1 : 0) - (/-3p$/.test(a.appDir) ? 1 : 0));
+  return apps[0].dirs;
+}
+async function listDesktopSessions({ env = process.env } = {}) {
+  const out = [];
+  for (const dir of await desktopStoreDirs({ env })) {
+    let files;
+    try {
+      files = await fs4.readdir(dir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const entry of files) {
+      if (!entry.isFile() || !entry.name.startsWith("local_") || !entry.name.endsWith(".json")) continue;
+      const file = path3.join(dir, entry.name);
+      let record;
+      try {
+        record = JSON.parse(await fs4.readFile(file, "utf8"));
+      } catch {
+        continue;
+      }
+      if (!record || record.recordKind !== "ccd" || typeof record.cliSessionId !== "string") continue;
+      out.push({ ...record, storeDir: dir, storeFile: file });
+    }
+  }
+  return out;
+}
+function desktopFolderOf(record) {
+  const place = record?.folderPlace;
+  if (place && place.lost !== true && typeof place.realPath === "string" && place.realPath) return place.realPath;
+  return typeof record?.cwd === "string" ? record.cwd : "";
+}
+
+// packages/claude-session-manager/helper/claude-transcript-search.js
+import { promises as fs5 } from "node:fs";
+import path4 from "node:path";
+function textOf(message) {
+  const content = message?.content;
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "";
+  return content.filter((block) => block && block.type === "text" && typeof block.text === "string").map((block) => block.text).join("\n").trim();
+}
+function eventText(event) {
+  if (!event || event.isMeta === true || event.isSidechain === true) return "";
+  if (event.type !== "user" && event.type !== "assistant") return "";
+  return textOf(event.message);
+}
+function snippetAround(text, query) {
+  const at = text.toLowerCase().indexOf(query.toLowerCase());
+  if (at < 0) return "";
+  const start = Math.max(0, at - 60);
+  const end = Math.min(text.length, at + query.length + 140);
+  return (start > 0 ? "\u2026" : "") + text.slice(start, end) + (end < text.length ? "\u2026" : "");
+}
+async function searchClaudeTranscripts(query, { env = process.env, limit = 100 } = {}) {
+  const q = typeof query === "string" ? query.trim() : "";
+  if (!q) return [];
+  const dir = path4.join(claudeConfigDir(env), "projects");
+  let projectDirs = [];
+  try {
+    projectDirs = (await fs5.readdir(dir, { withFileTypes: true })).filter((e) => e.isDirectory()).map((e) => e.name);
+  } catch {
+    return [];
+  }
+  const files = [];
+  for (const name2 of projectDirs) {
+    const projectDir = path4.join(dir, name2);
+    let entries = [];
+    try {
+      entries = (await fs5.readdir(projectDir, { withFileTypes: true })).filter((e) => e.isFile() && e.name.endsWith(".jsonl")).map((e) => e.name);
+    } catch {
+      continue;
+    }
+    for (const file of entries) {
+      const full = path4.join(projectDir, file);
+      try {
+        const st = await fs5.stat(full);
+        if (st.size <= 64 * 1024 * 1024) files.push({ file: full, sessionId: file.slice(0, -6), mtimeMs: st.mtimeMs });
+      } catch {
+      }
+    }
+  }
+  files.sort((a, b) => b.mtimeMs - a.mtimeMs);
+  const hits = [];
+  for (const item of files) {
+    if (hits.length >= limit) break;
+    let raw;
+    try {
+      raw = await fs5.readFile(item.file, "utf8");
+    } catch {
+      continue;
+    }
+    const lines = raw.split("\n");
+    for (let i = lines.length - 1; i >= 0; i--) {
+      if (!lines[i].trim()) continue;
+      let event;
+      try {
+        event = JSON.parse(lines[i]);
+      } catch {
+        continue;
+      }
+      const text = eventText(event);
+      if (!text) continue;
+      const at = text.toLowerCase().indexOf(q.toLowerCase());
+      if (at < 0) continue;
+      const time = typeof event.timestamp === "string" && Number.isFinite(Date.parse(event.timestamp)) ? Date.parse(event.timestamp) : null;
+      hits.push({ sessionId: item.sessionId, snippet: snippetAround(text, q), match_time: time });
+      break;
+    }
+  }
+  hits.sort((a, b) => (b.match_time ?? 0) - (a.match_time ?? 0));
+  return hits;
 }
 
 // packages/dsh-session-manager/src/index.js
@@ -2293,6 +2483,28 @@ function apply(ctx) {
           match_type: "metadata"
         });
       }
+      if (results.length < limit) {
+        let hits = [];
+        try {
+          hits = await searchClaudeTranscripts(q, { limit: Math.max(limit, 20) });
+        } catch {
+        }
+        const byRaw = new Map(records.filter((record) => record.runtime === "claude").map((record) => [String(record.rawId || "").toLowerCase(), record]));
+        for (const hit of hits) {
+          const record = byRaw.get(String(hit.sessionId || "").toLowerCase());
+          if (!record) continue;
+          if (args.workspace !== void 0 && !workspaceMatches(record, args.workspace)) continue;
+          if (results.some((result) => result.id === record.id)) continue;
+          results.push({
+            ...publicSession(record, levels.get(record.id)),
+            snippet: hit.snippet,
+            match_type: "content",
+            match_time: hit.match_time ?? null,
+            match_seq: null
+          });
+          if (results.length >= limit) break;
+        }
+      }
     }
     return {
       status: "completed",
@@ -2300,7 +2512,7 @@ function apply(ctx) {
       results: results.slice(0, limit),
       next_cursor: nextCursor,
       search_mode: usedFallback ? "scan" : "index",
-      note: usedFallback ? "\u5F53\u524D\u90E8\u7F72\u7684 session-query \u5168\u6587\u7D22\u5F15\u672A\u542F\u7528\uFF08openAt:never\uFF09\uFF1BDSH \u7ED3\u679C\u6539\u4E3A\u9010\u4F1A\u8BDD\u626B\u63CF user/assistant \u6D88\u606F\u5E76\u53D6\u6700\u8FD1\u5339\u914D\uFF0Cnext_cursor \u4E0D\u9002\u7528\u3002Claude \u4ECD\u53EA\u7528 title/aliases/firstPrompt \u505A metadata \u5339\u914D\u3002" : "DSH \u7ED3\u679C\u4E3A\u5168\u6587\u641C\u7D22\uFF08snippet\uFF09\uFF1BClaude Code \u65E0\u5B98\u65B9\u5168\u6587\u641C\u7D22 API\uFF0C\u53EA\u7528 title/aliases/firstPrompt \u505A metadata \u5339\u914D\u3002"
+      note: usedFallback ? "\u5F53\u524D\u90E8\u7F72\u7684 session-query \u5168\u6587\u7D22\u5F15\u672A\u542F\u7528\uFF08openAt:never\uFF09\uFF1BDSH \u7ED3\u679C\u6539\u4E3A\u9010\u4F1A\u8BDD\u626B\u63CF user/assistant \u6D88\u606F\u5E76\u53D6\u6700\u8FD1\u5339\u914D\uFF0Cnext_cursor \u4E0D\u9002\u7528\u3002Claude \u7ED3\u679C\u4E3A title/aliases metadata + \u8F6C\u5199\u6B63\u6587\u7684\u6700\u8FD1\u5339\u914D\uFF08\u9010\u4F1A\u8BDD\u626B\u63CF\uFF0C\u65E0\u5B98\u65B9\u5168\u6587\u641C\u7D22 API\uFF09\u3002" : "DSH \u7ED3\u679C\u4E3A\u5168\u6587\u641C\u7D22\uFF08snippet\uFF09\uFF1BClaude \u7ED3\u679C\u4E3A title/aliases metadata + \u8F6C\u5199\u6B63\u6587\u7684\u6700\u8FD1\u5339\u914D\uFF08\u9010\u4F1A\u8BDD\u626B\u63CF\uFF0C\u65E0\u5B98\u65B9\u5168\u6587\u641C\u7D22 API\uFF09\u3002"
     };
   }
   async function manageList(args, auth) {
@@ -2342,10 +2554,18 @@ function apply(ctx) {
   }
   async function manageListWorkspaces(args, auth) {
     const records = await getMainRecords();
+    let desktopRecords = [];
+    try {
+      desktopRecords = await listDesktopSessions();
+    } catch {
+    }
+    const desktopById = /* @__PURE__ */ new Map();
+    for (const record of desktopRecords) if (record?.cliSessionId) desktopById.set("claude:" + record.cliSessionId, record);
     const workspaces = await ctx.workspaceRegistry.list() || [];
     const levels = await ledger.levels();
     const byWorkspace = new Map(workspaces.map((workspace) => [String(workspace.id), []]));
     const claudeGroups = /* @__PURE__ */ new Map();
+    const desktopGroups = /* @__PURE__ */ new Map();
     const unassigned = [];
     for (const record of records) {
       if (record.runtime === "claude") {
@@ -2353,6 +2573,12 @@ function apply(ctx) {
         const group = claudeGroups.get(groupPath) || [];
         group.push(record);
         claudeGroups.set(groupPath, group);
+        if (desktopById.has(record.id)) {
+          const desktopPath = desktopFolderOf(desktopById.get(record.id)) || groupPath;
+          const desktopGroup = desktopGroups.get(desktopPath) || [];
+          desktopGroup.push(record);
+          desktopGroups.set(desktopPath, desktopGroup);
+        }
         continue;
       }
       const bucket = record.workspaceId && byWorkspace.has(String(record.workspaceId)) ? byWorkspace.get(String(record.workspaceId)) : unassigned;
@@ -2363,8 +2589,9 @@ function apply(ctx) {
     const pub = (record) => {
       const out = publicSession(record, levels.get(record.id));
       out.last_activity_at = activity.get(record.id) ?? null;
+      out.desktop_local = desktopById.has(record.id);
       if (!brief) return out;
-      return { id: out.id, title: out.title, runtime: out.runtime, live: out.live, archived: out.archived, access: out.access, last_activity_at: out.last_activity_at };
+      return { id: out.id, title: out.title, runtime: out.runtime, live: out.live, archived: out.archived, access: out.access, last_activity_at: out.last_activity_at, desktop_local: out.desktop_local };
     };
     return {
       status: "completed",
@@ -2382,10 +2609,21 @@ function apply(ctx) {
           sessions: list.map(pub)
         };
       }),
-      claude_workspaces: [...claudeGroups].map(([path3, list]) => ({
-        title: path3 ? basename(path3) : "",
-        path: path3,
+      claude_workspaces: [...claudeGroups].map(([path5, list]) => ({
+        title: path5 ? basename(path5) : "",
+        path: path5,
         runtime: "claude",
+        session_count: list.length,
+        live_count: list.filter((record) => record.live).length,
+        archived_count: list.filter((record) => record.archived).length,
+        desktop_session_count: list.filter((record) => desktopById.has(record.id)).length,
+        sessions: list.map(pub)
+      })),
+      claude_desktop_workspaces: [...desktopGroups].map(([path5, list]) => ({
+        title: path5 ? basename(path5) : "",
+        path: path5,
+        runtime: "claude",
+        source: "claude-desktop-local-index",
         session_count: list.length,
         live_count: list.filter((record) => record.live).length,
         archived_count: list.filter((record) => record.archived).length,
@@ -2394,10 +2632,12 @@ function apply(ctx) {
       unassigned_sessions: unassigned.map(pub),
       total_workspaces: workspaces.length,
       total_claude_workspaces: claudeGroups.size,
+      total_claude_desktop_workspaces: desktopGroups.size,
+      claude_desktop_record_count: desktopRecords.length,
       total_sessions: records.length,
       ordering: "\u6BCF\u4E2A sessions \u6570\u7EC4\u6309\u6700\u8FD1\u6D3B\u52A8\u65B0\u2192\u65E7\u987A\u5E8F\uFF08DSH \u7528 sessionQuery.listSessions \u987A\u5E8F\uFF09\uFF1Blast_activity_at \u662F DSH \u6700\u8FD1\u7528\u6237 prompt \u65F6\u95F4\u6216 Claude lastModified\uFF0C\u53EF\u4E3A null\uFF1B\u542B archived \u4F1A\u8BDD\uFF0C\u6309 archived \u5B57\u6BB5\u5224\u65AD\u3002",
       brief,
-      note: brief ? "brief \u89C6\u56FE\uFF1A\u6BCF\u6761 session \u4EC5 id/title/runtime/live/archived/access/last_activity_at\uFF1B\u8981 cwd/workspace_id \u7B49\u5B8C\u6574\u5B57\u6BB5\u4F20 brief:false\uFF0C\u6216 manage \u7528 session_manage action=list_workspaces\u3002" : "workspaces \u662F DSH \u6CE8\u518C\u5DE5\u4F5C\u533A\uFF08\u542B\u7A7A\u533A\uFF09\uFF1Bclaude_workspaces \u6309 Claude \u4F1A\u8BDD\u7684 cwd \u5206\u7EC4\uFF08Claude Code \u65E0\u6CE8\u518C\u5DE5\u4F5C\u533A API\uFF0C\u7A7A\u76EE\u5F55\u4E0D\u53EF\u679A\u4E3E\uFF09\uFF1Bunassigned_sessions \u662F\u4E0D\u5C5E\u4E8E DSH \u6CE8\u518C\u5DE5\u4F5C\u533A\u6216\u8FD0\u884C\u65F6\u4E0D\u5728\u4E0A\u4E24\u7C7B\u7684\u4F1A\u8BDD\u3002"
+      note: brief ? "brief \u89C6\u56FE\uFF1A\u6BCF\u6761 session \u4EC5 id/title/runtime/live/archived/access/last_activity_at\uFF1B\u8981 cwd/workspace_id \u7B49\u5B8C\u6574\u5B57\u6BB5\u4F20 brief:false\uFF0C\u6216 manage \u7528 session_manage action=list_workspaces\u3002" : "workspaces \u662F DSH \u6CE8\u518C\u5DE5\u4F5C\u533A\uFF08\u542B\u7A7A\u533A\uFF09\uFF1Bclaude_workspaces \u6309\u6240\u6709 Claude \u4F1A\u8BDD\u7684 cwd \u5206\u7EC4\uFF08Claude Code \u65E0\u6CE8\u518C\u5DE5\u4F5C\u533A API\uFF0C\u7A7A\u76EE\u5F55\u4E0D\u53EF\u679A\u4E3E\uFF09\uFF1Bclaude_desktop_workspaces \u662F Claude Code \u684C\u9762\u7AEF claude-code-sessions local_* \u7D22\u5F15\u91CC\u7684\u6587\u4EF6\u5939\u5206\u7EC4\uFF08\u4E0E\u684C\u9762\u4FA7\u680F\u4E00\u81F4\uFF0C\u4EC5\u684C\u9762\u7AEF\u6536\u517B\u7684\u4F1A\u8BDD\uFF1B\u53EF\u80FD\u4E3A\u7A7A\uFF09\uFF0C\u6BCF\u6761 session \u7684 desktop_local \u8868\u793A\u5B83\u662F\u5426\u5728\u8BE5\u7D22\u5F15\u4E2D\uFF1Bunassigned_sessions \u662F\u4E0D\u5C5E\u4E8E DSH \u6CE8\u518C\u5DE5\u4F5C\u533A\u6216\u8FD0\u884C\u65F6\u4E0D\u5728\u4E0A\u4E24\u7C7B\u7684\u4F1A\u8BDD\u3002"
     };
   }
   async function manageStatus(args) {
@@ -2490,7 +2730,7 @@ function apply(ctx) {
       if (args[field] !== void 0) requested[field] = args[field];
     }
     const actual = { ...created.actual, runtime: "claude", cwd: created.actual?.cwd || cwdRes.cwd, permission: requestedMode, permission_source: permissionSource };
-    const meta = { session_id: created.session.id, requested, actual, init: created.init || null };
+    const meta = { session_id: created.session.id, requested, actual, init: created.init || null, ...created.desktop ? { desktop: created.desktop, desktop_visible: Boolean(created.desktop.registered) } : {} };
     if (access !== "none") {
       try {
         await ledger.grantBySession({ from: auth.actorKey, to: created.session.id, level: access, sourceSession: auth.actorKey });
@@ -3174,7 +3414,7 @@ function apply(ctx) {
   };
   const sessionManage = {
     name: "session_manage",
-    description: "\u7BA1\u7406\u5DF2\u6388\u6743\u7ED9\u4F60\u7684\u4E3B\u4F1A\u8BDD\uFF08DSH \u6216\u5DF2\u63A5\u5165\u7684 Claude Code\uFF09\uFF1B\u4E00\u6B21\u53EA\u505A\u4E00\u4E2A action\u3002list \u53EF\u6309 query/workspace/runtime \u67E5\u4E3B\u4F1A\u8BDD\uFF08include_archived \u53EF\u542B\u5F52\u6863\uFF1Blimit/offset \u5206\u9875\uFF0C\u5E26 last_activity_at\uFF09\uFF1Bsearch \u6309 query \u641C\u4F1A\u8BDD\u5185\u5BB9\uFF08DSH \u5168\u6587\u641C\u7D22\uFF1B\u7D22\u5F15\u4E0D\u53EF\u7528\u65F6\u626B\u63CF user/assistant \u6D88\u606F\uFF0C\u8FD4\u56DE snippet\uFF1BClaude \u53EA\u5339\u914D title/aliases metadata\uFF09\uFF1Blist_workspaces \u6309 DSH \u6CE8\u518C\u5DE5\u4F5C\u533A + Claude cwd \u5206\u7EC4\uFF08\u542B\u7A7A DSH \u5DE5\u4F5C\u533A\u3001\u672A\u5F52\u5C5E\u4F1A\u8BDD\uFF1B\u6BCF\u533A sessions \u6309\u6700\u8FD1\u6D3B\u52A8\u65B0\u2192\u65E7\u3001\u542B archived \u6807\u8BB0\uFF09\uFF1Bstatus(to)\uFF1Brename(to, title) \u6539\u5DF2\u6709\u4F1A\u8BDD\u6807\u9898\uFF08\u4FDD\u7559\u5F53\u524D\u8BBF\u95EE\u6863\u4F4D\u524D\u7F00\uFF09\uFF1Bfork(to, at_seq?, title?) \u5206\u53C9\u4E00\u4E2A DSH \u4F1A\u8BDD\uFF1A\u9ED8\u8BA4\u5207\u5728\u6700\u8FD1\u5DF2\u5B8C\u6210\u8F6E\u6B21\uFF0Cat_seq \u53EF\u6307\u5B9A\u6E90\u4E8B\u4EF6 seq\uFF08\u542B\u8FB9\u754C\uFF09\uFF1B\u7701\u7565 title \u65F6\u6309\u6E90\u6807\u9898 (1) \u9012\u589E\uFF1Bcreate \u7684 runtime \u53EF\u4E3A dsh \u6216 claude\uFF08\u9ED8\u8BA4 dsh\uFF09\uFF0C\u4E00\u6B21\u7ED9 workspace\u3001title\u3001mode\u3001permission\u3001model\u3001provider\u3001reasoning_effort\uFF0C\u5E76\u53EF\u5728\u540C\u4E00\u8C03\u7528\u91CC\u9644 message \u53D1\u9996\u6761\u8BF7\u6C42\u3002create \u8FD8\u53EF\u9009 access=none|contact|manage\uFF08\u9ED8\u8BA4 none\uFF09\uFF1A\u4F1A\u8BDD\u5EFA\u597D\u540E\u7531\u4F60\u8F6C\u6388\uFF0C\u4E0D\u80FD\u9AD8\u4E8E\u81EA\u5DF1\uFF1B\u65B0\u5EFA\u672C\u8EAB\u4E0D\u4F1A\u81EA\u52A8\u83B7\u5F97\u5DE5\u5177\u3002create \u7684\u9ED8\u8BA4\u6267\u884C\u6743\u9650\u4E0E\u4E0A\u9650\u7531\u7528\u6237\u7684\u63D2\u4EF6\u8BBE\u7F6E\u300C\u7BA1\u7406\u4F1A\u8BDD\u521B\u5EFA\u7684\u4F1A\u8BDD\u7684\u9ED8\u8BA4\u6743\u9650\u300D\u51B3\u5B9A\uFF08\u9ED8\u8BA4 full\uFF1ADSH \u5B8C\u5168\u6743\u9650 / Claude bypassPermissions\uFF1B\u4E5F\u53EF\u8BBE\u4E3A\u5DE5\u4F5C\u533A\u53EF\u5199\u6216\u53EA\u8BFB\uFF09\uFF1B\u4E0D\u6BD4\u8F83\u7BA1\u7406\u8005\u81EA\u5DF1\u7684\u6743\u9650\u3002\u7701\u7565 permission \u7528\u8BE5\u8BBE\u7F6E\uFF1B\u663E\u5F0F permission \u53EF\u66F4\u4F4E\u6216\u7B49\u540C\u4E0A\u9650\uFF0C\u8D85\u8FC7\u4F1A needs_user \u5E76\u63D0\u793A\u7528\u6237\u53BB\u8BBE\u7F6E\u8C03\u6574\u3002mode/provider \u5728 Claude \u65E0\u540C\u4E49\u80FD\u529B\u65F6\u8FD4\u56DE unsupported\u3002stop/resume/archive/unarchive/delete \u5DF2\u63A5\u5165\u4E24\u5BBF\u4E3B\uFF1BClaude \u7684 create \u4F7F\u7528 Claude Code \u5B98\u65B9\u540E\u53F0\u4E3B\u4F1A\u8BDD\uFF08cli \u6765\u6E90\uFF09\uFF0C\u65B0\u76EE\u5F55\u4F1A\u81EA\u52A8\u521B\u5EFA\u5E76\u63A5\u53D7\u8BE5\u76EE\u5F55\u7684 Workspace trust\uFF0C\u65B0\u4F1A\u8BDD\u4F1A\u51FA\u73B0\u5728\u666E\u901A /resume\uFF1BDSH \u7684 create \u7ED9\u672A\u6CE8\u518C\u7EDD\u5BF9\u8DEF\u5F84\u4F1A\u5148 mkdir \u518D\u5EFA\u5DE5\u4F5C\u533A\u3002stop \u5BF9 SDK \u6301\u6709\u7684\u4F1A\u8BDD\u53EA\u505C\u5F53\u524D\u8F6E\uFF0C\u5BF9\u4E0A\u8FF0\u540E\u53F0\u4E3B\u4F1A\u8BDD\u505C\u6B62\u8BE5\u540E\u53F0\u8FDB\u7A0B\u4F46\u4FDD\u7559\u5BF9\u8BDD\uFF08\u53EF resume\uFF09\uFF0C\u90FD\u4E0D\u78B0\u5916\u90E8\u6D3B\u7EC8\u7AEF\uFF1Brelease \u4EC5\u5BF9\u7531 Claude \u7BA1\u7406\u8FDB\u7A0B\u6301\u6709\u4E14\u4E0D\u5FD9\u3001\u6CA1\u6709\u5F85\u529E\u8BF7\u6C42\u7684 Claude \u4F1A\u8BDD\u751F\u6548\uFF08\u505C\u6B62/\u5173\u95ED\u5B83\u5E76\u4EA4\u8FD8\uFF0C\u8BB0\u5F55\u3001UUID\u3001\u6388\u6743\u4FDD\u7559\uFF0C\u4E4B\u540E\u7EC8\u7AEF\u53EF resume\uFF09\uFF0CDSH \u4F1A\u8BDD\u4E0D\u652F\u6301 release\uFF1Bresume \u5BF9\u540E\u53F0\u4E3B\u4F1A\u8BDD\u7528\u540C\u4E00 UUID \u6062\u590D\uFF0C\u5176\u4ED6\u60C5\u51B5\u53EA\u5728\u65E0\u5176\u4ED6\u6D3B\u8FDB\u7A0B\uFF08\u542B\u666E\u901A Claude \u7EC8\u7AEF\u7684\u6D3B\u52A8\u7D22\u5F15\uFF09\u65F6\u5355\u4E3B\u6062\u590D\uFF1Bdelete \u6C38\u4E45\u5220\u9664\u76EE\u6807\u4F1A\u8BDD\uFF08\u4E0D\u53EF\u6062\u590D\uFF09\uFF1A\u5148\u505C\u4F4F\u6D3B\u52A8\u8F6E\u6B21\uFF0C\u518D\u91CA\u653E\u6D3B Agent\u3001\u79FB\u51FA\u5DE5\u4F5C\u533A\u3001\u5220\u4F1A\u8BDD\u5B58\u50A8/\u6295\u5F71\u7F13\u5B58\u5E76\u64A4\u9500\u6D4B\u8BD5\u6388\u6743\uFF1B\u4E0D\u80FD\u5220\u9664\u81EA\u5DF1\uFF0C\u6B63\u5728\u5916\u90E8\u7EC8\u7AEF\u5360\u7528\u7684 Claude \u4F1A\u8BDD\u4F1A\u548C\u9000\u3002grant(to,level=contact|manage)\u3001revoke(to) \u53EA\u52A8\u81EA\u5DF1\u53D1\u51FA\u7684\u6388\u6743\uFF0Clist_access \u53EF\u8DE8\u5BBF\u4E3B\u3002\u4E0D\u80FD\u6539\u5DF2\u6709\u4F1A\u8BDD\u7684\u8BBE\u7F6E\uFF1B\u8054\u7EDC\u6863\u4E5F\u53EF\u7528 session_workspaces \u53EA\u8BFB\u76EE\u5F55\u3002",
+    description: "\u7BA1\u7406\u5DF2\u6388\u6743\u7ED9\u4F60\u7684\u4E3B\u4F1A\u8BDD\uFF08DSH \u6216\u5DF2\u63A5\u5165\u7684 Claude Code\uFF09\uFF1B\u4E00\u6B21\u53EA\u505A\u4E00\u4E2A action\u3002list \u53EF\u6309 query/workspace/runtime \u67E5\u4E3B\u4F1A\u8BDD\uFF08include_archived \u53EF\u542B\u5F52\u6863\uFF1Blimit/offset \u5206\u9875\uFF0C\u5E26 last_activity_at\uFF09\uFF1Bsearch \u6309 query \u641C\u4F1A\u8BDD\u5185\u5BB9\uFF08DSH \u5168\u6587\u641C\u7D22\uFF1B\u7D22\u5F15\u4E0D\u53EF\u7528\u65F6\u626B\u63CF user/assistant \u6D88\u606F\uFF0C\u8FD4\u56DE snippet\uFF1BClaude \u5339\u914D title/aliases metadata + transcript \u6B63\u6587\uFF08\u9010\u4F1A\u8BDD\u626B\u63CF\uFF09\uFF09\uFF1Blist_workspaces \u6309 DSH \u6CE8\u518C\u5DE5\u4F5C\u533A + Claude cwd \u5206\u7EC4\uFF08\u542B\u7A7A DSH \u5DE5\u4F5C\u533A\u3001\u672A\u5F52\u5C5E\u4F1A\u8BDD\uFF1B\u6BCF\u533A sessions \u6309\u6700\u8FD1\u6D3B\u52A8\u65B0\u2192\u65E7\u3001\u542B archived \u6807\u8BB0\uFF1Bclaude_desktop_workspaces \u53E6\u5217 Claude Desktop local \u7D22\u5F15\u7684\u6587\u4EF6\u5939\uFF0Csession \u7684 desktop_local \u8868\u793A\u662F\u5426\u5728\u8BE5\u7D22\u5F15\uFF09\uFF1Bstatus(to)\uFF1Brename(to, title) \u6539\u5DF2\u6709\u4F1A\u8BDD\u6807\u9898\uFF08\u4FDD\u7559\u5F53\u524D\u8BBF\u95EE\u6863\u4F4D\u524D\u7F00\uFF09\uFF1Bfork(to, at_seq?, title?) \u5206\u53C9\u4E00\u4E2A DSH \u4F1A\u8BDD\uFF1A\u9ED8\u8BA4\u5207\u5728\u6700\u8FD1\u5DF2\u5B8C\u6210\u8F6E\u6B21\uFF0Cat_seq \u53EF\u6307\u5B9A\u6E90\u4E8B\u4EF6 seq\uFF08\u542B\u8FB9\u754C\uFF09\uFF1B\u7701\u7565 title \u65F6\u6309\u6E90\u6807\u9898 (1) \u9012\u589E\uFF1Bcreate \u7684 runtime \u53EF\u4E3A dsh \u6216 claude\uFF08\u9ED8\u8BA4 dsh\uFF09\uFF0C\u4E00\u6B21\u7ED9 workspace\u3001title\u3001mode\u3001permission\u3001model\u3001provider\u3001reasoning_effort\uFF0C\u5E76\u53EF\u5728\u540C\u4E00\u8C03\u7528\u91CC\u9644 message \u53D1\u9996\u6761\u8BF7\u6C42\u3002create \u8FD8\u53EF\u9009 access=none|contact|manage\uFF08\u9ED8\u8BA4 none\uFF09\uFF1A\u4F1A\u8BDD\u5EFA\u597D\u540E\u7531\u4F60\u8F6C\u6388\uFF0C\u4E0D\u80FD\u9AD8\u4E8E\u81EA\u5DF1\uFF1B\u65B0\u5EFA\u672C\u8EAB\u4E0D\u4F1A\u81EA\u52A8\u83B7\u5F97\u5DE5\u5177\u3002create \u7684\u9ED8\u8BA4\u6267\u884C\u6743\u9650\u4E0E\u4E0A\u9650\u7531\u7528\u6237\u7684\u63D2\u4EF6\u8BBE\u7F6E\u300C\u7BA1\u7406\u4F1A\u8BDD\u521B\u5EFA\u7684\u4F1A\u8BDD\u7684\u9ED8\u8BA4\u6743\u9650\u300D\u51B3\u5B9A\uFF08\u9ED8\u8BA4 full\uFF1ADSH \u5B8C\u5168\u6743\u9650 / Claude bypassPermissions\uFF1B\u4E5F\u53EF\u8BBE\u4E3A\u5DE5\u4F5C\u533A\u53EF\u5199\u6216\u53EA\u8BFB\uFF09\uFF1B\u4E0D\u6BD4\u8F83\u7BA1\u7406\u8005\u81EA\u5DF1\u7684\u6743\u9650\u3002\u7701\u7565 permission \u7528\u8BE5\u8BBE\u7F6E\uFF1B\u663E\u5F0F permission \u53EF\u66F4\u4F4E\u6216\u7B49\u540C\u4E0A\u9650\uFF0C\u8D85\u8FC7\u4F1A needs_user \u5E76\u63D0\u793A\u7528\u6237\u53BB\u8BBE\u7F6E\u8C03\u6574\u3002mode/provider \u5728 Claude \u65E0\u540C\u4E49\u80FD\u529B\u65F6\u8FD4\u56DE unsupported\u3002stop/resume/archive/unarchive/delete \u5DF2\u63A5\u5165\u4E24\u5BBF\u4E3B\uFF1BClaude \u7684 create \u4F7F\u7528 Claude Code \u5B98\u65B9\u540E\u53F0\u4E3B\u4F1A\u8BDD\uFF08cli \u6765\u6E90\uFF09\uFF0C\u65B0\u76EE\u5F55\u4F1A\u81EA\u52A8\u521B\u5EFA\u5E76\u63A5\u53D7\u8BE5\u76EE\u5F55\u7684 Workspace trust\uFF0C\u65B0\u4F1A\u8BDD\u4F1A\u51FA\u73B0\u5728\u666E\u901A /resume\uFF0C\u5E76\u5199\u5165 Claude Desktop \u7684 claude-code-sessions local \u7D22\u5F15\uFF08\u684C\u9762\u4FA7\u680F\u663E\u793A\uFF0C\u8FD4\u56DE desktop_visible\uFF09\uFF1BDSH \u7684 create \u7ED9\u672A\u6CE8\u518C\u7EDD\u5BF9\u8DEF\u5F84\u4F1A\u5148 mkdir \u518D\u5EFA\u5DE5\u4F5C\u533A\u3002stop \u5BF9 SDK \u6301\u6709\u7684\u4F1A\u8BDD\u53EA\u505C\u5F53\u524D\u8F6E\uFF0C\u5BF9\u4E0A\u8FF0\u540E\u53F0\u4E3B\u4F1A\u8BDD\u505C\u6B62\u8BE5\u540E\u53F0\u8FDB\u7A0B\u4F46\u4FDD\u7559\u5BF9\u8BDD\uFF08\u53EF resume\uFF09\uFF0C\u90FD\u4E0D\u78B0\u5916\u90E8\u6D3B\u7EC8\u7AEF\uFF1Brelease \u4EC5\u5BF9\u7531 Claude \u7BA1\u7406\u8FDB\u7A0B\u6301\u6709\u4E14\u4E0D\u5FD9\u3001\u6CA1\u6709\u5F85\u529E\u8BF7\u6C42\u7684 Claude \u4F1A\u8BDD\u751F\u6548\uFF08\u505C\u6B62/\u5173\u95ED\u5B83\u5E76\u4EA4\u8FD8\uFF0C\u8BB0\u5F55\u3001UUID\u3001\u6388\u6743\u4FDD\u7559\uFF0C\u4E4B\u540E\u7EC8\u7AEF\u53EF resume\uFF09\uFF0CDSH \u4F1A\u8BDD\u4E0D\u652F\u6301 release\uFF1Bresume \u5BF9\u540E\u53F0\u4E3B\u4F1A\u8BDD\u7528\u540C\u4E00 UUID \u6062\u590D\uFF0C\u5176\u4ED6\u60C5\u51B5\u53EA\u5728\u65E0\u5176\u4ED6\u6D3B\u8FDB\u7A0B\uFF08\u542B\u666E\u901A Claude \u7EC8\u7AEF\u7684\u6D3B\u52A8\u7D22\u5F15\uFF09\u65F6\u5355\u4E3B\u6062\u590D\uFF1Bdelete \u6C38\u4E45\u5220\u9664\u76EE\u6807\u4F1A\u8BDD\uFF08\u4E0D\u53EF\u6062\u590D\uFF09\uFF1A\u5148\u505C\u4F4F\u6D3B\u52A8\u8F6E\u6B21\uFF0C\u518D\u91CA\u653E\u6D3B Agent\u3001\u79FB\u51FA\u5DE5\u4F5C\u533A\u3001\u5220\u4F1A\u8BDD\u5B58\u50A8/\u6295\u5F71\u7F13\u5B58\u5E76\u64A4\u9500\u6D4B\u8BD5\u6388\u6743\uFF1B\u4E0D\u80FD\u5220\u9664\u81EA\u5DF1\uFF0C\u6B63\u5728\u5916\u90E8\u7EC8\u7AEF\u5360\u7528\u7684 Claude \u4F1A\u8BDD\u4F1A\u548C\u9000\u3002Claude \u76EE\u6807\u5220\u9664\u65F6\u8FD8\u4F1A\u79FB\u9664\u5176\u684C\u9762 local \u8BB0\u5F55\u5E76\u5199 deleted_ \u5893\u7891\uFF1Brename \u4E0E archive/unarchive \u4F1A\u540C\u6B65 Claude Desktop local \u8BB0\u5F55\u7684 title/isArchived\u3002grant(to,level=contact|manage)\u3001revoke(to) \u53EA\u52A8\u81EA\u5DF1\u53D1\u51FA\u7684\u6388\u6743\uFF0Clist_access \u53EF\u8DE8\u5BBF\u4E3B\u3002\u4E0D\u80FD\u6539\u5DF2\u6709\u4F1A\u8BDD\u7684\u8BBE\u7F6E\uFF1B\u8054\u7EDC\u6863\u4E5F\u53EF\u7528 session_workspaces \u53EA\u8BFB\u76EE\u5F55\u3002",
     parameters: {
       type: "object",
       properties: {
@@ -3187,7 +3427,7 @@ function apply(ctx) {
         limit: { type: "integer", minimum: 1, maximum: 200, description: "list\uFF1A\u6BCF\u9875\u6761\u6570\uFF0C\u9ED8\u8BA4 50\uFF0C\u6700\u5927 200\u3002" },
         offset: { type: "integer", minimum: 0, description: "list\uFF1A\u5206\u9875\u504F\u79FB\uFF0C\u9ED8\u8BA4 0\uFF1B\u7528\u8FD4\u56DE\u7684 next_offset \u7FFB\u9875\u3002" },
         cursor: { type: "string", description: "search\uFF1ADSH \u5168\u6587\u641C\u7D22\u7684\u4E0A\u4E00\u9875 next_cursor\u3002" },
-        brief: { type: "boolean", description: "list_workspaces\uFF1Atrue \u53EA\u56DE\u7CBE\u7B80\u4F1A\u8BDD\u5B57\u6BB5\uFF08id/title/runtime/live/archived/access/last_activity_at\uFF09\uFF1B\u9ED8\u8BA4 false \u5168\u91CF\u3002session_workspaces \u5DE5\u5177\u9ED8\u8BA4 true\u3002" },
+        brief: { type: "boolean", description: "list_workspaces\uFF1Atrue \u53EA\u56DE\u7CBE\u7B80\u4F1A\u8BDD\u5B57\u6BB5\uFF08id/title/runtime/live/archived/access/last_activity_at/desktop_local\uFF09\uFF1B\u9ED8\u8BA4 false \u5168\u91CF\u3002session_workspaces \u5DE5\u5177\u9ED8\u8BA4 true\u3002" },
         title: { type: "string", description: "create/fork/rename\uFF1A\u4F1A\u8BDD\u6807\u9898\uFF08rename \u5FC5\u586B\uFF0C\u957F\u5EA6\u2264200\uFF09\uFF1Bfork \u7701\u7565\u65F6\u6309\u6E90\u6807\u9898 (1) \u9012\u589E\u3002" },
         at_seq: { type: "integer", minimum: 0, description: "fork\uFF1A\u53EF\u9009\uFF0C\u6E90\u4F1A\u8BDD\u67D0\u4E2A\u4E8B\u4EF6\u7684 seq\uFF08\u542B\u8FB9\u754C\uFF09\u3002\u7701\u7565\u65F6\u53D6\u6700\u8FD1\u5DF2\u5B8C\u6210\u8F6E\u6B21\uFF1B\u5206\u53C9\u53EF\u542B\u6B63\u5728\u8FDB\u884C\u7684\u8F6E\u6B21\uFF08\u5BBF\u4E3B\u4F1A\u8865 closers\uFF09\u3002" },
         mode: { type: "string", description: "create\uFF1ADSH \u7684 agent preset / \u6A21\u5F0F id\uFF1BClaude \u65E0\u72EC\u7ACB\u540C\u4E49 mode\u3002" },
@@ -3215,7 +3455,7 @@ function apply(ctx) {
   };
   const sessionWorkspaces = {
     name: "session_workspaces",
-    description: "\u53EA\u8BFB\u76EE\u5F55\uFF08\u8054\u7EDC\u6863\u5373\u53EF\uFF09\uFF1A\u4E00\u6B21\u5217\u51FA DSH \u6CE8\u518C\u5DE5\u4F5C\u533A\uFF08\u542B\u7A7A\u5DE5\u4F5C\u533A\uFF09\u548C Claude Code cwd \u5206\u7EC4\uFF0C\u4EE5\u53CA\u5404\u533A\u7684\u5168\u90E8\u4E3B\u4F1A\u8BDD\u3002\u9ED8\u8BA4 brief\uFF1A\u6BCF\u4F1A\u8BDD\u4EC5 id/title/runtime/live/archived/access/last_activity_at\uFF08\u66F4\u7701\u4E0A\u4E0B\u6587\uFF09\uFF1Bbrief:false \u56DE\u5B8C\u6574\u5B57\u6BB5\uFF08\u542B cwd/workspace_id \u7B49\uFF09\u3002\u7B49\u4EF7\u4E8E session_manage action=list_workspaces\u3002",
+    description: "\u53EA\u8BFB\u76EE\u5F55\uFF08\u8054\u7EDC\u6863\u5373\u53EF\uFF09\uFF1A\u4E00\u6B21\u5217\u51FA DSH \u6CE8\u518C\u5DE5\u4F5C\u533A\uFF08\u542B\u7A7A\u5DE5\u4F5C\u533A\uFF09\u548C Claude Code cwd \u5206\u7EC4\u3001Claude Desktop local \u7D22\u5F15\u6587\u4EF6\u5939\uFF08claude_desktop_workspaces\uFF09\uFF0C\u4EE5\u53CA\u5404\u533A\u7684\u5168\u90E8\u4E3B\u4F1A\u8BDD\uFF08session \u5E26 desktop_local\uFF09\u3002\u9ED8\u8BA4 brief\uFF1A\u6BCF\u4F1A\u8BDD\u4EC5 id/title/runtime/live/archived/access/last_activity_at/desktop_local\uFF08\u66F4\u7701\u4E0A\u4E0B\u6587\uFF09\uFF1Bbrief:false \u56DE\u5B8C\u6574\u5B57\u6BB5\uFF08\u542B cwd/workspace_id \u7B49\uFF09\u3002\u7B49\u4EF7\u4E8E session_manage action=list_workspaces\u3002",
     parameters: { type: "object", properties: { brief: { type: "boolean", description: "\u9ED8\u8BA4 true \u7CBE\u7B80\u4F1A\u8BDD\u5B57\u6BB5\uFF1Bfalse \u56DE\u5B8C\u6574\u5B57\u6BB5\u3002" } }, additionalProperties: false },
     output: outputShape,
     execute: async (args, exec) => {

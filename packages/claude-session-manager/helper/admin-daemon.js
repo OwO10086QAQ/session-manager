@@ -10,6 +10,7 @@ import { Ledger, defaultLedgerPath } from '../../core/src/ledger.js'
 import { readPresence, removePresence } from '../../core/src/mailbox.js'
 import { activeSessionOwners, activeSessionIndex } from './session-activity.js'
 import { buildBackgroundCreateArgs, parseBackgrounded, backgroundAgentRow, isBackgroundBusy } from './background-cli.js'
+import { registerDesktopSession, updateDesktopSession, tombstoneDesktopSessions } from './claude-desktop.js'
 
 // A long-lived, small Node helper. Claude mods cannot import Node or the SDK;
 // they talk JSON-lines over a user-only Unix socket to this process. It keeps
@@ -178,6 +179,7 @@ async function renameTitle(a) {
   try { await renameSession(sid, title) } catch (error) { throw new AdminError('RENAME_FAILED', '更新 Claude 会话标题失败：' + String(error?.message || error).slice(0, 300)) }
   const st = held.get(sid)
   if (st) st.title = title
+  try { await updateDesktopSession(sid, { title }) } catch {}
   listCache = null
   return { status: 'completed', to: keyOf(sid), title }
 }
@@ -304,9 +306,12 @@ async function create(a) {
   const actual = { runtime: 'claude', cwd: trustedCwd, title: title || null, permission: a.permissionMode || null, observed: false, entrypoint: 'cli' }
   if (a.model) actual.model = String(a.model)
   if (a.effort) actual.reasoning_effort = a.effort
+  let desktop = null
+  try { desktop = await registerDesktopSession({ sessionId: sid, cwd: trustedCwd, title, permissionMode: a.permissionMode, model: a.model ? String(a.model) : undefined }) }
+  catch (error) { desktop = { registered: false, error: String(error?.message || error).slice(0, 200) } }
   return {
     status: 'completed', session: describeHeld(st), requested, actual,
-    init: null,
+    init: null, desktop,
   }
 }
 
@@ -476,6 +481,7 @@ async function archive(a, undo) {
   if (undo) {
     if (!info.archived) return { status: 'completed', to: keyOf(sid), archived: false, note: '目标本来没有归档。' }
     await unarchiveSession(sid, info.cwd ? { dir: info.cwd } : undefined)
+    try { await updateDesktopSession(sid, { isArchived: false }) } catch {}
     listCache = null
     return { status: 'completed', to: keyOf(sid), archived: false }
   }
@@ -490,6 +496,7 @@ async function archive(a, undo) {
   }
   try { await archiveSession(sid, info.cwd ? { dir: info.cwd } : undefined) } catch (e) { throw new AdminError('ARCHIVE_FAILED', 'Claude 官方 archiveSession 失败：' + String(e?.message || e)) }
   if (st) st.archived = true
+  try { await updateDesktopSession(sid, { isArchived: true }) } catch {}
   listCache = null
   return { status: 'completed', to: keyOf(sid), archived: true, note: '已用 Claude 官方 archiveSession 归档；记录保留，可 unarchive。' }
 }
@@ -538,7 +545,9 @@ async function removeClaudeSession(a) {
   let remains = null
   try { remains = (await infos(true)).find(row => row.sessionId === sid) || null } catch {}
   if (remains) return { status: 'failed', to: keyOf(sid), deleted: false, reason: 'deleteSession 已调用，但 listSessions 仍能查到该会话。' }
-  return { status: 'completed', to: keyOf(sid), deleted: true, note: '已永久删除该 Claude 会话（不可恢复）。' }
+  let desktopCleanup = null
+  try { desktopCleanup = await tombstoneDesktopSessions(sid) } catch (error) { desktopCleanup = { removed: 0, error: String(error?.message || error).slice(0, 200) } }
+  return { status: 'completed', to: keyOf(sid), deleted: true, note: '已永久删除该 Claude 会话（不可恢复）。', ...(desktopCleanup?.removed ? { desktop_records_removed: desktopCleanup.removed } : {}), ...(desktopCleanup?.error ? { desktop_cleanup_error: desktopCleanup.error } : {}) }
 }
 
 async function handle(method, args) {

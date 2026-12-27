@@ -36459,9 +36459,9 @@ async function npe(e, t, n, r) {
 // packages/claude-session-manager/helper/admin-daemon.js
 import { execFile, execFileSync } from "node:child_process";
 import net from "node:net";
-import os3 from "node:os";
-import fs5 from "node:fs/promises";
-import path2 from "node:path";
+import os4 from "node:os";
+import fs6 from "node:fs/promises";
+import path3 from "node:path";
 import { fileURLToPath } from "node:url";
 
 // packages/core/src/ledger.js
@@ -36965,11 +36965,251 @@ function isBackgroundBusy(row) {
   return row?.state === "working" || row?.status === "busy";
 }
 
+// packages/claude-session-manager/helper/claude-desktop.js
+import { promises as fs5 } from "node:fs";
+import os3 from "node:os";
+import path2 from "node:path";
+function appDataRoots(env) {
+  if (env.CLAUDE_DESKTOP_DIR) return [env.CLAUDE_DESKTOP_DIR];
+  const home = env.HOME || os3.homedir();
+  if (process.platform === "darwin") return [path2.join(home, "Library", "Application Support")];
+  if (process.platform === "win32") return [env.APPDATA || path2.join(home, "AppData", "Roaming")];
+  return [env.XDG_CONFIG_HOME || path2.join(home, ".config")];
+}
+async function isDirectory(p) {
+  try {
+    return (await fs5.stat(p)).isDirectory();
+  } catch {
+    return false;
+  }
+}
+async function storeDirsForApp(appDir) {
+  const store = path2.join(appDir, "claude-code-sessions");
+  const out = [];
+  let accounts;
+  try {
+    accounts = await fs5.readdir(store, { withFileTypes: true });
+  } catch {
+    return out;
+  }
+  for (const account of accounts) {
+    if (!account.isDirectory()) continue;
+    let orgs;
+    try {
+      orgs = await fs5.readdir(path2.join(store, account.name), { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const org of orgs) if (org.isDirectory()) out.push(path2.join(store, account.name, org.name));
+  }
+  return out.sort();
+}
+async function storeRecency(dirs) {
+  let max = 0;
+  for (const dir of dirs) {
+    let entries;
+    try {
+      entries = await fs5.readdir(dir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const entry of entries) {
+      if (!entry.isFile() || !(entry.name.startsWith("local_") || entry.name.startsWith("deleted_"))) continue;
+      try {
+        const st2 = await fs5.stat(path2.join(dir, entry.name));
+        if (st2.mtimeMs > max) max = st2.mtimeMs;
+      } catch {
+      }
+    }
+    try {
+      const st2 = await fs5.stat(dir);
+      if (st2.mtimeMs > max) max = st2.mtimeMs;
+    } catch {
+    }
+  }
+  return max;
+}
+async function desktopStoreDirs({ env = process.env, all = false } = {}) {
+  const apps = [];
+  for (const root of appDataRoots(env)) {
+    let names = [];
+    if (env.CLAUDE_DESKTOP_DIR) names = [root];
+    else {
+      try {
+        names = (await fs5.readdir(root, { withFileTypes: true })).filter((e) => e.isDirectory() && /^claude/i.test(e.name)).map((e) => path2.join(root, e.name));
+      } catch {
+        continue;
+      }
+    }
+    for (const appDir of names) {
+      const dirs = await storeDirsForApp(appDir);
+      if (dirs.length) apps.push({ appDir, dirs, recency: await storeRecency(dirs) });
+    }
+  }
+  if (!apps.length) return [];
+  if (env.CLAUDE_DESKTOP_DIR || all) return [...new Set(apps.flatMap((app) => app.dirs))].sort();
+  apps.sort((a, b) => b.recency - a.recency || (/-3p$/.test(b.appDir) ? 1 : 0) - (/-3p$/.test(a.appDir) ? 1 : 0));
+  return apps[0].dirs;
+}
+async function listDesktopSessions({ env = process.env } = {}) {
+  const out = [];
+  for (const dir of await desktopStoreDirs({ env })) {
+    let files;
+    try {
+      files = await fs5.readdir(dir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const entry of files) {
+      if (!entry.isFile() || !entry.name.startsWith("local_") || !entry.name.endsWith(".json")) continue;
+      const file = path2.join(dir, entry.name);
+      let record;
+      try {
+        record = JSON.parse(await fs5.readFile(file, "utf8"));
+      } catch {
+        continue;
+      }
+      if (!record || record.recordKind !== "ccd" || typeof record.cliSessionId !== "string") continue;
+      out.push({ ...record, storeDir: dir, storeFile: file });
+    }
+  }
+  return out;
+}
+async function registerDesktopSession({ sessionId, cwd, title, permissionMode, model }, { env = process.env, now = Date.now() } = {}) {
+  if (typeof sessionId !== "string" || !sessionId) return { registered: false, reason: "\u7F3A\u5C11 session id" };
+  if (typeof cwd !== "string" || !path2.isAbsolute(cwd)) return { registered: false, reason: "cwd \u5FC5\u987B\u662F\u7EDD\u5BF9\u8DEF\u5F84" };
+  const dirs = await desktopStoreDirs({ env });
+  if (!dirs.length) return { registered: false, reason: "\u672A\u627E\u5230 Claude Code \u684C\u9762\u7AEF\u7684\u4F1A\u8BDD\u76EE\u5F55" };
+  let realCwd = cwd;
+  try {
+    realCwd = await fs5.realpath(cwd);
+  } catch {
+  }
+  const label = typeof title === "string" && title.trim() ? title.trim().slice(0, 120) : "\u65B0\u4F1A\u8BDD";
+  const record = {
+    recordKind: "ccd",
+    sessionId: "local_" + sessionId,
+    cliSessionId: sessionId,
+    cwd,
+    originCwd: cwd,
+    gitAnchorsFolderRealpath: realCwd,
+    folderPlace: { cwd, realPath: realCwd },
+    title: label,
+    titleSetAtMs: now,
+    createdAt: now,
+    lastActivityAt: now,
+    lastFocusedAt: now,
+    lastTurnEdgeAt: now,
+    indexedAt: now,
+    isArchived: false,
+    permissionMode: permissionMode || "default",
+    completedTurns: 0,
+    sessionPermissionUpdates: [],
+    alwaysAllowedReasons: [],
+    appSpokeLast: false,
+    steeredByRemoteClient: false,
+    lastSpawnRootDetected: false,
+    interruptedAwaitingPerson: null,
+    usedBeforeMcpScan: false,
+    adoptedFromOtherSurface: true,
+    fromCliTranscript: true
+  };
+  if (model) record.model = String(model);
+  const files = [];
+  let already = 0, skippedTombstone = 0;
+  for (const dir of dirs) {
+    const file = path2.join(dir, "local_" + sessionId + ".json");
+    if (await isDirectory(file)) continue;
+    try {
+      await fs5.access(file);
+      already += 1;
+      continue;
+    } catch {
+    }
+    try {
+      await fs5.access(path2.join(dir, "deleted_" + sessionId));
+      skippedTombstone += 1;
+      continue;
+    } catch {
+    }
+    const tmp = file + ".tmp";
+    try {
+      await fs5.writeFile(tmp, JSON.stringify(record, null, 1), { mode: 384 });
+      await fs5.rename(tmp, file);
+      files.push(file);
+    } catch {
+      try {
+        await fs5.unlink(tmp);
+      } catch {
+      }
+    }
+  }
+  return { registered: files.length > 0, already, skippedTombstone, files };
+}
+async function updateDesktopSession(sessionId, patch, { env = process.env, now = Date.now() } = {}) {
+  if (typeof sessionId !== "string" || !sessionId) return { updated: 0 };
+  const allowed = ["title", "titleSetAtMs", "isArchived", "archiveSetAtMs"];
+  let updated = 0;
+  const effective = { ...patch };
+  if (Object.prototype.hasOwnProperty.call(patch, "title") && !Object.prototype.hasOwnProperty.call(patch, "titleSetAtMs")) effective.titleSetAtMs = now;
+  if (Object.prototype.hasOwnProperty.call(patch, "isArchived") && !Object.prototype.hasOwnProperty.call(patch, "archiveSetAtMs")) effective.archiveSetAtMs = now;
+  for (const record of await listDesktopSessions({ env })) {
+    if (record.cliSessionId !== sessionId || !record.storeFile) continue;
+    const next = { ...record };
+    for (const key of allowed) {
+      if (Object.prototype.hasOwnProperty.call(effective, key)) {
+        if (key === "titleSetAtMs" || key === "archiveSetAtMs") next[key] = effective[key] ?? now;
+        else next[key] = effective[key];
+      }
+    }
+    delete next.storeDir;
+    delete next.storeFile;
+    try {
+      const tmp = record.storeFile + ".tmp";
+      await fs5.writeFile(tmp, JSON.stringify(next, null, 1), { mode: 384 });
+      await fs5.rename(tmp, record.storeFile);
+      updated += 1;
+    } catch {
+    }
+  }
+  return { updated };
+}
+async function tombstoneDesktopSessions(sessionId, { env = process.env, now = Date.now() } = {}) {
+  if (typeof sessionId !== "string" || !sessionId) return { removed: 0 };
+  let removed = 0;
+  const tombstoned = [];
+  for (const dir of await desktopStoreDirs({ env })) {
+    const local = path2.join(dir, "local_" + sessionId + ".json");
+    try {
+      await fs5.access(local);
+    } catch {
+      continue;
+    }
+    const tomb = path2.join(dir, "deleted_" + sessionId);
+    try {
+      await fs5.access(tomb);
+    } catch {
+      try {
+        await fs5.writeFile(tomb, String(now), { mode: 384 });
+      } catch {
+        continue;
+      }
+    }
+    try {
+      await fs5.unlink(local);
+      removed += 1;
+      tombstoned.push(tomb);
+    } catch {
+    }
+  }
+  return { removed, tombstoned };
+}
+
 // packages/claude-session-manager/helper/admin-daemon.js
 var ROOT = fileURLToPath(new URL("../", import.meta.url));
-var DIR = path2.dirname(defaultLedgerPath(process.env));
-var SOCK = path2.join(DIR, "claude-admin.sock");
-var BG_STATE_FILE = path2.join(DIR, "claude-background-sessions.json");
+var DIR = path3.dirname(defaultLedgerPath(process.env));
+var SOCK = path3.join(DIR, "claude-admin.sock");
+var BG_STATE_FILE = path3.join(DIR, "claude-background-sessions.json");
 var bgKnown = /* @__PURE__ */ new Set();
 var MODES = /* @__PURE__ */ new Set(["default", "acceptEdits", "bypassPermissions", "plan", "dontAsk", "auto"]);
 var EFFORTS = /* @__PURE__ */ new Set(["low", "medium", "high", "xhigh", "max"]);
@@ -37104,7 +37344,7 @@ async function rememberBackground(sid) {
   if (bgKnown.has(sid)) return;
   bgKnown.add(sid);
   try {
-    await fs5.writeFile(BG_STATE_FILE, JSON.stringify([...bgKnown]), { mode: 384 });
+    await fs6.writeFile(BG_STATE_FILE, JSON.stringify([...bgKnown]), { mode: 384 });
   } catch {
   }
 }
@@ -37136,7 +37376,7 @@ function describeHeld(st2) {
     title: st2.title || "",
     cwd: st2.cwd || "",
     runtime: "claude",
-    workspace: st2.cwd ? path2.basename(st2.cwd) : "",
+    workspace: st2.cwd ? path3.basename(st2.cwd) : "",
     workspacePath: st2.cwd || "",
     live: !(st2.via === "bg" && st2.stopped),
     running: Boolean(st2.busy),
@@ -37155,6 +37395,10 @@ async function renameTitle(a) {
   }
   const st2 = held.get(sid);
   if (st2) st2.title = title;
+  try {
+    await updateDesktopSession(sid, { title });
+  } catch {
+  }
   listCache = null;
   return { status: "completed", to: keyOf(sid), title };
 }
@@ -37191,7 +37435,7 @@ async function list() {
       title: (st2 && st2.initSeen ? st2.title : "") || titleOf(info),
       cwd,
       runtime: "claude",
-      workspace: cwd ? path2.basename(cwd) : "",
+      workspace: cwd ? path3.basename(cwd) : "",
       workspacePath: cwd,
       live: live.has(sid),
       running: Boolean(st2?.busy),
@@ -37209,10 +37453,10 @@ async function list() {
   return { status: "completed", sessions: out };
 }
 async function acceptClaudeWorkspaceTrust(cwd) {
-  const file = path2.join(os3.homedir(), ".claude.json");
+  const file = path3.join(os4.homedir(), ".claude.json");
   let raw = "{}";
   try {
-    raw = await fs5.readFile(file, "utf8");
+    raw = await fs6.readFile(file, "utf8");
   } catch (error) {
     if (error?.code !== "ENOENT") throw new AdminError("TRUST_FAILED", "\u65E0\u6CD5\u8BFB\u53D6 Claude \u914D\u7F6E " + file + "\uFF1A" + String(error?.message || error).slice(0, 200));
   }
@@ -37229,16 +37473,16 @@ async function acceptClaudeWorkspaceTrust(cwd) {
   data.projects[cwd] = { ...prior, hasTrustDialogAccepted: true };
   let mode = 384;
   try {
-    mode = (await fs5.stat(file)).mode & 511;
+    mode = (await fs6.stat(file)).mode & 511;
   } catch {
   }
   const tmp = file + ".session-manager-" + process.pid + ".tmp";
   try {
-    await fs5.writeFile(tmp, JSON.stringify(data, null, 2) + "\n", { mode });
-    await fs5.rename(tmp, file);
+    await fs6.writeFile(tmp, JSON.stringify(data, null, 2) + "\n", { mode });
+    await fs6.rename(tmp, file);
   } catch (error) {
     try {
-      await fs5.unlink(tmp);
+      await fs6.unlink(tmp);
     } catch {
     }
     throw new AdminError("TRUST_FAILED", "\u65E0\u6CD5\u5199\u5165 Claude \u5DE5\u4F5C\u533A\u4FE1\u4EFB\uFF1A" + String(error?.message || error).slice(0, 200));
@@ -37246,15 +37490,15 @@ async function acceptClaudeWorkspaceTrust(cwd) {
   return true;
 }
 async function create(a) {
-  if (!a.cwd || typeof a.cwd !== "string" || !path2.isAbsolute(a.cwd)) throw new AdminError("INVALID_CWD", "create \u7684 cwd \u5FC5\u987B\u662F\u7EDD\u5BF9\u8DEF\u5F84\u3002");
+  if (!a.cwd || typeof a.cwd !== "string" || !path3.isAbsolute(a.cwd)) throw new AdminError("INVALID_CWD", "create \u7684 cwd \u5FC5\u987B\u662F\u7EDD\u5BF9\u8DEF\u5F84\u3002");
   let stCwd;
   try {
-    stCwd = await fs5.stat(a.cwd);
+    stCwd = await fs6.stat(a.cwd);
   } catch {
   }
   if (!stCwd) {
     try {
-      await fs5.mkdir(a.cwd, { recursive: true });
+      await fs6.mkdir(a.cwd, { recursive: true });
     } catch (error) {
       throw new AdminError("INVALID_CWD", "\u65E0\u6CD5\u521B\u5EFA\u76EE\u5F55 " + a.cwd + "\uFF1A" + String(error?.message || error).slice(0, 200));
     }
@@ -37264,7 +37508,7 @@ async function create(a) {
   if (a.effort && !EFFORTS.has(a.effort)) throw new AdminError("INVALID_EFFORT", "Claude effort \u4E0D\u652F\u6301\uFF1A" + a.effort + "\u3002\u53EF\u9009\uFF1A" + [...EFFORTS].join(", "));
   const requested = {};
   for (const k3 of ["title", "model", "effort", "permissionMode"]) if (a[k3] !== void 0) requested[k3] = a[k3];
-  const trustedCwd = await fs5.realpath(a.cwd).catch(() => a.cwd);
+  const trustedCwd = await fs6.realpath(a.cwd).catch(() => a.cwd);
   await acceptClaudeWorkspaceTrust(trustedCwd);
   const title = a.title ? String(a.title).trim().slice(0, 120) : "";
   let started;
@@ -37304,12 +37548,19 @@ async function create(a) {
   const actual = { runtime: "claude", cwd: trustedCwd, title: title || null, permission: a.permissionMode || null, observed: false, entrypoint: "cli" };
   if (a.model) actual.model = String(a.model);
   if (a.effort) actual.reasoning_effort = a.effort;
+  let desktop = null;
+  try {
+    desktop = await registerDesktopSession({ sessionId: sid, cwd: trustedCwd, title, permissionMode: a.permissionMode, model: a.model ? String(a.model) : void 0 });
+  } catch (error) {
+    desktop = { registered: false, error: String(error?.message || error).slice(0, 200) };
+  }
   return {
     status: "completed",
     session: describeHeld(st2),
     requested,
     actual,
-    init: null
+    init: null,
+    desktop
   };
 }
 async function pump(st2, q) {
@@ -37553,6 +37804,10 @@ async function archive(a, undo) {
   if (undo) {
     if (!info.archived) return { status: "completed", to: keyOf(sid), archived: false, note: "\u76EE\u6807\u672C\u6765\u6CA1\u6709\u5F52\u6863\u3002" };
     await Ibt(sid, info.cwd ? { dir: info.cwd } : void 0);
+    try {
+      await updateDesktopSession(sid, { isArchived: false });
+    } catch {
+    }
     listCache = null;
     return { status: "completed", to: keyOf(sid), archived: false };
   }
@@ -37575,6 +37830,10 @@ async function archive(a, undo) {
     throw new AdminError("ARCHIVE_FAILED", "Claude \u5B98\u65B9 archiveSession \u5931\u8D25\uFF1A" + String(e?.message || e));
   }
   if (st2) st2.archived = true;
+  try {
+    await updateDesktopSession(sid, { isArchived: true });
+  } catch {
+  }
   listCache = null;
   return { status: "completed", to: keyOf(sid), archived: true, note: "\u5DF2\u7528 Claude \u5B98\u65B9 archiveSession \u5F52\u6863\uFF1B\u8BB0\u5F55\u4FDD\u7559\uFF0C\u53EF unarchive\u3002" };
 }
@@ -37639,7 +37898,7 @@ async function removeClaudeSession(a) {
   held.delete(sid);
   if (bgKnown.delete(sid)) {
     try {
-      await fs5.writeFile(BG_STATE_FILE, JSON.stringify([...bgKnown]), { mode: 384 });
+      await fs6.writeFile(BG_STATE_FILE, JSON.stringify([...bgKnown]), { mode: 384 });
     } catch {
     }
   }
@@ -37654,7 +37913,13 @@ async function removeClaudeSession(a) {
   } catch {
   }
   if (remains) return { status: "failed", to: keyOf(sid), deleted: false, reason: "deleteSession \u5DF2\u8C03\u7528\uFF0C\u4F46 listSessions \u4ECD\u80FD\u67E5\u5230\u8BE5\u4F1A\u8BDD\u3002" };
-  return { status: "completed", to: keyOf(sid), deleted: true, note: "\u5DF2\u6C38\u4E45\u5220\u9664\u8BE5 Claude \u4F1A\u8BDD\uFF08\u4E0D\u53EF\u6062\u590D\uFF09\u3002" };
+  let desktopCleanup = null;
+  try {
+    desktopCleanup = await tombstoneDesktopSessions(sid);
+  } catch (error) {
+    desktopCleanup = { removed: 0, error: String(error?.message || error).slice(0, 200) };
+  }
+  return { status: "completed", to: keyOf(sid), deleted: true, note: "\u5DF2\u6C38\u4E45\u5220\u9664\u8BE5 Claude \u4F1A\u8BDD\uFF08\u4E0D\u53EF\u6062\u590D\uFF09\u3002", ...desktopCleanup?.removed ? { desktop_records_removed: desktopCleanup.removed } : {}, ...desktopCleanup?.error ? { desktop_cleanup_error: desktopCleanup.error } : {} };
 }
 async function handle(method, args) {
   if (method === "admin.list") return list();
@@ -37668,9 +37933,9 @@ async function handle(method, args) {
   if (method === "admin.delete") return removeClaudeSession(args);
   throw new AdminError("UNKNOWN_METHOD", "unknown admin method: " + method);
 }
-await fs5.mkdir(DIR, { recursive: true, mode: 448 });
+await fs6.mkdir(DIR, { recursive: true, mode: 448 });
 try {
-  const stored = JSON.parse(await fs5.readFile(BG_STATE_FILE, "utf8"));
+  const stored = JSON.parse(await fs6.readFile(BG_STATE_FILE, "utf8"));
   if (Array.isArray(stored)) {
     for (const id2 of stored) if (typeof id2 === "string") bgKnown.add(id2);
   }
@@ -37707,7 +37972,7 @@ server.on("error", async (err) => {
   process.exit(1);
 });
 server.listen(SOCK, () => {
-  void fs5.chmod(SOCK, 384).catch(() => {
+  void fs6.chmod(SOCK, 384).catch(() => {
   });
 });
 async function shutdown() {
@@ -37718,7 +37983,7 @@ async function shutdown() {
     }
   }
   try {
-    await fs5.unlink(SOCK);
+    await fs6.unlink(SOCK);
   } catch {
   }
   process.exit(0);
