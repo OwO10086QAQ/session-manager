@@ -11,6 +11,9 @@ export const inject = ['sessionManagerWechatLink', 'webServer']
 
 const QR_TTL_MS = 5 * 60 * 1000
 const MAX_SEEN = 200
+const MAX_RECENT_OUTBOUND = 100
+const RECENT_OUTBOUND_TTL_MS = 30 * 24 * 60 * 60 * 1000
+const QUOTE_MATCH_TOLERANCE_MS = 15000
 const MAX_WECHAT_FILE_BYTES = 100 * 1024 * 1024
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
 
@@ -76,7 +79,7 @@ export function apply(ctx) {
   let login = null
   let monitor = null
   let monitorIssue = ''
-  let store = { getUpdatesBuf: '', contextTokens: {}, seenMessageIds: [] }
+  let store = { getUpdatesBuf: '', contextTokens: {}, seenMessageIds: [], recentOutbound: [] }
   let disposed = false
 
   // ---- 调试通道：用文件收件箱/出站日志模拟"用户在微信发消息" ----
@@ -217,7 +220,7 @@ export function apply(ctx) {
     if (account && (!account.token || !account.ownerUserId || !account.baseUrl)) account = null
     try {
       const saved = await readJson(stateFile)
-      if (saved && typeof saved === 'object') store = { getUpdatesBuf: typeof saved.getUpdatesBuf === 'string' ? saved.getUpdatesBuf : '', contextTokens: saved.contextTokens && typeof saved.contextTokens === 'object' ? saved.contextTokens : {}, seenMessageIds: Array.isArray(saved.seenMessageIds) ? saved.seenMessageIds.filter(x => typeof x === 'string').slice(-MAX_SEEN) : [] }
+      if (saved && typeof saved === 'object') store = { getUpdatesBuf: typeof saved.getUpdatesBuf === 'string' ? saved.getUpdatesBuf : '', contextTokens: saved.contextTokens && typeof saved.contextTokens === 'object' ? saved.contextTokens : {}, seenMessageIds: Array.isArray(saved.seenMessageIds) ? saved.seenMessageIds.filter(x => typeof x === 'string').slice(-MAX_SEEN) : [], recentOutbound: Array.isArray(saved.recentOutbound) ? saved.recentOutbound.filter(e => e && typeof e === 'object' && typeof e.text === 'string' && Number.isFinite(e.sentAt)).slice(-MAX_RECENT_OUTBOUND) : [] }
     } catch (error) { logWarn('微信插件：读取消息游标失败', error) }
     if (account) {
       mode = 'connected'
@@ -252,6 +255,41 @@ export function apply(ctx) {
     }
   }
 
+  function normalizeMessageId(v) {
+    if (v === undefined || v === null) return null
+    const s = String(v).trim()
+    if (!s) return null
+    const n = Number(s)
+    return Number.isFinite(n) ? String(n) : s
+  }
+  function rememberRecentOutbound(toUserId, text, sentAt, completedAt, sent) {
+    try {
+      if (!toUserId || !text) return
+      const ids = []
+      if (sent && typeof sent === 'object') {
+        for (const v of [sent.message_id, ...(Array.isArray(sent.providerMessageIds) ? sent.providerMessageIds : [])]) {
+          const n = normalizeMessageId(v); if (n && !ids.includes(n)) ids.push(n)
+        }
+      }
+      store.recentOutbound.push({ toUserId, text: String(text).slice(0, 4000), sentAt, completedAt: Math.max(sentAt, completedAt), messageIds: ids })
+      if (store.recentOutbound.length > MAX_RECENT_OUTBOUND) store.recentOutbound = store.recentOutbound.slice(-MAX_RECENT_OUTBOUND)
+    } catch {}
+  }
+  function recentOutboundTextFor(toUserId, ref) {
+    const now = Date.now()
+    const list = (store.recentOutbound || []).filter(e => e && e.toUserId === toUserId && Number(e.completedAt) >= now - RECENT_OUTBOUND_TTL_MS)
+    const qid = normalizeMessageId(ref?.messageId)
+    if (qid) {
+      const exact = list.filter(e => (e.messageIds || []).includes(qid))
+      if (exact.length === 1) return exact[0].text
+      if (exact.length > 1) return null
+    }
+    const qt = ref?.messageId ? weixinMessageTimestampMs(ref.messageId) : null
+    if (!Number.isFinite(qt)) return null
+    const candidates = list.filter(e => qt >= Number(e.sentAt) - QUOTE_MATCH_TOLERANCE_MS && qt <= Number(e.completedAt) + QUOTE_MATCH_TOLERANCE_MS)
+    return candidates.length === 1 ? candidates[0].text : null
+  }
+
   async function sendWechat(toUserId, text, message) {
     if (message?.__debugToken) {
       await appendDebugOutbox({ id: message.__debugToken, kind: 'reply', text: String(text ?? '') })
@@ -260,7 +298,9 @@ export function apply(ctx) {
     if (!account || !toUserId) return
     const contextToken = message?.context_token || store.contextTokens[toUserId] || undefined
     for (const part of chunkText(text)) {
-      await api.sendText({ baseUrl: account.baseUrl, token: account.token, toUserId, text: part, contextToken, runId: message?.run_id, signal: undefined })
+      const sentAt = Date.now()
+      const sent = await api.sendText({ baseUrl: account.baseUrl, token: account.token, toUserId, text: part, contextToken, runId: message?.run_id, signal: undefined })
+      rememberRecentOutbound(toUserId, part, sentAt, Date.now(), sent)
       await sleep(200)
     }
   }
@@ -529,6 +569,12 @@ export function apply(ctx) {
     try { text = String(extractWeixinText(message) ?? '').trim() } catch {}
     let quoted = null
     try { quoted = extractWeixinReplyReference(message) } catch {}
+    if (quoted && !quoted.content && !(quoted.attachments || []).length) {
+      try {
+        const recovered = recentOutboundTextFor(sender, quoted)
+        if (recovered) quoted.content = recovered
+      } catch {}
+    }
     const staged = await stageWechatAttachments(message)
     tr.stageDoneAt = Date.now()
     if (!text && !staged.entries.length && !quoted) {
@@ -666,7 +712,7 @@ export function apply(ctx) {
     stopMonitor(); cancelLogin()
     resetTyping()
     account = null
-    store = { getUpdatesBuf: '', contextTokens: {}, seenMessageIds: [] }
+    store = { getUpdatesBuf: '', contextTokens: {}, seenMessageIds: [], recentOutbound: [] }
     try { await fs.rm(accountFile, { force: true }) } catch {}
     try { await saveStore() } catch {}
     try { await linkService.disconnect() } catch (error) { logWarn('微信插件：断开 link 失败', error) }
