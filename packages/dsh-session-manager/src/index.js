@@ -270,26 +270,38 @@ export function apply(ctx) {
   let claudeRowsAt = 0
   let claudeWarningAt = 0
 
-  async function claudeAdminRows(force = false) {
-    if (process.env.DSH_SESSION_MANAGER_DISABLE_CLAUDE === '1') return []
-    const now = Date.now()
-    if (!force && now - claudeRowsAt < 1500) return claudeRowsCache
+  let claudeRowsRefreshing = false
+  async function refreshClaudeRows() {
     try {
       const result = await callClaudeHelper('admin.list', {})
       claudeRowsCache = Array.isArray(result?.sessions) ? result.sessions : []
-      claudeRowsAt = now
-      return claudeRowsCache
+      claudeRowsAt = Date.now()
     } catch (error) {
+      const now = Date.now()
       if (now - claudeWarningAt > 30000) {
         logWarn('session-manager: 读取 Claude 会话列表失败，继续使用已知记录', error)
         claudeWarningAt = now
       }
+      claudeRowsAt = now
+    }
+  }
+  async function claudeAdminRows(force = false) {
+    if (process.env.DSH_SESSION_MANAGER_DISABLE_CLAUDE === '1') return []
+    const now = Date.now()
+    if (!force && now - claudeRowsAt < 1500) return claudeRowsCache
+    if (!force && claudeRowsAt > 0) {
+      if (!claudeRowsRefreshing) {
+        claudeRowsRefreshing = true
+        void refreshClaudeRows().finally(() => { claudeRowsRefreshing = false })
+      }
       return claudeRowsCache
     }
+    await refreshClaudeRows()
+    return claudeRowsCache
   }
 
   const titleCache = new Map()
-  const TITLE_CACHE_TTL_MS = 15000
+  const TITLE_CACHE_TTL_MS = 60 * 60 * 1000
 
   async function titleOf(rawId) {
     const cached = titleCache.get(rawId)
@@ -792,6 +804,12 @@ export function apply(ctx) {
     if (disposed) return
     const sid = String(session.id)
     const key = sessionKey(sid)
+    if (event.type === 'session/title') {
+      const title = typeof event.data?.title === 'string' ? event.data.title : ''
+      if (title) titleCache.set(sid, { title, at: Date.now() })
+      else titleCache.delete(sid)
+      pendingMarkTargets.add(key)
+    }
     if (event.type === 'turn/start') {
       currentTurns.set(sid, event.data?.turn)
       return
@@ -1070,7 +1088,7 @@ export function apply(ctx) {
           }
           lastLevels = new Map(levels)
         }
-        if (Date.now() - marksCheckedAt > 15000) { marksCheckedAt = Date.now(); marksFullQueued = true }
+        if (Date.now() - marksCheckedAt > 60000) { marksCheckedAt = Date.now(); marksFullQueued = true }
         if (pendingMarkTargets.size > 0 || marksFullQueued) void drainAccessMarks()
       } while (syncQueued && !disposed)
     })().catch(error => logWarn('session-manager: 同步工具可见性失败', error)).finally(() => { syncPromise = null })

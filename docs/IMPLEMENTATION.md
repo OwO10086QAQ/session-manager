@@ -291,3 +291,11 @@
 - **修复**：新增 `wechatDeliveryRecord(link)`：DSH 用 `link.target` + `ctx.agents.get(rawId)` + `workspaceRegistry.archivedSessionIds` 构单条 record（title 用 link.target，不 readTitle）；Claude 用 `readPresence('claude')` + `claudeAdminRows()` 找单条；查不到才回退 `mainRecordById`。不改归档/重建逻辑。Node 73 / Claude 15 全过；新增「已有 target 的投递不调用 sessionQuery.listSessions」回归测试。**未真机**：Claude 目标投递延迟（代码同路）；DSH 已真机。
 - **顺手度**：`session_manage list` 每会话加 `last_activity_text`（本地 MM-DD HH:mm），当前目标带 `current_wechat_target:true`，顶层带 `wechat_target_id`；`status` 的 `to` 可省略（默认当前微信目标）；描述强调 to 可直接给唯一标题/子串、不必先 list，switch 返回的 `session`/`link_target` 即确认（无需读 ledger）。新增测试；真机 status 无 to 返回 M 会话 + 可读时间（冷后 195ms）。
 - **仍未做**：`getMainRecords` 还被 15s access-mark 定时循环和 list/status/search 使用，会全量重扫（titleCache TTL 15s 与周期同频）；后续可继续优化。打字、延迟日志本身只写 debug 目录，不阻塞。
+
+## 2026-12-27 深夜：消除 getMainRecords 全量扫（第二轮）
+
+- **新分段数据**（临时计时，已移除）：`getMainRecords` 冷 4869ms = titlesMs 4239（55 个 DSH 会话 readTitle）+ listSessions 5ms + rest 625ms；暖后 787ms = titles 0 + listSessions 232 + rest 555。rest 是 `claudeAdminRows` → `admin.list`（warm 129–145ms，冷 1390ms）。
+- **titleCache**：`session/title` 事件现在直接更新缓存（有 title set，无再 delete）并 `pendingMarkTargets.add(key)`；TTL 15s→1h；access-mark 全量扫 15s→60s（title 事件和 level 变更走 targeted pending）。用户改名立即触发标记同步、不再等全量读。新测试：事件后 list 立即看新标题、readTitle 不再读。
+- **Claude rows SWR**：`claudeAdminRows(force=false)` 缓存过期且已有旧行时，立即返回旧 cache 并后台 refresh；冷启动（`claudeRowsAt=0`）与 `force=true` 仍阻塞刷新。`claudeRowsAt` 改为完成后时间；失败继续用旧并 30s 限频告警。
+- **真机**：重载后等 20s 的 `session_manage list` 19ms（此前 3359ms），随后 7ms；计时日志 titlesMs=0、claudeRows 后台 129ms。**残留**：重载后第一次填 titleCache 仍要 ~4s（后台冷启动）；可以后续预热。此轮未重测消息投递（上一轮已 499ms）和 Claude 真机。
+- 测试：Node 74（+session/title cache 回归），Claude 15。

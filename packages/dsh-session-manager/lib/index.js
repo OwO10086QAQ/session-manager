@@ -1386,25 +1386,39 @@ function apply(ctx) {
   let claudeRowsCache = [];
   let claudeRowsAt = 0;
   let claudeWarningAt = 0;
-  async function claudeAdminRows(force = false) {
-    if (process.env.DSH_SESSION_MANAGER_DISABLE_CLAUDE === "1") return [];
-    const now = Date.now();
-    if (!force && now - claudeRowsAt < 1500) return claudeRowsCache;
+  let claudeRowsRefreshing = false;
+  async function refreshClaudeRows() {
     try {
       const result = await callClaudeHelper("admin.list", {});
       claudeRowsCache = Array.isArray(result?.sessions) ? result.sessions : [];
-      claudeRowsAt = now;
-      return claudeRowsCache;
+      claudeRowsAt = Date.now();
     } catch (error) {
+      const now = Date.now();
       if (now - claudeWarningAt > 3e4) {
         logWarn("session-manager: \u8BFB\u53D6 Claude \u4F1A\u8BDD\u5217\u8868\u5931\u8D25\uFF0C\u7EE7\u7EED\u4F7F\u7528\u5DF2\u77E5\u8BB0\u5F55", error);
         claudeWarningAt = now;
       }
-      return claudeRowsCache;
+      claudeRowsAt = now;
     }
   }
+  async function claudeAdminRows(force = false) {
+    if (process.env.DSH_SESSION_MANAGER_DISABLE_CLAUDE === "1") return [];
+    const now = Date.now();
+    if (!force && now - claudeRowsAt < 1500) return claudeRowsCache;
+    if (!force && claudeRowsAt > 0) {
+      if (!claudeRowsRefreshing) {
+        claudeRowsRefreshing = true;
+        void refreshClaudeRows().finally(() => {
+          claudeRowsRefreshing = false;
+        });
+      }
+      return claudeRowsCache;
+    }
+    await refreshClaudeRows();
+    return claudeRowsCache;
+  }
   const titleCache = /* @__PURE__ */ new Map();
-  const TITLE_CACHE_TTL_MS = 15e3;
+  const TITLE_CACHE_TTL_MS = 60 * 60 * 1e3;
   async function titleOf(rawId) {
     const cached = titleCache.get(rawId);
     if (cached && Date.now() - cached.at < TITLE_CACHE_TTL_MS) return cached.title;
@@ -1858,6 +1872,12 @@ function apply(ctx) {
     if (disposed) return;
     const sid = String(session.id);
     const key = sessionKey(sid);
+    if (event.type === "session/title") {
+      const title = typeof event.data?.title === "string" ? event.data.title : "";
+      if (title) titleCache.set(sid, { title, at: Date.now() });
+      else titleCache.delete(sid);
+      pendingMarkTargets.add(key);
+    }
     if (event.type === "turn/start") {
       currentTurns.set(sid, event.data?.turn);
       return;
@@ -2161,7 +2181,7 @@ function apply(ctx) {
           }
           lastLevels = new Map(levels);
         }
-        if (Date.now() - marksCheckedAt > 15e3) {
+        if (Date.now() - marksCheckedAt > 6e4) {
           marksCheckedAt = Date.now();
           marksFullQueued = true;
         }

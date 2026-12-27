@@ -1276,6 +1276,26 @@ test('list/status 顺手度：可读时间、当前微信目标标记、status �
   } finally { await h.cleanup() }
 })
 
+test('session/title 事件直接更新 titleCache：list 立即看新标题且不重读 readTitle', async () => {
+  const h = await harness()
+  try {
+    await h.ledger.grantByUser('dsh:a', 'manage')
+    await until(() => !!h.tool(h.a, 'session_manage'), '管理工具')
+    const l1 = await h.invoke(h.a, 'session_manage', { action: 'list' })
+    assert.equal(l1.status, 'completed')
+    let reads = 0
+    const orig = h.sessionQuery.readTitle
+    h.sessionQuery.readTitle = async id => { reads += 1; return orig(id) }
+    h.titles.set('a', '改名后的新标题')
+    await h.fire(h.a, 'session/title', { title: '改名后的新标题' })
+    const l2 = await h.invoke(h.a, 'session_manage', { action: 'list' })
+    const got = l2.sessions.find(s => s.id === 'dsh:a')
+    assert.ok(got)
+    assert.equal(stripAccessTitleMark(got.title), '改名后的新标题')
+    assert.equal(reads, 0, 'session/title 事件应直接更新缓存，不必再次 readTitle')
+  } finally { await h.cleanup() }
+})
+
 test('session_task files：同机绝对路径只附地址（不复制），必须在；相对路径拒绝', async () => {
   const h = await harness({ waitMs: 30 })
   try {
