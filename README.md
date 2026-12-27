@@ -13,8 +13,23 @@
 | `packages/dsh-session-manager` | 可单独安装的 DSH 插件 | 标准工具、DSH 适配器、跨宿主路由；模型菜单「会话管理」、设置页已授权会话列表（解除授权） |
 | `packages/claude-session-manager` | 可单独启用的 Claude Code 插件（mods） | 同一套工具、Claude 适配器与 Agent SDK 管理进程；需在该 Claude 会话中加载 |
 | `packages/dsh-team-autonomy` | 可单独安装、与会话管理无依赖 | 给根主 Agent `team_mode`，由它看任务自行决定是否用官方 Team；不设模板、不常驻提醒 |
+| `packages/dsh-wechat-link` | 可单独安装的 DSH 插件 | 微信扫码直连：设置页「微信」扫码，微信消息直接进当前绑定会话；首条消息自动新建 DSH 未分组会话；依赖 session-manager 的 `sessionManagerWechatLink` service |
 
-DSH 与 Claude 两个插件共用 `~/.dsh/session-manager/ledger.json`（可用 `DSH_SESSION_MANAGER_LEDGER` 覆盖）。账本只存授权链和请求元数据，不存消息正文；待投递正文暂存在同目录的 `mailbox/to-<runtime>/`，在线心跳在 `presence/<runtime>/`。
+DSH、Claude 与微信直连插件共用 `~/.dsh/session-manager/ledger.json`（可用 `DSH_SESSION_MANAGER_LEDGER` 覆盖）。微信连接指针也在其中（`links.wechat`），微信账号与消息游标在新插件自己的目录。账本只存授权链和请求元数据，不存消息正文；待投递正文暂存在同目录的 `mailbox/to-<runtime>/`，在线心跳在 `presence/<runtime>/`。
+
+
+## 微信直连（2026-12-27，v1）
+
+设置 → 微信 → 扫描二维码连接。只用微信，不经过 dsh-im，也不需要先选会话。
+
+- 扫码后微信连接是空指针。**在微信里发第一条消息**时自动新建一个 DSH 未分组会话（`cwd=$DSH_HOME/im`，标题「微信会话 · 月-日 时:分」），再把这条消息投进去。
+- 连接指向的会话有「随行权」：不是第四档，只在该会话正是当前微信目标时生效；可用 `session_manage` 的 `list` / `list_workspaces` / `search` / `status` / `create` / `switch` / `delete_self`，`create` 的 `access` 只能是 none。断开或切走即消失，原静态档位不变；不给 `session_task`、grant/revoke、删别的会话、fork/归档等。
+- `switch(to)` 改微信连接指针（本轮答复仍回原聊天，下一条消息发给新目标）；`delete_self` 在本轮答复发出后删当前会话。首条连接/切换/丢失后重建会发一条确定性播报：Harness、会话名、工作区、权限（随行权 + 原静态档位）。
+- 每次微信入站先校验目标：不存在但原工作区/cwd 还在 → 同 runtime、同 cwd 自动新建；cwd 也没了 → DSH 未分组。归档目标只提示，不自动 unarchive。
+- 微信里唯一指令 `/sess [n|c|m]`：在命令层直接改当前绑定会话的静态档位，不经过模型；不带参数看当前档位，连接期间随行权一直生效。
+- 首条消息会附一句随行权能力提醒（每个目标只提醒一次）；之后每条消息都带微信来源头。
+- 微信账号/消息状态在新插件自己的 `~/.dsh/integrations/dsh-wechat-link/` 下，与 dsh-im 的配置分开。同一个微信 bot 账号不要同时在 dsh-im 和新插件在线。
+- `packages/dsh-wechat-link` 自带从 dsh-im（MIT）抽取的微信 API 与二维码渲染；`session-manager` 侧通过 `sessionManagerWechatLink` service 提供 link 状态/投递/自愈。设计见 [docs/WECHAT_LINK_DESIGN.md](docs/WECHAT_LINK_DESIGN.md)。
 
 ## 当前已支持
 
@@ -57,7 +72,7 @@ DSH「设置 → 会话管理」顶部有「管理会话创建的会话的默认
 - **搜索**：Claude 搜索结果除 title/aliases metadata 外，逐会话扫 `~/.claude/projects/*/<uuid>.jsonl` 的 user/assistant text（跳 meta/tool/thinking），带 snippet + match_time；无官方全文索引，不持久化。
 - **文件夹**：`list_workspaces` 新增 `claude_desktop_workspaces`（从桌面 local 索引进来的真实文件夹分组）、`total_claude_desktop_workspaces`、`claude_desktop_record_count`；每条 session 加 `desktop_local`，`claude_workspaces` 组加 `desktop_session_count`。旧 `claude_workspaces` 仍是全部 Claude cwd 分组，不变。
 - 真机：新建临时目录 `/private/tmp/sm-desktop-align-1798355964910` 的「桌面端对齐 E2E（新建）」→ `desktop_visible:true` → 重启 Claude 后 AX 侧栏出现该文件夹/会话；delete → local 变 `deleted_<sid>` 且 transcript 删，重启侧栏消失。手动测试 local 已清理，恢复原始 3 条/2 文件夹。
-- 测试：新增 `claude-desktop.test.js` 3 条、`claude-transcript-search.test.js` 1 条；Node 62 / Claude 13。
+- 测试：新增 `claude-desktop.test.js` 3 条、`claude-transcript-search.test.js` 1 条；当时 Node 62 / Claude 13（现在总 Node 65）。
 - 限制：均为 Claude Desktop 内部存储格式，非公开 API，升级可能变；桌面端要重启窗口才重读 local 索引；没有 local 索引时 create 仍成功但 `desktop.registered:false`。
 
 ## 授权：用户入口
@@ -86,7 +101,7 @@ node packages/dsh-session-manager/lib/access-cli.js revoke dsh:<sessionId>
 cd "/Volumes/1T/AI 空间/session-manager"
 npm install
 npm run build          # 生成 DSH 的 lib、Claude 的 hooks 和 DSH 浏览器 bundle
-npm run test:all       # Node 62 条 + Claude mods 13 条
+npm run test:all       # Node 65 条 + Claude mods 13 条
 node packages/claude-session-manager/scripts/install-short-command.js   # 给当前用户安装 `/sess` 快捷命令
 npm run test:claude    # 需要 PATH 中有支持 mods 的 claude 2.1.287+
 claude plugin validate packages/claude-session-manager
@@ -133,7 +148,7 @@ claude-sdk-resume 29e37fac-e288-48ab-8939-e25491a8e51e  # 直接恢复该 UUID
 
 ## 还没做 / 已知边界
 
-- **微信直连会话（设计草案，未实现）**：不经过 dsh-im，微信聊天直接绑定一个 DSH 或 Claude 会话，用自然语言调用 session-manager；引入只在连接期生效、跟着会话指针流动的「随行权」，连接断开/切换后原档位原样；设置页只做微信扫码，首次消息自动新建 DSH 会话。详见 [docs/WECHAT_LINK_DESIGN.md](docs/WECHAT_LINK_DESIGN.md)。
+- **微信直连 v1 边界**：只支持文字（以及微信给出文字识别结果的语音）；图片、文件会明确回「目前只支持文字消息」。只有一个 bot / owner 私聊，未做多聊天或群聊。播报的「权限」是会话管理（随行权 + 已有静态档位），还没显示运行权限 permissionMode；重建使用快照的 runtime/cwd/工作区/标题，不保存 permission/model/preset。归档目标只提示，不自动 unarchive 或新建。没有单独的 `wechat_switch` 工具，模型用 `session_manage` 的 `switch`。
 - **删除已开放**：`session_manage action=delete` 对 DSH、Claude 两宿主都实现了（见上表）。不可恢复；Claude 用官方 SDK `deleteSession`；DSH 没有官方 delete API，由插件在 `agent/created` 捕获 `AgentLoop.ownership.liveAgents` 的 dispose 闭包，delete 时 `dispose()` → `detachSession` → 删 JSONL 根下该会话目录 + projcache → 立即删 presence 并撤授权。仍在真实 agent registry 里、但没有捕获 dispose handle 的旧活 Agent 会返回 `needs_user`；若只是 raw.live/presence 残留而真实 agent 已不在 registry，list 会显示 `live:false` 且 delete 可直接清理，不必重启 DSH。
 - Claude 管理者经路由对 DSH `resume` 以及 Claude→Claude 生命周期动作目前只有自动化测试，没有与 DSH→Claude 同等的真机正面证据。Claude→DSH 的正向 resume 未做：本次 DSH 测试会话一直在当前 host 内保持活进程，无法得到无主目标。
 - **Claude 插件已支持 user-scope 安装，但不会『挂』到已经开着的旧进程**：用户级安装只对之后启动/恢复的会话生效，已有进程需退出重开或 `/reload-plugins`。未加载插件的普通会话可用 Claude 原生 `SendMessage`，但不能冒充本插件的标准会话；/sess 会警告这种「有授权、无工具」的情况。
@@ -149,8 +164,9 @@ claude-sdk-resume 29e37fac-e288-48ab-8939-e25491a8e51e  # 直接恢复该 UUID
 ## 目录
 
 - `bin/`：用户命令 `claude-sdk-resume`（只用于让 Claude 原生 `/resume` 显示 SDK 来源会话）。
-- `packages/`：核心库、三个可独立安装的插件与测试。
+- `packages/`：核心库、四个可独立安装的插件与测试。
 - `docs/IMPLEMENTATION.md`：实现、验证证据、与设计的差距。
+- `docs/WECHAT_LINK_DESIGN.md`：微信直连与「随行权」设计 / v1 边界。
 - `scripts/build.mjs`：esbuild 生成产物。
 
 许可：MIT（见 `LICENSE`）。

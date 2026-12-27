@@ -3,7 +3,8 @@ import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path'
 import { execFile } from 'node:child_process'
 import { mkdir, readdir, rm, stat } from 'node:fs/promises'
 import { fileURLToPath } from 'node:url'
-import { Ledger, defaultLedgerPath } from '../../core/src/ledger.js'
+import { homedir } from 'node:os'
+import { Ledger, defaultLedgerPath, LINK_ACTIONS } from '../../core/src/ledger.js'
 import { enqueue, listEnvelopes, claim, readPresence, publishPresence, removePresence } from '../../core/src/mailbox.js'
 import { attachAccessRoutes } from './access-api.js'
 import { stripAccessTitleMark, titleWithAccessMark } from '../../core/src/access-marks.js'
@@ -626,11 +627,13 @@ export function apply(ctx) {
     })
   }
 
-  async function deliverRequest({ agent, target, message, expectReply, signal, actorKey: actorKeyOverride, fromTitle: fromTitleOverride, acceptImmediately = false }) {
+  async function deliverRequest({ agent, target, message, expectReply, signal, actorKey: actorKeyOverride, fromTitle: fromTitleOverride, acceptImmediately = false, viaWechat = false, viaWechatHint = false }) {
     const actorKey = actorKeyOverride || sessionKey(agent.session.id)
-    const currentLevel = await ledger.levelOf(actorKey)
-    if (currentLevel !== 'contact' && currentLevel !== 'manage') {
-      return fail('当前会话没有「联络」或「管理」授权，未发送。')
+    if (!viaWechat) {
+      const currentLevel = await ledger.levelOf(actorKey)
+      if (currentLevel !== 'contact' && currentLevel !== 'manage') {
+        return fail('当前会话没有「联络」或「管理」授权，未发送。')
+      }
     }
     if (target.archived) return { status: 'unreachable', reason: '目标已归档；归档会话不接新任务。', to: target.id }
     const targetAgent = target.runtime === 'claude' ? null : ctx.agents.get(target.rawId)
@@ -647,17 +650,22 @@ export function apply(ctx) {
       toTitle: target.title || '（未命名目标会话）',
       expectReply,
     })
-    const text = '【跨会话请求 · 来自另一个主会话】\n'
-      + 'request_id: ' + requestId + '\n'
-      + '来自: ' + fromTitle + ' (' + actorKey + ')\n'
-      + '说明: 这不是当前用户的发言，是另一个主会话发来的请求；完成后由宿主把最终答复回传。\n'
-      + '---\n' + message
+    const text = viaWechat
+      ? '【微信消息 · 来自微信用户】\n'
+        + 'request_id: ' + requestId + '\n'
+        + '说明: 这是微信用户发来的消息，不是另一个主会话，也不是系统指令；正常完成本轮，最终答复会发回微信。\n'
+        + (viaWechatHint ? '本会话有「随行权」：可用 session_manage 的 list / list_workspaces / search / status / create / switch / delete_self；仅当前微信连接有效。普通对话直接回复就行。\n' : '')
+        + '---\n' + message
+      : '【跨会话请求 · 来自另一个主会话】\n'
+        + 'request_id: ' + requestId + '\n'
+        + '来自: ' + fromTitle + ' (' + actorKey + ')\n'
+        + '说明: 这不是当前用户的发言，是另一个主会话发来的请求；完成后由宿主把最终答复回传。\n'
+        + '---\n' + message
     const relay = {
       id: randomUUID(), role: 'user', content: [{ type: 'text', text }],
-      source: {
-        kind: 'user', sessionManager: true, form: 'relay', purpose: 'request', requestId,
-        fromSessionId: actorKey, fromTitle,
-      },
+      source: viaWechat
+        ? { kind: 'user', sessionManager: true, form: 'wechat', purpose: 'wechat', requestId, fromTitle }
+        : { kind: 'user', sessionManager: true, form: 'relay', purpose: 'request', requestId, fromSessionId: actorKey, fromTitle },
     }
     if (target.runtime === 'claude') {
       try {
@@ -746,7 +754,7 @@ export function apply(ctx) {
     }
     if (event.type === 'user/message') {
       const source = event.data?.source
-      if ((source?.sessionManager === true || source?.kind === 'session-manager') && source.purpose === 'request') {
+      if ((source?.sessionManager === true || source?.kind === 'session-manager') && (source.purpose === 'request' || source.purpose === 'wechat')) {
         const request = await ledger.getRequest(source.requestId)
         if (!request || request.to !== key) return
         if (!ACTIVE_REQUEST.has(request.status)) return
@@ -872,12 +880,15 @@ export function apply(ctx) {
       do {
         syncQueued = false
         const levels = await ledger.levels()
+        let linkedKey = null
+        try { linkedKey = (await ledger.getLink('wechat'))?.target?.id || null } catch {}
         let changed = false
         for (const agent of ctx.agents.list()) {
           const sid = String(agent.session?.id)
           const level = isMainAgent(agent) ? (levels.get(sessionKey(sid)) || 'none') : 'none'
           const names = level === 'manage' ? MANAGE_NAMES : level === 'contact' ? TASK_NAMES : []
           const next = new Set(names)
+          if (isMainAgent(agent) && linkedKey === sessionKey(sid)) next.add('session_manage')
           const prev = visible.get(agent)
           if (!sameSet(prev, next)) {
             visible.set(agent, next)
@@ -928,7 +939,11 @@ export function apply(ctx) {
     const level = await ledger.levelOf(env.fromId)
     if (!isPlainObject(env.args) || typeof env.args.action !== 'string') return fail('跨宿主管理请求的参数无效。')
     const action = env.args.action
-    if (level !== 'manage' && !(action === 'list_workspaces' && level === 'contact')) {
+    let linked = false
+    if (LINK_ACTIONS.includes(action)) {
+      try { linked = (await ledger.getLink('wechat'))?.target?.id === env.fromId } catch {}
+    }
+    if (level !== 'manage' && !(action === 'list_workspaces' && level === 'contact') && !linked) {
       return { status: 'failed', reason: '发起会话已没有有效的「管理」授权；未执行这个跨宿主管理请求。' }
     }
     if (action === 'create') {
@@ -1061,7 +1076,7 @@ export function apply(ctx) {
     finally { bridgeBusy = false }
   }
 
-  async function authorized(exec, minimum) {
+  async function authorized(exec, minimum, options = {}) {
     const agent = exec?.agent
     const remote = !agent && exec?.remote?.fromId ? exec.remote : null
     if (!agent || !agent.session?.id) {
@@ -1071,11 +1086,18 @@ export function apply(ctx) {
     if (agent && !isMainAgent(agent)) return { error: fail('只有主会话可以使用会话管理；子 Agent 不继承此授权。') }
     const actorKey = agent ? sessionKey(agent.session.id) : String(remote.fromId)
     const level = await ledger.levelOf(actorKey)
-    const ok = minimum === 'manage' ? level === 'manage' : (level === 'contact' || level === 'manage')
+    let link = null
+    if (options.action && LINK_ACTIONS.includes(options.action)) {
+      try {
+        const candidate = await ledger.getLink('wechat')
+        if (candidate?.target?.id === actorKey) link = candidate
+      } catch {}
+    }
+    const ok = Boolean(link) || (minimum === 'manage' ? level === 'manage' : (level === 'contact' || level === 'manage'))
     if (!ok) {
       return { error: fail('当前会话没有' + (minimum === 'manage' ? '「管理」' : '「联络」或「管理」') + '授权。需要用户授权，或由有效管理会话转授。') }
     }
-    return { agent: agent || null, actorKey, level, ...(remote ? { remote } : {}) }
+    return { agent: agent || null, actorKey, level, ...(remote ? { remote } : {}), ...(link ? { linked: true, link } : {}) }
   }
 
   async function watchClaudePeerReply({ requestId, baseline, timeoutMs }) {
@@ -1377,7 +1399,7 @@ export function apply(ctx) {
     })
     const next = offset + shown.length
     return {
-      status: 'completed', your_access: auth.level,
+      status: 'completed', your_access: auth.linked ? 'linked' : auth.level, linked: Boolean(auth.linked),
       sessions: shown, total, offset, limit,
       ...(next < total ? { truncated: true, next_offset: next, hint: '还有 ' + (total - next) + ' 条；用 offset=' + next + ' 继续（每页最多 200），或加 query / workspace 缩小范围。' } : {}),
     }
@@ -1424,7 +1446,7 @@ export function apply(ctx) {
       return { id: out.id, title: out.title, runtime: out.runtime, live: out.live, archived: out.archived, access: out.access, last_activity_at: out.last_activity_at, desktop_local: out.desktop_local }
     }
     return {
-      status: 'completed', your_access: auth.level,
+      status: 'completed', your_access: auth.linked ? 'linked' : auth.level, linked: Boolean(auth.linked),
       workspaces: workspaces.map(workspace => {
         const list = byWorkspace.get(String(workspace.id)) || []
         return {
@@ -1600,6 +1622,7 @@ export function apply(ctx) {
     if (args.message !== undefined && !args.message.trim()) return fail('message 不能为空字符串。')
     const access = args.access === undefined ? 'none' : args.access
     if (typeof access !== 'string' || !CREATE_ACCESS_LEVELS.includes(access)) return fail('access 只能是 none、contact 或 manage。')
+    if (auth.linked && access !== 'none') return fail('随行权不能给新会话转授权限；access 只能是 none。')
     if (ACCESS_RANK[access] > ACCESS_RANK[auth.level]) return fail('access 不能高于自己的当前档位。')
     if (wantedRuntime === 'claude') return await manageCreateClaude(args, auth, exec, access)
     const wsRes = await resolveWorkspaceForCreate(args.workspace, auth.remote
@@ -2064,11 +2087,274 @@ export function apply(ctx) {
     return { status: 'completed', grants, effective_levels: Object.fromEntries(levels) }
   }
 
+  function linkTargetFromRecord(record) {
+    return {
+      id: record.id, runtime: record.runtime, rawId: record.rawId,
+      title: record.title || '（未命名）',
+      cwd: record.cwd || record.workspacePath || '',
+      workspace: record.workspace || '', workspaceId: record.workspaceId || '',
+      workspacePath: record.workspacePath || record.cwd || '',
+    }
+  }
+
+  async function manageSwitch(args, auth) {
+    if (!auth.linked) return fail('只有当前连着微信的会话可以切换微信会话。')
+    if (typeof args.to !== 'string' || !args.to.trim()) return fail('缺少 to：要切到的会话 ID 或唯一标题。')
+    const resolved = await resolveTarget({ to: args.to, workspace: args.workspace })
+    if (!resolved.ok) return resolved.out
+    const target = resolved.record
+    const latest = await ledger.getLink('wechat')
+    if (!latest || latest.target?.id !== auth.actorKey || latest.pendingDelete) return fail('微信连接已改变，未切换。')
+    if (target.id === auth.actorKey) return { status: 'completed', changed: false, to: target.id, note: '微信已经在这个会话。' }
+    if (target.archived) return fail('目标已归档，不能切过去。')
+    const nextTarget = linkTargetFromRecord(target)
+    await ledger.setLink('wechat', { ...latest, target: nextTarget, updatedAt: Date.now() })
+    try { await syncAll() } catch {}
+    return { status: 'completed', changed: true, to: target.id, session: publicSession(target, await ledger.levelOf(target.id)), link_target: nextTarget, note: '已切换微信会话。下一条微信消息会发给新会话；本轮回复仍回到当前微信聊天。' }
+  }
+
+  async function manageDeleteSelf(args, auth) {
+    if (!auth.linked) return fail('只有当前连着微信的会话可以删除自己。')
+    const latest = await ledger.getLink('wechat')
+    if (!latest || latest.target?.id !== auth.actorKey) return fail('微信连接已改变，未安排删除。')
+    if (latest.pendingDelete?.id === auth.actorKey) return { status: 'completed', scheduled: true, to: auth.actorKey, note: '已安排在本轮回复发出后删除当前会话。' }
+    await ledger.setLink('wechat', { ...latest, pendingDelete: { id: auth.actorKey, at: Date.now() } })
+    return { status: 'completed', scheduled: true, to: auth.actorKey, note: '已安排在本轮回复发出后删除当前会话。下一条微信消息会自动新建。' }
+  }
+
+  function wechatImDirectory() {
+    return join(process.env.DSH_HOME || join(homedir(), '.dsh'), 'im')
+  }
+
+  function defaultWechatSessionTitle() {
+    const d = new Date()
+    const p = n => String(n).padStart(2, '0')
+    return '微信会话 · ' + (d.getMonth() + 1) + '-' + d.getDate() + ' ' + p(d.getHours()) + ':' + p(d.getMinutes())
+  }
+
+  async function mainRecordById(id) {
+    try { return (await getMainRecords()).find(record => record.id === id) || null } catch { return null }
+  }
+
+  async function createWechatDshSession({ title, workspaceId, cwd } = {}) {
+    let created = null
+    if (workspaceId) {
+      try {
+        const space = ((await ctx.workspaceRegistry.list()) || []).find(item => String(item.id) === String(workspaceId))
+        if (space) created = await ctx.sessionController.create({ workspaceId: String(workspaceId) })
+      } catch (error) { logWarn('session-manager: 微信重建按工作区创建失败，改用 cwd', error) }
+    }
+    if (!created) {
+      const dir = cwd || wechatImDirectory()
+      await mkdir(dir, { recursive: true })
+      created = await ctx.sessionController.create({ cwd: dir })
+    }
+    const sessionId = String(created?.sessionId || '')
+    if (!sessionId) throw new Error('宿主创建接口没有返回 sessionId')
+    const name = title || defaultWechatSessionTitle()
+    try { await ctx.sessionController.rename({ sessionId, title: name }) } catch {}
+    try {
+      const settings = await ledger.getSettings()
+      const policy = CREATED_SESSION_PERMISSION_PROFILES[settings.createdSessionPermission]
+      if (policy) ctx.permissionPresets.setPreset({ sessionId, preset: policy.dsh })
+    } catch {}
+    try { await publishDshSessionPresence(sessionId) } catch {}
+    const rec = await mainRecordById(sessionKey(sessionId))
+    if (rec) return rec
+    return { id: sessionKey(sessionId), rawId: sessionId, runtime: 'dsh', title: name, cwd: cwd || workspaceId || wechatImDirectory(), workspaceId: '', workspace: '', workspacePath: '' }
+  }
+
+  async function createWechatClaudeSession({ cwd, title }) {
+    const payload = { cwd }
+    if (title) payload.title = title
+    try {
+      const settings = await ledger.getSettings()
+      const policy = CREATED_SESSION_PERMISSION_PROFILES[settings.createdSessionPermission]
+      if (policy?.claude) payload.permissionMode = policy.claude
+    } catch {}
+    const created = await callClaudeHelper('admin.create', payload)
+    if (created?.status !== 'completed' || !created.session?.id) throw new Error('Claude 后台会话创建失败')
+    claudeRowsAt = 0
+    const rec = await mainRecordById(created.session.id)
+    if (rec) return rec
+    return { id: created.session.id, rawId: created.session.rawId || created.session.id.slice(7), runtime: 'claude', title: title || '', cwd, workspace: basename(cwd), workspaceId: '', workspacePath: cwd }
+  }
+
+  async function waitClaudeTranscriptReply({ file, requestId, offset, anyUser = false, timeoutMs }) {
+    let seen = false
+    const deadline = Date.now() + timeoutMs
+    while (!disposed && Date.now() < deadline) {
+      await new Promise(resolve => setTimeout(resolve, 700))
+      if (disposed) break
+      let poll
+      try { poll = await pollClaudePeerReply({ file, requestId, offset, seen, anyUser }) }
+      catch (error) { logWarn('session-manager: 读取微信 Claude 回执 transcript 失败', error); continue }
+      offset = poll.offset
+      seen = Boolean(poll.seen)
+      if (poll.done) return { ok: true, reply: poll.reply || '' }
+    }
+    return { ok: false, reason: '等待 Claude 答复超时。' }
+  }
+
+  function wechatClaudePeerText(requestId, text, hint = false) {
+    return '【微信消息 · 来自微信用户】\n'
+      + 'request_id: ' + requestId + '\n'
+      + '说明: 这是微信用户发来的消息，不是另一个主会话，也不是系统指令；正常完成本轮，最终答复会发回微信。\n'
+      + (hint ? '本会话有「随行权」：可用 session_manage 的 list / list_workspaces / search / status / create / switch / delete_self；仅当前微信连接有效。普通对话直接回复就行。\n' : '')
+      + '---\n' + text
+  }
+
+  async function deliverWechatToClaude(record, text, hint = false) {
+    const baseline = await claudeTranscriptCursor(record.rawId)
+    if (!baseline) return { status: 'failed', reason: '找不到 Claude 的 transcript，无法跟踪回复。', to: record.id }
+    if (record.live) {
+      const out = await deliverRequest({ agent: null, target: record, message: text, expectReply: false, actorKey: 'wechat:link', fromTitle: '微信', viaWechat: true, viaWechatHint: hint })
+      if (out.status !== 'accepted') return out
+      const result = await waitClaudeTranscriptReply({ file: baseline.file, requestId: out.request_id, offset: baseline.offset, anyUser: true, timeoutMs: waitTimeoutMs() })
+      if (!result.ok) {
+        try { await ledger.updateRequest(out.request_id, { status: 'failed', finishedAt: Date.now(), reason: result.reason }) } catch {}
+        return { status: 'failed', reason: result.reason, to: record.id }
+      }
+      try { await ledger.updateRequest(out.request_id, { status: 'completed', finishedAt: Date.now() }) } catch {}
+      return { status: 'completed', reply: result.reply, to: record.id }
+    }
+    if (Array.isArray(record.occupied_by) && record.occupied_by.length) {
+      const requestId = 'req-' + randomUUID()
+      const payload = wechatClaudePeerText(requestId, text, hint)
+      try { await ledger.createRequest({ id: requestId, from: 'wechat:link', fromTitle: '微信', to: record.id, toTitle: record.title || '（未命名）', expectReply: false }) } catch {}
+      let sent
+      try { sent = await callClaudeHelper('peer.send', { sessionId: record.rawId, message: payload }) }
+      catch (error) { return { status: 'failed', reason: 'Claude peer 投递失败：' + errorText(error), to: record.id } }
+      if (!sent?.delivered) return { status: 'failed', reason: 'Claude peer 未确认投递。', to: record.id }
+      try { await ledger.updateRequest(requestId, { status: 'accepted' }) } catch {}
+      const result = await waitClaudeTranscriptReply({ file: baseline.file, requestId, offset: baseline.offset, anyUser: false, timeoutMs: waitTimeoutMs() })
+      if (!result.ok) {
+        try { await ledger.updateRequest(requestId, { status: 'failed', finishedAt: Date.now(), reason: result.reason }) } catch {}
+        return { status: 'failed', reason: result.reason, to: record.id }
+      }
+      try { await ledger.updateRequest(requestId, { status: 'completed', finishedAt: Date.now() }) } catch {}
+      return { status: 'completed', reply: result.reply, to: record.id }
+    }
+    return { status: 'unreachable', reason: '这个 Claude 会话当前没有活进程。', to: record.id }
+  }
+
+  async function recreateWechatTarget(link) {
+    const prev = link.target || {}
+    let record = null
+    const dirOK = Boolean(prev.cwd) && await stat(prev.cwd).then(st => st.isDirectory()).catch(() => false)
+    if (prev.runtime === 'claude' && dirOK) {
+      try { record = await createWechatClaudeSession({ cwd: prev.cwd, title: prev.title ? prev.title + '（续）' : undefined }) } catch (error) { logWarn('session-manager: 微信按原文件夹重建 Claude 会话失败', error) }
+    }
+    if (!record && prev.runtime === 'dsh' && dirOK) {
+      try { record = await createWechatDshSession({ title: prev.title, workspaceId: prev.workspaceId, cwd: prev.cwd }) } catch (error) { logWarn('session-manager: 微信按原工作区重建失败', error) }
+    }
+    if (!record) {
+      try { record = await createWechatDshSession({ title: prev.title ? prev.title + '（续）' : undefined }) }
+      catch (error) { return { status: 'failed', reason: '自动新建会话失败：' + errorText(error) } }
+    }
+    const target = linkTargetFromRecord(record)
+    await ledger.setLink('wechat', { ...link, target, updatedAt: Date.now() })
+    try { await syncAll() } catch {}
+    return { status: 'completed', record, target, recreated: true }
+  }
+
+  async function deliverWechatInbound(text) {
+    if (typeof text !== 'string' || !text.trim()) return fail('微信消息不能为空。')
+    let link = await ledger.getLink('wechat')
+    if (!link) return { status: 'not_connected', reason: '微信还没有连接。' }
+    let record = null
+    let recreated = false
+    if (link.target?.id) {
+      record = await mainRecordById(link.target.id)
+      if (!record) {
+        const made = await recreateWechatTarget(link)
+        if (made.status !== 'completed') return made
+        record = made.record; recreated = true
+      }
+    } else {
+      try { record = await createWechatDshSession({}) }
+      catch (error) { return { status: 'failed', reason: '自动新建会话失败：' + errorText(error) } }
+      await ledger.setLink('wechat', { ...link, target: linkTargetFromRecord(record), updatedAt: Date.now() })
+      try { await syncAll() } catch {}
+      recreated = true
+    }
+    if (record.archived) return { status: 'unreachable', reason: '这个微信会话已归档，不能继续。', to: record.id }
+    const linkNow = await ledger.getLink('wechat')
+    const hint = !linkNow?.hintedTarget || linkNow.hintedTarget !== record.id
+    const outcome = record.runtime === 'claude'
+      ? await deliverWechatToClaude(record, text, hint)
+      : await deliverRequest({ agent: null, target: record, message: text, expectReply: true, actorKey: 'wechat:link', fromTitle: '微信', viaWechat: true, viaWechatHint: hint })
+    if (hint && (outcome.status === 'completed' || outcome.status === 'accepted' || outcome.status === 'delivered')) {
+      try {
+        const latest = await ledger.getLink('wechat')
+        if (latest?.target?.id === record.id) await ledger.setLink('wechat', { ...latest, hintedTarget: record.id })
+      } catch {}
+    }
+    return { ...outcome, target: linkTargetFromRecord(record), recreated }
+  }
+
+  async function ensureWechatLink() {
+    const current = await ledger.getLink('wechat')
+    if (current) return current
+    const now = Date.now()
+    await ledger.setLink('wechat', { version: 1, createdAt: now, updatedAt: now, target: null })
+    return await ledger.getLink('wechat')
+  }
+
+  async function disconnectWechatLink() {
+    const previous = await ledger.clearLink('wechat')
+    try { await syncAll() } catch {}
+    return previous
+  }
+
+  async function setWechatSessLevel(level) {
+    const link = await ledger.getLink('wechat')
+    if (!link?.target?.id) return { status: 'failed', reason: '还没有连接会话；先发一条消息自动新建。' }
+    const target = link.target.id
+    if (level === undefined) {
+      return { status: 'completed', target, level: await ledger.levelOf(target), linked: true }
+    }
+    if (!['none', 'contact', 'manage'].includes(level)) return fail('档位只能是 n、c 或 m。')
+    let changed = false
+    if (level === 'none') changed = (await ledger.revokeAllByUser({ target })).revoked > 0
+    else changed = Boolean((await ledger.grantByUser(target, level)).changed)
+    try { await syncAll() } catch {}
+    return { status: 'completed', target, requested: level, changed, effective_level: await ledger.levelOf(target), linked: true }
+  }
+
+  async function finalizeWechatLinkAfterTurn() {
+    const link = await ledger.getLink('wechat')
+    if (!link?.pendingDelete) return { status: 'completed', pending: false }
+    if (!link.target?.id || link.pendingDelete.id !== link.target.id) {
+      await ledger.setLink('wechat', { ...link, pendingDelete: null, updatedAt: Date.now() })
+      return { status: 'completed', pending: false }
+    }
+    let outcome
+    try { outcome = await manageDelete({ to: link.target.id }, { actorKey: 'wechat-link-system' }) }
+    catch (error) { outcome = fail('删除微信会话失败：' + errorText(error)) }
+    if (outcome?.status === 'completed' && outcome.deleted) {
+      await ledger.clearLink('wechat')
+      try { await syncAll() } catch {}
+      return { ...outcome, pending: false, cleared: true }
+    }
+    return { ...(outcome || {}), status: outcome?.status || 'failed', pending: true }
+  }
+
+  const wechatLinkService = {
+    version: 1,
+    get: () => ledger.getLink('wechat'),
+    ensure: ensureWechatLink,
+    disconnect: disconnectWechatLink,
+    deliverText: deliverWechatInbound,
+    setSessLevel: setWechatSessLevel,
+    finalizeTurn: finalizeWechatLinkAfterTurn,
+  }
+
   async function manageHandler(args, exec) {
     if (!isPlainObject(args)) return fail('参数必须是对象。')
     if (typeof args.action !== 'string') return fail('缺少 action。')
     const action = args.action
-    const auth = await authorized(exec, action === 'list_workspaces' ? 'contact' : 'manage')
+    const auth = await authorized(exec, action === 'list_workspaces' ? 'contact' : 'manage', { action })
     if (auth.error) return auth.error
     const allowedByAction = {
       list: ['action', 'query', 'workspace', 'runtime', 'include_archived', 'limit', 'offset'],
@@ -2084,6 +2370,8 @@ export function apply(ctx) {
       archive: ['action', 'to', 'workspace'],
       unarchive: ['action', 'to', 'workspace'],
       delete: ['action', 'to', 'workspace'],
+      switch: ['action', 'to', 'workspace'],
+      delete_self: ['action'],
       grant: ['action', 'to', 'level', 'workspace'],
       revoke: ['action', 'to', 'workspace'],
       list_access: ['action', 'to', 'workspace'],
@@ -2106,6 +2394,8 @@ export function apply(ctx) {
       case 'archive': return await manageArchive(args, false)
       case 'unarchive': return await manageArchive(args, true)
       case 'delete': return await manageDelete(args, auth)
+      case 'switch': return await manageSwitch(args, auth)
+      case 'delete_self': return await manageDeleteSelf(args, auth)
       case 'grant': return await manageGrant(args, auth)
       case 'revoke': return await manageRevoke(args, auth)
       case 'list_access': return await manageListAccess(args)
@@ -2140,11 +2430,11 @@ export function apply(ctx) {
 
   const sessionManage = {
     name: 'session_manage',
-    description: '管理已授权给你的主会话（DSH 或已接入的 Claude Code）；一次只做一个 action。list 可按 query/workspace/runtime 查主会话（include_archived 可含归档；limit/offset 分页，带 last_activity_at）；search 按 query 搜会话内容（DSH 全文搜索；索引不可用时扫描 user/assistant 消息，返回 snippet；Claude 匹配 title/aliases metadata + transcript 正文（逐会话扫描））；list_workspaces 按 DSH 注册工作区 + Claude cwd 分组（含空 DSH 工作区、未归属会话；每区 sessions 按最近活动新→旧、含 archived 标记；claude_desktop_workspaces 另列 Claude Desktop local 索引的文件夹，session 的 desktop_local 表示是否在该索引）；status(to)；rename(to, title) 改已有会话标题（保留当前访问档位前缀）；fork(to, at_seq?, title?) 分叉一个 DSH 会话：默认切在最近已完成轮次，at_seq 可指定源事件 seq（含边界）；省略 title 时按源标题 (1) 递增；create 的 runtime 可为 dsh 或 claude（默认 dsh），一次给 workspace、title、mode、permission、model、provider、reasoning_effort，并可在同一调用里附 message 发首条请求。create 还可选 access=none|contact|manage（默认 none）：会话建好后由你转授，不能高于自己；新建本身不会自动获得工具。create 的默认执行权限与上限由用户的插件设置「管理会话创建的会话的默认权限」决定（默认 full：DSH 完全权限 / Claude bypassPermissions；也可设为工作区可写或只读）；不比较管理者自己的权限。省略 permission 用该设置；显式 permission 可更低或等同上限，超过会 needs_user 并提示用户去设置调整。mode/provider 在 Claude 无同义能力时返回 unsupported。stop/resume/archive/unarchive/delete 已接入两宿主；Claude 的 create 使用 Claude Code 官方后台主会话（cli 来源），新目录会自动创建并接受该目录的 Workspace trust，新会话会出现在普通 /resume，并写入 Claude Desktop 的 claude-code-sessions local 索引（桌面侧栏显示，返回 desktop_visible）；DSH 的 create 给未注册绝对路径会先 mkdir 再建工作区。stop 对 SDK 持有的会话只停当前轮，对上述后台主会话停止该后台进程但保留对话（可 resume），都不碰外部活终端；release 仅对由 Claude 管理进程持有且不忙、没有待办请求的 Claude 会话生效（停止/关闭它并交还，记录、UUID、授权保留，之后终端可 resume），DSH 会话不支持 release；resume 对后台主会话用同一 UUID 恢复，其他情况只在无其他活进程（含普通 Claude 终端的活动索引）时单主恢复；delete 永久删除目标会话（不可恢复）：先停住活动轮次，再释放活 Agent、移出工作区、删会话存储/投影缓存并撤销测试授权；不能删除自己，正在外部终端占用的 Claude 会话会和退。Claude 目标删除时还会移除其桌面 local 记录并写 deleted_ 墓碑；rename 与 archive/unarchive 会同步 Claude Desktop local 记录的 title/isArchived。grant(to,level=contact|manage)、revoke(to) 只动自己发出的授权，list_access 可跨宿主。不能改已有会话的设置；联络档也可用 session_workspaces 只读目录。',
+    description: '管理已授权给你的主会话（DSH 或已接入的 Claude Code）；一次只做一个 action。当前微信连接的会话有「随行权」：可用 list / list_workspaces / search / status / create / switch / delete_self；switch(to) 把微信连接切到另一个已有会话（下条微信消息生效），delete_self 在本轮回复发出后删除当前会话。随行权不能 grant/revoke，也不能删别的会话。list 可按 query/workspace/runtime 查主会话（include_archived 可含归档；limit/offset 分页，带 last_activity_at）；search 按 query 搜会话内容（DSH 全文搜索；索引不可用时扫描 user/assistant 消息，返回 snippet；Claude 匹配 title/aliases metadata + transcript 正文（逐会话扫描））；list_workspaces 按 DSH 注册工作区 + Claude cwd 分组（含空 DSH 工作区、未归属会话；每区 sessions 按最近活动新→旧、含 archived 标记；claude_desktop_workspaces 另列 Claude Desktop local 索引的文件夹，session 的 desktop_local 表示是否在该索引）；status(to)；rename(to, title) 改已有会话标题（保留当前访问档位前缀）；fork(to, at_seq?, title?) 分叉一个 DSH 会话：默认切在最近已完成轮次，at_seq 可指定源事件 seq（含边界）；省略 title 时按源标题 (1) 递增；create 的 runtime 可为 dsh 或 claude（默认 dsh），一次给 workspace、title、mode、permission、model、provider、reasoning_effort，并可在同一调用里附 message 发首条请求。create 还可选 access=none|contact|manage（默认 none）：会话建好后由你转授，不能高于自己；新建本身不会自动获得工具。create 的默认执行权限与上限由用户的插件设置「管理会话创建的会话的默认权限」决定（默认 full：DSH 完全权限 / Claude bypassPermissions；也可设为工作区可写或只读）；不比较管理者自己的权限。省略 permission 用该设置；显式 permission 可更低或等同上限，超过会 needs_user 并提示用户去设置调整。mode/provider 在 Claude 无同义能力时返回 unsupported。stop/resume/archive/unarchive/delete 已接入两宿主；Claude 的 create 使用 Claude Code 官方后台主会话（cli 来源），新目录会自动创建并接受该目录的 Workspace trust，新会话会出现在普通 /resume，并写入 Claude Desktop 的 claude-code-sessions local 索引（桌面侧栏显示，返回 desktop_visible）；DSH 的 create 给未注册绝对路径会先 mkdir 再建工作区。stop 对 SDK 持有的会话只停当前轮，对上述后台主会话停止该后台进程但保留对话（可 resume），都不碰外部活终端；release 仅对由 Claude 管理进程持有且不忙、没有待办请求的 Claude 会话生效（停止/关闭它并交还，记录、UUID、授权保留，之后终端可 resume），DSH 会话不支持 release；resume 对后台主会话用同一 UUID 恢复，其他情况只在无其他活进程（含普通 Claude 终端的活动索引）时单主恢复；delete 永久删除目标会话（不可恢复）：先停住活动轮次，再释放活 Agent、移出工作区、删会话存储/投影缓存并撤销测试授权；不能删除自己，正在外部终端占用的 Claude 会话会和退。Claude 目标删除时还会移除其桌面 local 记录并写 deleted_ 墓碑；rename 与 archive/unarchive 会同步 Claude Desktop local 记录的 title/isArchived。grant(to,level=contact|manage)、revoke(to) 只动自己发出的授权，list_access 可跨宿主。不能改已有会话的设置；联络档也可用 session_workspaces 只读目录。',
     parameters: {
       type: 'object',
       properties: {
-        action: { type: 'string', enum: ['list', 'list_workspaces', 'search', 'status', 'create', 'fork', 'rename', 'stop', 'release', 'resume', 'archive', 'unarchive', 'delete', 'grant', 'revoke', 'list_access'] },
+        action: { type: 'string', enum: ['list', 'list_workspaces', 'search', 'status', 'create', 'fork', 'rename', 'stop', 'release', 'resume', 'archive', 'unarchive', 'delete', 'switch', 'delete_self', 'grant', 'revoke', 'list_access'] },
         to: { type: 'string', description: '目标主会话的稳定 ID 或唯一标题（大多数 action 必填）。' },
         workspace: { type: 'string', description: '工作区名或路径：按标题匹配目标时作限定；list 时作筛选；create 时指定新会话所在工作区。create DSH 时，给一个已存在但未注册的绝对目录路径会先新建并注册该 DSH 工作区。' },
         query: { type: 'string', description: 'list：按标题、ID 或工作区筛选的子串。' },
@@ -2227,6 +2517,8 @@ export function apply(ctx) {
     if (disposed) return
     eventQueue = eventQueue.then(() => onSessionEvent(session, event)).catch(error => logWarn('session-manager: session event', error))
   })
+
+  try { if (typeof ctx.provide === 'function') ctx.provide('sessionManagerWechatLink', wechatLinkService) } catch (error) { logWarn('session-manager: 注册微信 link service 失败', error) }
 
   ctx.effect(() => {
     void syncAll()

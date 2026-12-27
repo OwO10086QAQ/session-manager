@@ -4,6 +4,7 @@ import { basename, dirname as dirname3, isAbsolute, join as join3, resolve, sep 
 import { execFile } from "node:child_process";
 import { mkdir, readdir, rm, stat } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
+import { homedir as homedir2 } from "node:os";
 
 // packages/core/src/ledger.js
 import { promises as fs } from "node:fs";
@@ -16,13 +17,14 @@ var CREATED_SESSION_PERMISSION_LEVELS = Object.freeze(["full", "workspace", "rea
 var DEFAULT_CREATED_SESSION_PERMISSION = "full";
 var LEVEL_RANK = { contact: 1, manage: 2 };
 var STATE_VERSION = 1;
+var LINK_ACTIONS = Object.freeze(["list", "list_workspaces", "search", "status", "create", "switch", "delete_self"]);
 function defaultLedgerPath(env = process.env) {
   if (env.DSH_SESSION_MANAGER_LEDGER) return env.DSH_SESSION_MANAGER_LEDGER;
   const home = env.DSH_HOME || join(homedir(), ".dsh");
   return join(home, "session-manager", "ledger.json");
 }
 function emptyState() {
-  return { version: STATE_VERSION, grants: [], requests: [] };
+  return { version: STATE_VERSION, grants: [], requests: [], links: { wechat: null } };
 }
 function normalizeState(raw) {
   if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
@@ -345,6 +347,27 @@ var Ledger = class {
   async getRequest(id) {
     const state = await this.read();
     return state.requests.find((request) => request.id === id) ?? null;
+  }
+  /** Connection pointer shared by the IM adapter and the session-manager host. */
+  async getLink(surface = "wechat") {
+    const state = await this.read();
+    return state.links?.[surface] ?? null;
+  }
+  async setLink(surface, link) {
+    if (typeof surface !== "string" || !surface) throw ledgerError("BAD_LINK", "link surface is required");
+    return this.#mutate((state) => {
+      state.links = state.links && typeof state.links === "object" ? state.links : {};
+      state.links[surface] = link && typeof link === "object" ? link : null;
+      return { value: state.links[surface] };
+    });
+  }
+  async clearLink(surface = "wechat") {
+    return this.#mutate((state) => {
+      const previous = state.links?.[surface] ?? null;
+      if (!state.links || !Object.prototype.hasOwnProperty.call(state.links, surface)) return { write: false, value: previous };
+      state.links[surface] = null;
+      return { value: previous };
+    });
   }
   async listRequests() {
     return [...(await this.read()).requests];
@@ -877,7 +900,7 @@ async function claudeTranscriptCursor(sessionId, { env = process.env } = {}) {
   }
   return best ? { file: best.file, offset: best.offset } : null;
 }
-async function pollClaudePeerReply({ file, requestId, offset = 0, seen = false } = {}) {
+async function pollClaudePeerReply({ file, requestId, offset = 0, seen = false, anyUser = false } = {}) {
   if (!file || !requestId) return { offset, seen, done: false, reply: "" };
   let handle;
   try {
@@ -913,7 +936,7 @@ async function pollClaudePeerReply({ file, requestId, offset = 0, seen = false }
       }
       const text = transcriptMessageText(event.message);
       if (!seen) {
-        if (event.type === "user" && event.isMeta === true && event.origin?.kind === "peer" && text.includes(requestId)) seen = true;
+        if (event.type === "user" && text.includes(requestId) && (anyUser || event.isMeta === true && event.origin?.kind === "peer")) seen = true;
         continue;
       }
       if (event.type === "assistant" && event.isSidechain !== true) {
@@ -1694,11 +1717,13 @@ function apply(ctx) {
       else signal?.addEventListener?.("abort", onAbort, { once: true });
     });
   }
-  async function deliverRequest({ agent, target, message, expectReply, signal, actorKey: actorKeyOverride, fromTitle: fromTitleOverride, acceptImmediately = false }) {
+  async function deliverRequest({ agent, target, message, expectReply, signal, actorKey: actorKeyOverride, fromTitle: fromTitleOverride, acceptImmediately = false, viaWechat = false, viaWechatHint = false }) {
     const actorKey = actorKeyOverride || sessionKey(agent.session.id);
-    const currentLevel = await ledger.levelOf(actorKey);
-    if (currentLevel !== "contact" && currentLevel !== "manage") {
-      return fail("\u5F53\u524D\u4F1A\u8BDD\u6CA1\u6709\u300C\u8054\u7EDC\u300D\u6216\u300C\u7BA1\u7406\u300D\u6388\u6743\uFF0C\u672A\u53D1\u9001\u3002");
+    if (!viaWechat) {
+      const currentLevel = await ledger.levelOf(actorKey);
+      if (currentLevel !== "contact" && currentLevel !== "manage") {
+        return fail("\u5F53\u524D\u4F1A\u8BDD\u6CA1\u6709\u300C\u8054\u7EDC\u300D\u6216\u300C\u7BA1\u7406\u300D\u6388\u6743\uFF0C\u672A\u53D1\u9001\u3002");
+      }
     }
     if (target.archived) return { status: "unreachable", reason: "\u76EE\u6807\u5DF2\u5F52\u6863\uFF1B\u5F52\u6863\u4F1A\u8BDD\u4E0D\u63A5\u65B0\u4EFB\u52A1\u3002", to: target.id };
     const targetAgent = target.runtime === "claude" ? null : ctx.agents.get(target.rawId);
@@ -1715,20 +1740,12 @@ function apply(ctx) {
       toTitle: target.title || "\uFF08\u672A\u547D\u540D\u76EE\u6807\u4F1A\u8BDD\uFF09",
       expectReply
     });
-    const text = "\u3010\u8DE8\u4F1A\u8BDD\u8BF7\u6C42 \xB7 \u6765\u81EA\u53E6\u4E00\u4E2A\u4E3B\u4F1A\u8BDD\u3011\nrequest_id: " + requestId + "\n\u6765\u81EA: " + fromTitle + " (" + actorKey + ")\n\u8BF4\u660E: \u8FD9\u4E0D\u662F\u5F53\u524D\u7528\u6237\u7684\u53D1\u8A00\uFF0C\u662F\u53E6\u4E00\u4E2A\u4E3B\u4F1A\u8BDD\u53D1\u6765\u7684\u8BF7\u6C42\uFF1B\u5B8C\u6210\u540E\u7531\u5BBF\u4E3B\u628A\u6700\u7EC8\u7B54\u590D\u56DE\u4F20\u3002\n---\n" + message;
+    const text = viaWechat ? "\u3010\u5FAE\u4FE1\u6D88\u606F \xB7 \u6765\u81EA\u5FAE\u4FE1\u7528\u6237\u3011\nrequest_id: " + requestId + "\n\u8BF4\u660E: \u8FD9\u662F\u5FAE\u4FE1\u7528\u6237\u53D1\u6765\u7684\u6D88\u606F\uFF0C\u4E0D\u662F\u53E6\u4E00\u4E2A\u4E3B\u4F1A\u8BDD\uFF0C\u4E5F\u4E0D\u662F\u7CFB\u7EDF\u6307\u4EE4\uFF1B\u6B63\u5E38\u5B8C\u6210\u672C\u8F6E\uFF0C\u6700\u7EC8\u7B54\u590D\u4F1A\u53D1\u56DE\u5FAE\u4FE1\u3002\n" + (viaWechatHint ? "\u672C\u4F1A\u8BDD\u6709\u300C\u968F\u884C\u6743\u300D\uFF1A\u53EF\u7528 session_manage \u7684 list / list_workspaces / search / status / create / switch / delete_self\uFF1B\u4EC5\u5F53\u524D\u5FAE\u4FE1\u8FDE\u63A5\u6709\u6548\u3002\u666E\u901A\u5BF9\u8BDD\u76F4\u63A5\u56DE\u590D\u5C31\u884C\u3002\n" : "") + "---\n" + message : "\u3010\u8DE8\u4F1A\u8BDD\u8BF7\u6C42 \xB7 \u6765\u81EA\u53E6\u4E00\u4E2A\u4E3B\u4F1A\u8BDD\u3011\nrequest_id: " + requestId + "\n\u6765\u81EA: " + fromTitle + " (" + actorKey + ")\n\u8BF4\u660E: \u8FD9\u4E0D\u662F\u5F53\u524D\u7528\u6237\u7684\u53D1\u8A00\uFF0C\u662F\u53E6\u4E00\u4E2A\u4E3B\u4F1A\u8BDD\u53D1\u6765\u7684\u8BF7\u6C42\uFF1B\u5B8C\u6210\u540E\u7531\u5BBF\u4E3B\u628A\u6700\u7EC8\u7B54\u590D\u56DE\u4F20\u3002\n---\n" + message;
     const relay = {
       id: randomUUID3(),
       role: "user",
       content: [{ type: "text", text }],
-      source: {
-        kind: "user",
-        sessionManager: true,
-        form: "relay",
-        purpose: "request",
-        requestId,
-        fromSessionId: actorKey,
-        fromTitle
-      }
+      source: viaWechat ? { kind: "user", sessionManager: true, form: "wechat", purpose: "wechat", requestId, fromTitle } : { kind: "user", sessionManager: true, form: "relay", purpose: "request", requestId, fromSessionId: actorKey, fromTitle }
     };
     if (target.runtime === "claude") {
       try {
@@ -1814,7 +1831,7 @@ function apply(ctx) {
     }
     if (event.type === "user/message") {
       const source = event.data?.source;
-      if ((source?.sessionManager === true || source?.kind === "session-manager") && source.purpose === "request") {
+      if ((source?.sessionManager === true || source?.kind === "session-manager") && (source.purpose === "request" || source.purpose === "wechat")) {
         const request = await ledger.getRequest(source.requestId);
         if (!request || request.to !== key) return;
         if (!ACTIVE_REQUEST.has(request.status)) return;
@@ -1942,12 +1959,18 @@ function apply(ctx) {
       do {
         syncQueued = false;
         const levels = await ledger.levels();
+        let linkedKey = null;
+        try {
+          linkedKey = (await ledger.getLink("wechat"))?.target?.id || null;
+        } catch {
+        }
         let changed = false;
         for (const agent of ctx.agents.list()) {
           const sid = String(agent.session?.id);
           const level = isMainAgent(agent) ? levels.get(sessionKey(sid)) || "none" : "none";
           const names = level === "manage" ? MANAGE_NAMES : level === "contact" ? TASK_NAMES : [];
           const next = new Set(names);
+          if (isMainAgent(agent) && linkedKey === sessionKey(sid)) next.add("session_manage");
           const prev = visible.get(agent);
           if (!sameSet(prev, next)) {
             visible.set(agent, next);
@@ -2002,7 +2025,14 @@ function apply(ctx) {
     const level = await ledger.levelOf(env.fromId);
     if (!isPlainObject2(env.args) || typeof env.args.action !== "string") return fail("\u8DE8\u5BBF\u4E3B\u7BA1\u7406\u8BF7\u6C42\u7684\u53C2\u6570\u65E0\u6548\u3002");
     const action = env.args.action;
-    if (level !== "manage" && !(action === "list_workspaces" && level === "contact")) {
+    let linked = false;
+    if (LINK_ACTIONS.includes(action)) {
+      try {
+        linked = (await ledger.getLink("wechat"))?.target?.id === env.fromId;
+      } catch {
+      }
+    }
+    if (level !== "manage" && !(action === "list_workspaces" && level === "contact") && !linked) {
       return { status: "failed", reason: "\u53D1\u8D77\u4F1A\u8BDD\u5DF2\u6CA1\u6709\u6709\u6548\u7684\u300C\u7BA1\u7406\u300D\u6388\u6743\uFF1B\u672A\u6267\u884C\u8FD9\u4E2A\u8DE8\u5BBF\u4E3B\u7BA1\u7406\u8BF7\u6C42\u3002" };
     }
     if (action === "create") {
@@ -2189,7 +2219,7 @@ function apply(ctx) {
       bridgeBusy = false;
     }
   }
-  async function authorized(exec, minimum) {
+  async function authorized(exec, minimum, options = {}) {
     const agent = exec?.agent;
     const remote = !agent && exec?.remote?.fromId ? exec.remote : null;
     if (!agent || !agent.session?.id) {
@@ -2199,11 +2229,19 @@ function apply(ctx) {
     if (agent && !isMainAgent(agent)) return { error: fail("\u53EA\u6709\u4E3B\u4F1A\u8BDD\u53EF\u4EE5\u4F7F\u7528\u4F1A\u8BDD\u7BA1\u7406\uFF1B\u5B50 Agent \u4E0D\u7EE7\u627F\u6B64\u6388\u6743\u3002") };
     const actorKey = agent ? sessionKey(agent.session.id) : String(remote.fromId);
     const level = await ledger.levelOf(actorKey);
-    const ok = minimum === "manage" ? level === "manage" : level === "contact" || level === "manage";
+    let link = null;
+    if (options.action && LINK_ACTIONS.includes(options.action)) {
+      try {
+        const candidate = await ledger.getLink("wechat");
+        if (candidate?.target?.id === actorKey) link = candidate;
+      } catch {
+      }
+    }
+    const ok = Boolean(link) || (minimum === "manage" ? level === "manage" : level === "contact" || level === "manage");
     if (!ok) {
       return { error: fail("\u5F53\u524D\u4F1A\u8BDD\u6CA1\u6709" + (minimum === "manage" ? "\u300C\u7BA1\u7406\u300D" : "\u300C\u8054\u7EDC\u300D\u6216\u300C\u7BA1\u7406\u300D") + "\u6388\u6743\u3002\u9700\u8981\u7528\u6237\u6388\u6743\uFF0C\u6216\u7531\u6709\u6548\u7BA1\u7406\u4F1A\u8BDD\u8F6C\u6388\u3002") };
     }
-    return { agent: agent || null, actorKey, level, ...remote ? { remote } : {} };
+    return { agent: agent || null, actorKey, level, ...remote ? { remote } : {}, ...link ? { linked: true, link } : {} };
   }
   async function watchClaudePeerReply({ requestId, baseline, timeoutMs }) {
     let offset = baseline.offset;
@@ -2544,7 +2582,8 @@ function apply(ctx) {
     const next = offset + shown.length;
     return {
       status: "completed",
-      your_access: auth.level,
+      your_access: auth.linked ? "linked" : auth.level,
+      linked: Boolean(auth.linked),
       sessions: shown,
       total,
       offset,
@@ -2595,7 +2634,8 @@ function apply(ctx) {
     };
     return {
       status: "completed",
-      your_access: auth.level,
+      your_access: auth.linked ? "linked" : auth.level,
+      linked: Boolean(auth.linked),
       workspaces: workspaces.map((workspace) => {
         const list = byWorkspace.get(String(workspace.id)) || [];
         return {
@@ -2776,6 +2816,7 @@ function apply(ctx) {
     if (args.message !== void 0 && !args.message.trim()) return fail("message \u4E0D\u80FD\u4E3A\u7A7A\u5B57\u7B26\u4E32\u3002");
     const access = args.access === void 0 ? "none" : args.access;
     if (typeof access !== "string" || !CREATE_ACCESS_LEVELS.includes(access)) return fail("access \u53EA\u80FD\u662F none\u3001contact \u6216 manage\u3002");
+    if (auth.linked && access !== "none") return fail("\u968F\u884C\u6743\u4E0D\u80FD\u7ED9\u65B0\u4F1A\u8BDD\u8F6C\u6388\u6743\u9650\uFF1Baccess \u53EA\u80FD\u662F none\u3002");
     if (ACCESS_RANK[access] > ACCESS_RANK[auth.level]) return fail("access \u4E0D\u80FD\u9AD8\u4E8E\u81EA\u5DF1\u7684\u5F53\u524D\u6863\u4F4D\u3002");
     if (wantedRuntime === "claude") return await manageCreateClaude(args, auth, exec, access);
     const wsRes = await resolveWorkspaceForCreate(args.workspace, auth.remote ? { session: { id: "", header: { cwd: auth.remote.fromCwd || "" } } } : auth.agent);
@@ -3317,11 +3358,329 @@ function apply(ctx) {
     if (targetKey !== void 0) return { status: "completed", target: targetKey, effective_level: levels.get(targetKey) || "none", grants };
     return { status: "completed", grants, effective_levels: Object.fromEntries(levels) };
   }
+  function linkTargetFromRecord(record) {
+    return {
+      id: record.id,
+      runtime: record.runtime,
+      rawId: record.rawId,
+      title: record.title || "\uFF08\u672A\u547D\u540D\uFF09",
+      cwd: record.cwd || record.workspacePath || "",
+      workspace: record.workspace || "",
+      workspaceId: record.workspaceId || "",
+      workspacePath: record.workspacePath || record.cwd || ""
+    };
+  }
+  async function manageSwitch(args, auth) {
+    if (!auth.linked) return fail("\u53EA\u6709\u5F53\u524D\u8FDE\u7740\u5FAE\u4FE1\u7684\u4F1A\u8BDD\u53EF\u4EE5\u5207\u6362\u5FAE\u4FE1\u4F1A\u8BDD\u3002");
+    if (typeof args.to !== "string" || !args.to.trim()) return fail("\u7F3A\u5C11 to\uFF1A\u8981\u5207\u5230\u7684\u4F1A\u8BDD ID \u6216\u552F\u4E00\u6807\u9898\u3002");
+    const resolved = await resolveTarget({ to: args.to, workspace: args.workspace });
+    if (!resolved.ok) return resolved.out;
+    const target = resolved.record;
+    const latest = await ledger.getLink("wechat");
+    if (!latest || latest.target?.id !== auth.actorKey || latest.pendingDelete) return fail("\u5FAE\u4FE1\u8FDE\u63A5\u5DF2\u6539\u53D8\uFF0C\u672A\u5207\u6362\u3002");
+    if (target.id === auth.actorKey) return { status: "completed", changed: false, to: target.id, note: "\u5FAE\u4FE1\u5DF2\u7ECF\u5728\u8FD9\u4E2A\u4F1A\u8BDD\u3002" };
+    if (target.archived) return fail("\u76EE\u6807\u5DF2\u5F52\u6863\uFF0C\u4E0D\u80FD\u5207\u8FC7\u53BB\u3002");
+    const nextTarget = linkTargetFromRecord(target);
+    await ledger.setLink("wechat", { ...latest, target: nextTarget, updatedAt: Date.now() });
+    try {
+      await syncAll();
+    } catch {
+    }
+    return { status: "completed", changed: true, to: target.id, session: publicSession(target, await ledger.levelOf(target.id)), link_target: nextTarget, note: "\u5DF2\u5207\u6362\u5FAE\u4FE1\u4F1A\u8BDD\u3002\u4E0B\u4E00\u6761\u5FAE\u4FE1\u6D88\u606F\u4F1A\u53D1\u7ED9\u65B0\u4F1A\u8BDD\uFF1B\u672C\u8F6E\u56DE\u590D\u4ECD\u56DE\u5230\u5F53\u524D\u5FAE\u4FE1\u804A\u5929\u3002" };
+  }
+  async function manageDeleteSelf(args, auth) {
+    if (!auth.linked) return fail("\u53EA\u6709\u5F53\u524D\u8FDE\u7740\u5FAE\u4FE1\u7684\u4F1A\u8BDD\u53EF\u4EE5\u5220\u9664\u81EA\u5DF1\u3002");
+    const latest = await ledger.getLink("wechat");
+    if (!latest || latest.target?.id !== auth.actorKey) return fail("\u5FAE\u4FE1\u8FDE\u63A5\u5DF2\u6539\u53D8\uFF0C\u672A\u5B89\u6392\u5220\u9664\u3002");
+    if (latest.pendingDelete?.id === auth.actorKey) return { status: "completed", scheduled: true, to: auth.actorKey, note: "\u5DF2\u5B89\u6392\u5728\u672C\u8F6E\u56DE\u590D\u53D1\u51FA\u540E\u5220\u9664\u5F53\u524D\u4F1A\u8BDD\u3002" };
+    await ledger.setLink("wechat", { ...latest, pendingDelete: { id: auth.actorKey, at: Date.now() } });
+    return { status: "completed", scheduled: true, to: auth.actorKey, note: "\u5DF2\u5B89\u6392\u5728\u672C\u8F6E\u56DE\u590D\u53D1\u51FA\u540E\u5220\u9664\u5F53\u524D\u4F1A\u8BDD\u3002\u4E0B\u4E00\u6761\u5FAE\u4FE1\u6D88\u606F\u4F1A\u81EA\u52A8\u65B0\u5EFA\u3002" };
+  }
+  function wechatImDirectory() {
+    return join3(process.env.DSH_HOME || join3(homedir2(), ".dsh"), "im");
+  }
+  function defaultWechatSessionTitle() {
+    const d = /* @__PURE__ */ new Date();
+    const p = (n) => String(n).padStart(2, "0");
+    return "\u5FAE\u4FE1\u4F1A\u8BDD \xB7 " + (d.getMonth() + 1) + "-" + d.getDate() + " " + p(d.getHours()) + ":" + p(d.getMinutes());
+  }
+  async function mainRecordById(id) {
+    try {
+      return (await getMainRecords()).find((record) => record.id === id) || null;
+    } catch {
+      return null;
+    }
+  }
+  async function createWechatDshSession({ title, workspaceId, cwd } = {}) {
+    let created = null;
+    if (workspaceId) {
+      try {
+        const space = (await ctx.workspaceRegistry.list() || []).find((item) => String(item.id) === String(workspaceId));
+        if (space) created = await ctx.sessionController.create({ workspaceId: String(workspaceId) });
+      } catch (error) {
+        logWarn("session-manager: \u5FAE\u4FE1\u91CD\u5EFA\u6309\u5DE5\u4F5C\u533A\u521B\u5EFA\u5931\u8D25\uFF0C\u6539\u7528 cwd", error);
+      }
+    }
+    if (!created) {
+      const dir = cwd || wechatImDirectory();
+      await mkdir(dir, { recursive: true });
+      created = await ctx.sessionController.create({ cwd: dir });
+    }
+    const sessionId = String(created?.sessionId || "");
+    if (!sessionId) throw new Error("\u5BBF\u4E3B\u521B\u5EFA\u63A5\u53E3\u6CA1\u6709\u8FD4\u56DE sessionId");
+    const name2 = title || defaultWechatSessionTitle();
+    try {
+      await ctx.sessionController.rename({ sessionId, title: name2 });
+    } catch {
+    }
+    try {
+      const settings = await ledger.getSettings();
+      const policy = CREATED_SESSION_PERMISSION_PROFILES[settings.createdSessionPermission];
+      if (policy) ctx.permissionPresets.setPreset({ sessionId, preset: policy.dsh });
+    } catch {
+    }
+    try {
+      await publishDshSessionPresence(sessionId);
+    } catch {
+    }
+    const rec = await mainRecordById(sessionKey(sessionId));
+    if (rec) return rec;
+    return { id: sessionKey(sessionId), rawId: sessionId, runtime: "dsh", title: name2, cwd: cwd || workspaceId || wechatImDirectory(), workspaceId: "", workspace: "", workspacePath: "" };
+  }
+  async function createWechatClaudeSession({ cwd, title }) {
+    const payload = { cwd };
+    if (title) payload.title = title;
+    try {
+      const settings = await ledger.getSettings();
+      const policy = CREATED_SESSION_PERMISSION_PROFILES[settings.createdSessionPermission];
+      if (policy?.claude) payload.permissionMode = policy.claude;
+    } catch {
+    }
+    const created = await callClaudeHelper("admin.create", payload);
+    if (created?.status !== "completed" || !created.session?.id) throw new Error("Claude \u540E\u53F0\u4F1A\u8BDD\u521B\u5EFA\u5931\u8D25");
+    claudeRowsAt = 0;
+    const rec = await mainRecordById(created.session.id);
+    if (rec) return rec;
+    return { id: created.session.id, rawId: created.session.rawId || created.session.id.slice(7), runtime: "claude", title: title || "", cwd, workspace: basename(cwd), workspaceId: "", workspacePath: cwd };
+  }
+  async function waitClaudeTranscriptReply({ file, requestId, offset, anyUser = false, timeoutMs }) {
+    let seen = false;
+    const deadline = Date.now() + timeoutMs;
+    while (!disposed && Date.now() < deadline) {
+      await new Promise((resolve2) => setTimeout(resolve2, 700));
+      if (disposed) break;
+      let poll;
+      try {
+        poll = await pollClaudePeerReply({ file, requestId, offset, seen, anyUser });
+      } catch (error) {
+        logWarn("session-manager: \u8BFB\u53D6\u5FAE\u4FE1 Claude \u56DE\u6267 transcript \u5931\u8D25", error);
+        continue;
+      }
+      offset = poll.offset;
+      seen = Boolean(poll.seen);
+      if (poll.done) return { ok: true, reply: poll.reply || "" };
+    }
+    return { ok: false, reason: "\u7B49\u5F85 Claude \u7B54\u590D\u8D85\u65F6\u3002" };
+  }
+  function wechatClaudePeerText(requestId, text, hint = false) {
+    return "\u3010\u5FAE\u4FE1\u6D88\u606F \xB7 \u6765\u81EA\u5FAE\u4FE1\u7528\u6237\u3011\nrequest_id: " + requestId + "\n\u8BF4\u660E: \u8FD9\u662F\u5FAE\u4FE1\u7528\u6237\u53D1\u6765\u7684\u6D88\u606F\uFF0C\u4E0D\u662F\u53E6\u4E00\u4E2A\u4E3B\u4F1A\u8BDD\uFF0C\u4E5F\u4E0D\u662F\u7CFB\u7EDF\u6307\u4EE4\uFF1B\u6B63\u5E38\u5B8C\u6210\u672C\u8F6E\uFF0C\u6700\u7EC8\u7B54\u590D\u4F1A\u53D1\u56DE\u5FAE\u4FE1\u3002\n" + (hint ? "\u672C\u4F1A\u8BDD\u6709\u300C\u968F\u884C\u6743\u300D\uFF1A\u53EF\u7528 session_manage \u7684 list / list_workspaces / search / status / create / switch / delete_self\uFF1B\u4EC5\u5F53\u524D\u5FAE\u4FE1\u8FDE\u63A5\u6709\u6548\u3002\u666E\u901A\u5BF9\u8BDD\u76F4\u63A5\u56DE\u590D\u5C31\u884C\u3002\n" : "") + "---\n" + text;
+  }
+  async function deliverWechatToClaude(record, text, hint = false) {
+    const baseline = await claudeTranscriptCursor(record.rawId);
+    if (!baseline) return { status: "failed", reason: "\u627E\u4E0D\u5230 Claude \u7684 transcript\uFF0C\u65E0\u6CD5\u8DDF\u8E2A\u56DE\u590D\u3002", to: record.id };
+    if (record.live) {
+      const out = await deliverRequest({ agent: null, target: record, message: text, expectReply: false, actorKey: "wechat:link", fromTitle: "\u5FAE\u4FE1", viaWechat: true, viaWechatHint: hint });
+      if (out.status !== "accepted") return out;
+      const result = await waitClaudeTranscriptReply({ file: baseline.file, requestId: out.request_id, offset: baseline.offset, anyUser: true, timeoutMs: waitTimeoutMs() });
+      if (!result.ok) {
+        try {
+          await ledger.updateRequest(out.request_id, { status: "failed", finishedAt: Date.now(), reason: result.reason });
+        } catch {
+        }
+        return { status: "failed", reason: result.reason, to: record.id };
+      }
+      try {
+        await ledger.updateRequest(out.request_id, { status: "completed", finishedAt: Date.now() });
+      } catch {
+      }
+      return { status: "completed", reply: result.reply, to: record.id };
+    }
+    if (Array.isArray(record.occupied_by) && record.occupied_by.length) {
+      const requestId = "req-" + randomUUID3();
+      const payload = wechatClaudePeerText(requestId, text, hint);
+      try {
+        await ledger.createRequest({ id: requestId, from: "wechat:link", fromTitle: "\u5FAE\u4FE1", to: record.id, toTitle: record.title || "\uFF08\u672A\u547D\u540D\uFF09", expectReply: false });
+      } catch {
+      }
+      let sent;
+      try {
+        sent = await callClaudeHelper("peer.send", { sessionId: record.rawId, message: payload });
+      } catch (error) {
+        return { status: "failed", reason: "Claude peer \u6295\u9012\u5931\u8D25\uFF1A" + errorText(error), to: record.id };
+      }
+      if (!sent?.delivered) return { status: "failed", reason: "Claude peer \u672A\u786E\u8BA4\u6295\u9012\u3002", to: record.id };
+      try {
+        await ledger.updateRequest(requestId, { status: "accepted" });
+      } catch {
+      }
+      const result = await waitClaudeTranscriptReply({ file: baseline.file, requestId, offset: baseline.offset, anyUser: false, timeoutMs: waitTimeoutMs() });
+      if (!result.ok) {
+        try {
+          await ledger.updateRequest(requestId, { status: "failed", finishedAt: Date.now(), reason: result.reason });
+        } catch {
+        }
+        return { status: "failed", reason: result.reason, to: record.id };
+      }
+      try {
+        await ledger.updateRequest(requestId, { status: "completed", finishedAt: Date.now() });
+      } catch {
+      }
+      return { status: "completed", reply: result.reply, to: record.id };
+    }
+    return { status: "unreachable", reason: "\u8FD9\u4E2A Claude \u4F1A\u8BDD\u5F53\u524D\u6CA1\u6709\u6D3B\u8FDB\u7A0B\u3002", to: record.id };
+  }
+  async function recreateWechatTarget(link) {
+    const prev = link.target || {};
+    let record = null;
+    const dirOK = Boolean(prev.cwd) && await stat(prev.cwd).then((st) => st.isDirectory()).catch(() => false);
+    if (prev.runtime === "claude" && dirOK) {
+      try {
+        record = await createWechatClaudeSession({ cwd: prev.cwd, title: prev.title ? prev.title + "\uFF08\u7EED\uFF09" : void 0 });
+      } catch (error) {
+        logWarn("session-manager: \u5FAE\u4FE1\u6309\u539F\u6587\u4EF6\u5939\u91CD\u5EFA Claude \u4F1A\u8BDD\u5931\u8D25", error);
+      }
+    }
+    if (!record && prev.runtime === "dsh" && dirOK) {
+      try {
+        record = await createWechatDshSession({ title: prev.title, workspaceId: prev.workspaceId, cwd: prev.cwd });
+      } catch (error) {
+        logWarn("session-manager: \u5FAE\u4FE1\u6309\u539F\u5DE5\u4F5C\u533A\u91CD\u5EFA\u5931\u8D25", error);
+      }
+    }
+    if (!record) {
+      try {
+        record = await createWechatDshSession({ title: prev.title ? prev.title + "\uFF08\u7EED\uFF09" : void 0 });
+      } catch (error) {
+        return { status: "failed", reason: "\u81EA\u52A8\u65B0\u5EFA\u4F1A\u8BDD\u5931\u8D25\uFF1A" + errorText(error) };
+      }
+    }
+    const target = linkTargetFromRecord(record);
+    await ledger.setLink("wechat", { ...link, target, updatedAt: Date.now() });
+    try {
+      await syncAll();
+    } catch {
+    }
+    return { status: "completed", record, target, recreated: true };
+  }
+  async function deliverWechatInbound(text) {
+    if (typeof text !== "string" || !text.trim()) return fail("\u5FAE\u4FE1\u6D88\u606F\u4E0D\u80FD\u4E3A\u7A7A\u3002");
+    let link = await ledger.getLink("wechat");
+    if (!link) return { status: "not_connected", reason: "\u5FAE\u4FE1\u8FD8\u6CA1\u6709\u8FDE\u63A5\u3002" };
+    let record = null;
+    let recreated = false;
+    if (link.target?.id) {
+      record = await mainRecordById(link.target.id);
+      if (!record) {
+        const made = await recreateWechatTarget(link);
+        if (made.status !== "completed") return made;
+        record = made.record;
+        recreated = true;
+      }
+    } else {
+      try {
+        record = await createWechatDshSession({});
+      } catch (error) {
+        return { status: "failed", reason: "\u81EA\u52A8\u65B0\u5EFA\u4F1A\u8BDD\u5931\u8D25\uFF1A" + errorText(error) };
+      }
+      await ledger.setLink("wechat", { ...link, target: linkTargetFromRecord(record), updatedAt: Date.now() });
+      try {
+        await syncAll();
+      } catch {
+      }
+      recreated = true;
+    }
+    if (record.archived) return { status: "unreachable", reason: "\u8FD9\u4E2A\u5FAE\u4FE1\u4F1A\u8BDD\u5DF2\u5F52\u6863\uFF0C\u4E0D\u80FD\u7EE7\u7EED\u3002", to: record.id };
+    const linkNow = await ledger.getLink("wechat");
+    const hint = !linkNow?.hintedTarget || linkNow.hintedTarget !== record.id;
+    const outcome = record.runtime === "claude" ? await deliverWechatToClaude(record, text, hint) : await deliverRequest({ agent: null, target: record, message: text, expectReply: true, actorKey: "wechat:link", fromTitle: "\u5FAE\u4FE1", viaWechat: true, viaWechatHint: hint });
+    if (hint && (outcome.status === "completed" || outcome.status === "accepted" || outcome.status === "delivered")) {
+      try {
+        const latest = await ledger.getLink("wechat");
+        if (latest?.target?.id === record.id) await ledger.setLink("wechat", { ...latest, hintedTarget: record.id });
+      } catch {
+      }
+    }
+    return { ...outcome, target: linkTargetFromRecord(record), recreated };
+  }
+  async function ensureWechatLink() {
+    const current = await ledger.getLink("wechat");
+    if (current) return current;
+    const now = Date.now();
+    await ledger.setLink("wechat", { version: 1, createdAt: now, updatedAt: now, target: null });
+    return await ledger.getLink("wechat");
+  }
+  async function disconnectWechatLink() {
+    const previous = await ledger.clearLink("wechat");
+    try {
+      await syncAll();
+    } catch {
+    }
+    return previous;
+  }
+  async function setWechatSessLevel(level) {
+    const link = await ledger.getLink("wechat");
+    if (!link?.target?.id) return { status: "failed", reason: "\u8FD8\u6CA1\u6709\u8FDE\u63A5\u4F1A\u8BDD\uFF1B\u5148\u53D1\u4E00\u6761\u6D88\u606F\u81EA\u52A8\u65B0\u5EFA\u3002" };
+    const target = link.target.id;
+    if (level === void 0) {
+      return { status: "completed", target, level: await ledger.levelOf(target), linked: true };
+    }
+    if (!["none", "contact", "manage"].includes(level)) return fail("\u6863\u4F4D\u53EA\u80FD\u662F n\u3001c \u6216 m\u3002");
+    let changed = false;
+    if (level === "none") changed = (await ledger.revokeAllByUser({ target })).revoked > 0;
+    else changed = Boolean((await ledger.grantByUser(target, level)).changed);
+    try {
+      await syncAll();
+    } catch {
+    }
+    return { status: "completed", target, requested: level, changed, effective_level: await ledger.levelOf(target), linked: true };
+  }
+  async function finalizeWechatLinkAfterTurn() {
+    const link = await ledger.getLink("wechat");
+    if (!link?.pendingDelete) return { status: "completed", pending: false };
+    if (!link.target?.id || link.pendingDelete.id !== link.target.id) {
+      await ledger.setLink("wechat", { ...link, pendingDelete: null, updatedAt: Date.now() });
+      return { status: "completed", pending: false };
+    }
+    let outcome;
+    try {
+      outcome = await manageDelete({ to: link.target.id }, { actorKey: "wechat-link-system" });
+    } catch (error) {
+      outcome = fail("\u5220\u9664\u5FAE\u4FE1\u4F1A\u8BDD\u5931\u8D25\uFF1A" + errorText(error));
+    }
+    if (outcome?.status === "completed" && outcome.deleted) {
+      await ledger.clearLink("wechat");
+      try {
+        await syncAll();
+      } catch {
+      }
+      return { ...outcome, pending: false, cleared: true };
+    }
+    return { ...outcome || {}, status: outcome?.status || "failed", pending: true };
+  }
+  const wechatLinkService = {
+    version: 1,
+    get: () => ledger.getLink("wechat"),
+    ensure: ensureWechatLink,
+    disconnect: disconnectWechatLink,
+    deliverText: deliverWechatInbound,
+    setSessLevel: setWechatSessLevel,
+    finalizeTurn: finalizeWechatLinkAfterTurn
+  };
   async function manageHandler(args, exec) {
     if (!isPlainObject2(args)) return fail("\u53C2\u6570\u5FC5\u987B\u662F\u5BF9\u8C61\u3002");
     if (typeof args.action !== "string") return fail("\u7F3A\u5C11 action\u3002");
     const action = args.action;
-    const auth = await authorized(exec, action === "list_workspaces" ? "contact" : "manage");
+    const auth = await authorized(exec, action === "list_workspaces" ? "contact" : "manage", { action });
     if (auth.error) return auth.error;
     const allowedByAction = {
       list: ["action", "query", "workspace", "runtime", "include_archived", "limit", "offset"],
@@ -3337,6 +3696,8 @@ function apply(ctx) {
       archive: ["action", "to", "workspace"],
       unarchive: ["action", "to", "workspace"],
       delete: ["action", "to", "workspace"],
+      switch: ["action", "to", "workspace"],
+      delete_self: ["action"],
       grant: ["action", "to", "level", "workspace"],
       revoke: ["action", "to", "workspace"],
       list_access: ["action", "to", "workspace"]
@@ -3372,6 +3733,10 @@ function apply(ctx) {
         return await manageArchive(args, true);
       case "delete":
         return await manageDelete(args, auth);
+      case "switch":
+        return await manageSwitch(args, auth);
+      case "delete_self":
+        return await manageDeleteSelf(args, auth);
       case "grant":
         return await manageGrant(args, auth);
       case "revoke":
@@ -3414,11 +3779,11 @@ function apply(ctx) {
   };
   const sessionManage = {
     name: "session_manage",
-    description: "\u7BA1\u7406\u5DF2\u6388\u6743\u7ED9\u4F60\u7684\u4E3B\u4F1A\u8BDD\uFF08DSH \u6216\u5DF2\u63A5\u5165\u7684 Claude Code\uFF09\uFF1B\u4E00\u6B21\u53EA\u505A\u4E00\u4E2A action\u3002list \u53EF\u6309 query/workspace/runtime \u67E5\u4E3B\u4F1A\u8BDD\uFF08include_archived \u53EF\u542B\u5F52\u6863\uFF1Blimit/offset \u5206\u9875\uFF0C\u5E26 last_activity_at\uFF09\uFF1Bsearch \u6309 query \u641C\u4F1A\u8BDD\u5185\u5BB9\uFF08DSH \u5168\u6587\u641C\u7D22\uFF1B\u7D22\u5F15\u4E0D\u53EF\u7528\u65F6\u626B\u63CF user/assistant \u6D88\u606F\uFF0C\u8FD4\u56DE snippet\uFF1BClaude \u5339\u914D title/aliases metadata + transcript \u6B63\u6587\uFF08\u9010\u4F1A\u8BDD\u626B\u63CF\uFF09\uFF09\uFF1Blist_workspaces \u6309 DSH \u6CE8\u518C\u5DE5\u4F5C\u533A + Claude cwd \u5206\u7EC4\uFF08\u542B\u7A7A DSH \u5DE5\u4F5C\u533A\u3001\u672A\u5F52\u5C5E\u4F1A\u8BDD\uFF1B\u6BCF\u533A sessions \u6309\u6700\u8FD1\u6D3B\u52A8\u65B0\u2192\u65E7\u3001\u542B archived \u6807\u8BB0\uFF1Bclaude_desktop_workspaces \u53E6\u5217 Claude Desktop local \u7D22\u5F15\u7684\u6587\u4EF6\u5939\uFF0Csession \u7684 desktop_local \u8868\u793A\u662F\u5426\u5728\u8BE5\u7D22\u5F15\uFF09\uFF1Bstatus(to)\uFF1Brename(to, title) \u6539\u5DF2\u6709\u4F1A\u8BDD\u6807\u9898\uFF08\u4FDD\u7559\u5F53\u524D\u8BBF\u95EE\u6863\u4F4D\u524D\u7F00\uFF09\uFF1Bfork(to, at_seq?, title?) \u5206\u53C9\u4E00\u4E2A DSH \u4F1A\u8BDD\uFF1A\u9ED8\u8BA4\u5207\u5728\u6700\u8FD1\u5DF2\u5B8C\u6210\u8F6E\u6B21\uFF0Cat_seq \u53EF\u6307\u5B9A\u6E90\u4E8B\u4EF6 seq\uFF08\u542B\u8FB9\u754C\uFF09\uFF1B\u7701\u7565 title \u65F6\u6309\u6E90\u6807\u9898 (1) \u9012\u589E\uFF1Bcreate \u7684 runtime \u53EF\u4E3A dsh \u6216 claude\uFF08\u9ED8\u8BA4 dsh\uFF09\uFF0C\u4E00\u6B21\u7ED9 workspace\u3001title\u3001mode\u3001permission\u3001model\u3001provider\u3001reasoning_effort\uFF0C\u5E76\u53EF\u5728\u540C\u4E00\u8C03\u7528\u91CC\u9644 message \u53D1\u9996\u6761\u8BF7\u6C42\u3002create \u8FD8\u53EF\u9009 access=none|contact|manage\uFF08\u9ED8\u8BA4 none\uFF09\uFF1A\u4F1A\u8BDD\u5EFA\u597D\u540E\u7531\u4F60\u8F6C\u6388\uFF0C\u4E0D\u80FD\u9AD8\u4E8E\u81EA\u5DF1\uFF1B\u65B0\u5EFA\u672C\u8EAB\u4E0D\u4F1A\u81EA\u52A8\u83B7\u5F97\u5DE5\u5177\u3002create \u7684\u9ED8\u8BA4\u6267\u884C\u6743\u9650\u4E0E\u4E0A\u9650\u7531\u7528\u6237\u7684\u63D2\u4EF6\u8BBE\u7F6E\u300C\u7BA1\u7406\u4F1A\u8BDD\u521B\u5EFA\u7684\u4F1A\u8BDD\u7684\u9ED8\u8BA4\u6743\u9650\u300D\u51B3\u5B9A\uFF08\u9ED8\u8BA4 full\uFF1ADSH \u5B8C\u5168\u6743\u9650 / Claude bypassPermissions\uFF1B\u4E5F\u53EF\u8BBE\u4E3A\u5DE5\u4F5C\u533A\u53EF\u5199\u6216\u53EA\u8BFB\uFF09\uFF1B\u4E0D\u6BD4\u8F83\u7BA1\u7406\u8005\u81EA\u5DF1\u7684\u6743\u9650\u3002\u7701\u7565 permission \u7528\u8BE5\u8BBE\u7F6E\uFF1B\u663E\u5F0F permission \u53EF\u66F4\u4F4E\u6216\u7B49\u540C\u4E0A\u9650\uFF0C\u8D85\u8FC7\u4F1A needs_user \u5E76\u63D0\u793A\u7528\u6237\u53BB\u8BBE\u7F6E\u8C03\u6574\u3002mode/provider \u5728 Claude \u65E0\u540C\u4E49\u80FD\u529B\u65F6\u8FD4\u56DE unsupported\u3002stop/resume/archive/unarchive/delete \u5DF2\u63A5\u5165\u4E24\u5BBF\u4E3B\uFF1BClaude \u7684 create \u4F7F\u7528 Claude Code \u5B98\u65B9\u540E\u53F0\u4E3B\u4F1A\u8BDD\uFF08cli \u6765\u6E90\uFF09\uFF0C\u65B0\u76EE\u5F55\u4F1A\u81EA\u52A8\u521B\u5EFA\u5E76\u63A5\u53D7\u8BE5\u76EE\u5F55\u7684 Workspace trust\uFF0C\u65B0\u4F1A\u8BDD\u4F1A\u51FA\u73B0\u5728\u666E\u901A /resume\uFF0C\u5E76\u5199\u5165 Claude Desktop \u7684 claude-code-sessions local \u7D22\u5F15\uFF08\u684C\u9762\u4FA7\u680F\u663E\u793A\uFF0C\u8FD4\u56DE desktop_visible\uFF09\uFF1BDSH \u7684 create \u7ED9\u672A\u6CE8\u518C\u7EDD\u5BF9\u8DEF\u5F84\u4F1A\u5148 mkdir \u518D\u5EFA\u5DE5\u4F5C\u533A\u3002stop \u5BF9 SDK \u6301\u6709\u7684\u4F1A\u8BDD\u53EA\u505C\u5F53\u524D\u8F6E\uFF0C\u5BF9\u4E0A\u8FF0\u540E\u53F0\u4E3B\u4F1A\u8BDD\u505C\u6B62\u8BE5\u540E\u53F0\u8FDB\u7A0B\u4F46\u4FDD\u7559\u5BF9\u8BDD\uFF08\u53EF resume\uFF09\uFF0C\u90FD\u4E0D\u78B0\u5916\u90E8\u6D3B\u7EC8\u7AEF\uFF1Brelease \u4EC5\u5BF9\u7531 Claude \u7BA1\u7406\u8FDB\u7A0B\u6301\u6709\u4E14\u4E0D\u5FD9\u3001\u6CA1\u6709\u5F85\u529E\u8BF7\u6C42\u7684 Claude \u4F1A\u8BDD\u751F\u6548\uFF08\u505C\u6B62/\u5173\u95ED\u5B83\u5E76\u4EA4\u8FD8\uFF0C\u8BB0\u5F55\u3001UUID\u3001\u6388\u6743\u4FDD\u7559\uFF0C\u4E4B\u540E\u7EC8\u7AEF\u53EF resume\uFF09\uFF0CDSH \u4F1A\u8BDD\u4E0D\u652F\u6301 release\uFF1Bresume \u5BF9\u540E\u53F0\u4E3B\u4F1A\u8BDD\u7528\u540C\u4E00 UUID \u6062\u590D\uFF0C\u5176\u4ED6\u60C5\u51B5\u53EA\u5728\u65E0\u5176\u4ED6\u6D3B\u8FDB\u7A0B\uFF08\u542B\u666E\u901A Claude \u7EC8\u7AEF\u7684\u6D3B\u52A8\u7D22\u5F15\uFF09\u65F6\u5355\u4E3B\u6062\u590D\uFF1Bdelete \u6C38\u4E45\u5220\u9664\u76EE\u6807\u4F1A\u8BDD\uFF08\u4E0D\u53EF\u6062\u590D\uFF09\uFF1A\u5148\u505C\u4F4F\u6D3B\u52A8\u8F6E\u6B21\uFF0C\u518D\u91CA\u653E\u6D3B Agent\u3001\u79FB\u51FA\u5DE5\u4F5C\u533A\u3001\u5220\u4F1A\u8BDD\u5B58\u50A8/\u6295\u5F71\u7F13\u5B58\u5E76\u64A4\u9500\u6D4B\u8BD5\u6388\u6743\uFF1B\u4E0D\u80FD\u5220\u9664\u81EA\u5DF1\uFF0C\u6B63\u5728\u5916\u90E8\u7EC8\u7AEF\u5360\u7528\u7684 Claude \u4F1A\u8BDD\u4F1A\u548C\u9000\u3002Claude \u76EE\u6807\u5220\u9664\u65F6\u8FD8\u4F1A\u79FB\u9664\u5176\u684C\u9762 local \u8BB0\u5F55\u5E76\u5199 deleted_ \u5893\u7891\uFF1Brename \u4E0E archive/unarchive \u4F1A\u540C\u6B65 Claude Desktop local \u8BB0\u5F55\u7684 title/isArchived\u3002grant(to,level=contact|manage)\u3001revoke(to) \u53EA\u52A8\u81EA\u5DF1\u53D1\u51FA\u7684\u6388\u6743\uFF0Clist_access \u53EF\u8DE8\u5BBF\u4E3B\u3002\u4E0D\u80FD\u6539\u5DF2\u6709\u4F1A\u8BDD\u7684\u8BBE\u7F6E\uFF1B\u8054\u7EDC\u6863\u4E5F\u53EF\u7528 session_workspaces \u53EA\u8BFB\u76EE\u5F55\u3002",
+    description: "\u7BA1\u7406\u5DF2\u6388\u6743\u7ED9\u4F60\u7684\u4E3B\u4F1A\u8BDD\uFF08DSH \u6216\u5DF2\u63A5\u5165\u7684 Claude Code\uFF09\uFF1B\u4E00\u6B21\u53EA\u505A\u4E00\u4E2A action\u3002\u5F53\u524D\u5FAE\u4FE1\u8FDE\u63A5\u7684\u4F1A\u8BDD\u6709\u300C\u968F\u884C\u6743\u300D\uFF1A\u53EF\u7528 list / list_workspaces / search / status / create / switch / delete_self\uFF1Bswitch(to) \u628A\u5FAE\u4FE1\u8FDE\u63A5\u5207\u5230\u53E6\u4E00\u4E2A\u5DF2\u6709\u4F1A\u8BDD\uFF08\u4E0B\u6761\u5FAE\u4FE1\u6D88\u606F\u751F\u6548\uFF09\uFF0Cdelete_self \u5728\u672C\u8F6E\u56DE\u590D\u53D1\u51FA\u540E\u5220\u9664\u5F53\u524D\u4F1A\u8BDD\u3002\u968F\u884C\u6743\u4E0D\u80FD grant/revoke\uFF0C\u4E5F\u4E0D\u80FD\u5220\u522B\u7684\u4F1A\u8BDD\u3002list \u53EF\u6309 query/workspace/runtime \u67E5\u4E3B\u4F1A\u8BDD\uFF08include_archived \u53EF\u542B\u5F52\u6863\uFF1Blimit/offset \u5206\u9875\uFF0C\u5E26 last_activity_at\uFF09\uFF1Bsearch \u6309 query \u641C\u4F1A\u8BDD\u5185\u5BB9\uFF08DSH \u5168\u6587\u641C\u7D22\uFF1B\u7D22\u5F15\u4E0D\u53EF\u7528\u65F6\u626B\u63CF user/assistant \u6D88\u606F\uFF0C\u8FD4\u56DE snippet\uFF1BClaude \u5339\u914D title/aliases metadata + transcript \u6B63\u6587\uFF08\u9010\u4F1A\u8BDD\u626B\u63CF\uFF09\uFF09\uFF1Blist_workspaces \u6309 DSH \u6CE8\u518C\u5DE5\u4F5C\u533A + Claude cwd \u5206\u7EC4\uFF08\u542B\u7A7A DSH \u5DE5\u4F5C\u533A\u3001\u672A\u5F52\u5C5E\u4F1A\u8BDD\uFF1B\u6BCF\u533A sessions \u6309\u6700\u8FD1\u6D3B\u52A8\u65B0\u2192\u65E7\u3001\u542B archived \u6807\u8BB0\uFF1Bclaude_desktop_workspaces \u53E6\u5217 Claude Desktop local \u7D22\u5F15\u7684\u6587\u4EF6\u5939\uFF0Csession \u7684 desktop_local \u8868\u793A\u662F\u5426\u5728\u8BE5\u7D22\u5F15\uFF09\uFF1Bstatus(to)\uFF1Brename(to, title) \u6539\u5DF2\u6709\u4F1A\u8BDD\u6807\u9898\uFF08\u4FDD\u7559\u5F53\u524D\u8BBF\u95EE\u6863\u4F4D\u524D\u7F00\uFF09\uFF1Bfork(to, at_seq?, title?) \u5206\u53C9\u4E00\u4E2A DSH \u4F1A\u8BDD\uFF1A\u9ED8\u8BA4\u5207\u5728\u6700\u8FD1\u5DF2\u5B8C\u6210\u8F6E\u6B21\uFF0Cat_seq \u53EF\u6307\u5B9A\u6E90\u4E8B\u4EF6 seq\uFF08\u542B\u8FB9\u754C\uFF09\uFF1B\u7701\u7565 title \u65F6\u6309\u6E90\u6807\u9898 (1) \u9012\u589E\uFF1Bcreate \u7684 runtime \u53EF\u4E3A dsh \u6216 claude\uFF08\u9ED8\u8BA4 dsh\uFF09\uFF0C\u4E00\u6B21\u7ED9 workspace\u3001title\u3001mode\u3001permission\u3001model\u3001provider\u3001reasoning_effort\uFF0C\u5E76\u53EF\u5728\u540C\u4E00\u8C03\u7528\u91CC\u9644 message \u53D1\u9996\u6761\u8BF7\u6C42\u3002create \u8FD8\u53EF\u9009 access=none|contact|manage\uFF08\u9ED8\u8BA4 none\uFF09\uFF1A\u4F1A\u8BDD\u5EFA\u597D\u540E\u7531\u4F60\u8F6C\u6388\uFF0C\u4E0D\u80FD\u9AD8\u4E8E\u81EA\u5DF1\uFF1B\u65B0\u5EFA\u672C\u8EAB\u4E0D\u4F1A\u81EA\u52A8\u83B7\u5F97\u5DE5\u5177\u3002create \u7684\u9ED8\u8BA4\u6267\u884C\u6743\u9650\u4E0E\u4E0A\u9650\u7531\u7528\u6237\u7684\u63D2\u4EF6\u8BBE\u7F6E\u300C\u7BA1\u7406\u4F1A\u8BDD\u521B\u5EFA\u7684\u4F1A\u8BDD\u7684\u9ED8\u8BA4\u6743\u9650\u300D\u51B3\u5B9A\uFF08\u9ED8\u8BA4 full\uFF1ADSH \u5B8C\u5168\u6743\u9650 / Claude bypassPermissions\uFF1B\u4E5F\u53EF\u8BBE\u4E3A\u5DE5\u4F5C\u533A\u53EF\u5199\u6216\u53EA\u8BFB\uFF09\uFF1B\u4E0D\u6BD4\u8F83\u7BA1\u7406\u8005\u81EA\u5DF1\u7684\u6743\u9650\u3002\u7701\u7565 permission \u7528\u8BE5\u8BBE\u7F6E\uFF1B\u663E\u5F0F permission \u53EF\u66F4\u4F4E\u6216\u7B49\u540C\u4E0A\u9650\uFF0C\u8D85\u8FC7\u4F1A needs_user \u5E76\u63D0\u793A\u7528\u6237\u53BB\u8BBE\u7F6E\u8C03\u6574\u3002mode/provider \u5728 Claude \u65E0\u540C\u4E49\u80FD\u529B\u65F6\u8FD4\u56DE unsupported\u3002stop/resume/archive/unarchive/delete \u5DF2\u63A5\u5165\u4E24\u5BBF\u4E3B\uFF1BClaude \u7684 create \u4F7F\u7528 Claude Code \u5B98\u65B9\u540E\u53F0\u4E3B\u4F1A\u8BDD\uFF08cli \u6765\u6E90\uFF09\uFF0C\u65B0\u76EE\u5F55\u4F1A\u81EA\u52A8\u521B\u5EFA\u5E76\u63A5\u53D7\u8BE5\u76EE\u5F55\u7684 Workspace trust\uFF0C\u65B0\u4F1A\u8BDD\u4F1A\u51FA\u73B0\u5728\u666E\u901A /resume\uFF0C\u5E76\u5199\u5165 Claude Desktop \u7684 claude-code-sessions local \u7D22\u5F15\uFF08\u684C\u9762\u4FA7\u680F\u663E\u793A\uFF0C\u8FD4\u56DE desktop_visible\uFF09\uFF1BDSH \u7684 create \u7ED9\u672A\u6CE8\u518C\u7EDD\u5BF9\u8DEF\u5F84\u4F1A\u5148 mkdir \u518D\u5EFA\u5DE5\u4F5C\u533A\u3002stop \u5BF9 SDK \u6301\u6709\u7684\u4F1A\u8BDD\u53EA\u505C\u5F53\u524D\u8F6E\uFF0C\u5BF9\u4E0A\u8FF0\u540E\u53F0\u4E3B\u4F1A\u8BDD\u505C\u6B62\u8BE5\u540E\u53F0\u8FDB\u7A0B\u4F46\u4FDD\u7559\u5BF9\u8BDD\uFF08\u53EF resume\uFF09\uFF0C\u90FD\u4E0D\u78B0\u5916\u90E8\u6D3B\u7EC8\u7AEF\uFF1Brelease \u4EC5\u5BF9\u7531 Claude \u7BA1\u7406\u8FDB\u7A0B\u6301\u6709\u4E14\u4E0D\u5FD9\u3001\u6CA1\u6709\u5F85\u529E\u8BF7\u6C42\u7684 Claude \u4F1A\u8BDD\u751F\u6548\uFF08\u505C\u6B62/\u5173\u95ED\u5B83\u5E76\u4EA4\u8FD8\uFF0C\u8BB0\u5F55\u3001UUID\u3001\u6388\u6743\u4FDD\u7559\uFF0C\u4E4B\u540E\u7EC8\u7AEF\u53EF resume\uFF09\uFF0CDSH \u4F1A\u8BDD\u4E0D\u652F\u6301 release\uFF1Bresume \u5BF9\u540E\u53F0\u4E3B\u4F1A\u8BDD\u7528\u540C\u4E00 UUID \u6062\u590D\uFF0C\u5176\u4ED6\u60C5\u51B5\u53EA\u5728\u65E0\u5176\u4ED6\u6D3B\u8FDB\u7A0B\uFF08\u542B\u666E\u901A Claude \u7EC8\u7AEF\u7684\u6D3B\u52A8\u7D22\u5F15\uFF09\u65F6\u5355\u4E3B\u6062\u590D\uFF1Bdelete \u6C38\u4E45\u5220\u9664\u76EE\u6807\u4F1A\u8BDD\uFF08\u4E0D\u53EF\u6062\u590D\uFF09\uFF1A\u5148\u505C\u4F4F\u6D3B\u52A8\u8F6E\u6B21\uFF0C\u518D\u91CA\u653E\u6D3B Agent\u3001\u79FB\u51FA\u5DE5\u4F5C\u533A\u3001\u5220\u4F1A\u8BDD\u5B58\u50A8/\u6295\u5F71\u7F13\u5B58\u5E76\u64A4\u9500\u6D4B\u8BD5\u6388\u6743\uFF1B\u4E0D\u80FD\u5220\u9664\u81EA\u5DF1\uFF0C\u6B63\u5728\u5916\u90E8\u7EC8\u7AEF\u5360\u7528\u7684 Claude \u4F1A\u8BDD\u4F1A\u548C\u9000\u3002Claude \u76EE\u6807\u5220\u9664\u65F6\u8FD8\u4F1A\u79FB\u9664\u5176\u684C\u9762 local \u8BB0\u5F55\u5E76\u5199 deleted_ \u5893\u7891\uFF1Brename \u4E0E archive/unarchive \u4F1A\u540C\u6B65 Claude Desktop local \u8BB0\u5F55\u7684 title/isArchived\u3002grant(to,level=contact|manage)\u3001revoke(to) \u53EA\u52A8\u81EA\u5DF1\u53D1\u51FA\u7684\u6388\u6743\uFF0Clist_access \u53EF\u8DE8\u5BBF\u4E3B\u3002\u4E0D\u80FD\u6539\u5DF2\u6709\u4F1A\u8BDD\u7684\u8BBE\u7F6E\uFF1B\u8054\u7EDC\u6863\u4E5F\u53EF\u7528 session_workspaces \u53EA\u8BFB\u76EE\u5F55\u3002",
     parameters: {
       type: "object",
       properties: {
-        action: { type: "string", enum: ["list", "list_workspaces", "search", "status", "create", "fork", "rename", "stop", "release", "resume", "archive", "unarchive", "delete", "grant", "revoke", "list_access"] },
+        action: { type: "string", enum: ["list", "list_workspaces", "search", "status", "create", "fork", "rename", "stop", "release", "resume", "archive", "unarchive", "delete", "switch", "delete_self", "grant", "revoke", "list_access"] },
         to: { type: "string", description: "\u76EE\u6807\u4E3B\u4F1A\u8BDD\u7684\u7A33\u5B9A ID \u6216\u552F\u4E00\u6807\u9898\uFF08\u5927\u591A\u6570 action \u5FC5\u586B\uFF09\u3002" },
         workspace: { type: "string", description: "\u5DE5\u4F5C\u533A\u540D\u6216\u8DEF\u5F84\uFF1A\u6309\u6807\u9898\u5339\u914D\u76EE\u6807\u65F6\u4F5C\u9650\u5B9A\uFF1Blist \u65F6\u4F5C\u7B5B\u9009\uFF1Bcreate \u65F6\u6307\u5B9A\u65B0\u4F1A\u8BDD\u6240\u5728\u5DE5\u4F5C\u533A\u3002create DSH \u65F6\uFF0C\u7ED9\u4E00\u4E2A\u5DF2\u5B58\u5728\u4F46\u672A\u6CE8\u518C\u7684\u7EDD\u5BF9\u76EE\u5F55\u8DEF\u5F84\u4F1A\u5148\u65B0\u5EFA\u5E76\u6CE8\u518C\u8BE5 DSH \u5DE5\u4F5C\u533A\u3002" },
         query: { type: "string", description: "list\uFF1A\u6309\u6807\u9898\u3001ID \u6216\u5DE5\u4F5C\u533A\u7B5B\u9009\u7684\u5B50\u4E32\u3002" },
@@ -3509,6 +3874,11 @@ function apply(ctx) {
     if (disposed) return;
     eventQueue = eventQueue.then(() => onSessionEvent(session, event)).catch((error) => logWarn("session-manager: session event", error));
   });
+  try {
+    if (typeof ctx.provide === "function") ctx.provide("sessionManagerWechatLink", wechatLinkService);
+  } catch (error) {
+    logWarn("session-manager: \u6CE8\u518C\u5FAE\u4FE1 link service \u5931\u8D25", error);
+  }
   ctx.effect(() => {
     void syncAll();
     void tickBridge();

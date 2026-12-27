@@ -193,6 +193,7 @@ async function harness({ waitMs = 1200, callerPermission = 'workspace-write', de
     webServer: h.webServer,
     connection: h.connection,
     logger: { warn() {} },
+    provide(name, service) { h.provided = h.provided || {}; h.provided[name] = service; return () => { if (h.provided && h.provided[name] === service) delete h.provided[name] } },
     effect(fn) { const dispose = fn(); if (typeof dispose === 'function') h.cleanups.push(dispose); return () => {} },
     on(event, handler) { if (!h.handlers.has(event)) h.handlers.set(event, []); h.handlers.get(event).push(handler); return () => {} },
     emit() {},
@@ -1102,4 +1103,102 @@ test('search fallback：session-query 索引被禁用时扫描 readSession 事�
   assert.equal(hit.match_seq, 3)
   assert.equal(hit.match_time, 999)
   assert.ok(hit.snippet.includes('话题乙'))
+})
+
+
+const wechatLinkTarget = (id, title, cwd, workspace, workspaceId) => ({
+  id, runtime: 'dsh', rawId: id.slice(4), title, cwd,
+  workspace: workspace || '', workspaceId: workspaceId || '', workspacePath: cwd || '',
+})
+
+test('随行权：当前微信目标没有静态档位也能用白名单 session_manage；switch 移动指针，离开后回收', async () => {
+  const h = await harness({ waitMs: 30 })
+  try {
+    assert.equal(await h.ledger.levelOf('dsh:a'), 'none')
+    assert.deepEqual(h.registry.getAll(h.a).map(tool => tool.name), [], '没有授权时不暴露 session_manager 工具')
+    await h.ledger.setLink('wechat', {
+      version: 1, target: wechatLinkTarget('dsh:a', '甲主会话', '/work/a', '工作区甲', 'ws-a'),
+    })
+    await until(() => Boolean(h.tool(h.a, 'session_manage')), '随行权出现 session_manage')
+    const names = h.registry.getAll(h.a).map(tool => tool.name)
+    assert.ok(names.includes('session_manage'))
+    assert.ok(!names.includes('session_task'), '随行权不开放 session_task')
+    const list = await h.invoke(h.a, 'session_manage', { action: 'list' })
+    assert.equal(list.status, 'completed')
+    assert.equal(list.your_access, 'linked')
+    assert.equal(list.linked, true)
+    const write = await h.invoke(h.a, 'session_manage', { action: 'create', runtime: 'dsh', access: 'contact' })
+    assert.equal(write.status, 'failed')
+    assert.match(write.reason, /随行权/)
+    const fork = await h.invoke(h.a, 'session_manage', { action: 'fork', to: 'dsh:b' })
+    assert.equal(fork.status, 'failed')
+    const switched = await h.invoke(h.a, 'session_manage', { action: 'switch', to: 'dsh:b' })
+    assert.equal(switched.status, 'completed')
+    assert.equal(switched.changed, true)
+    assert.equal((await h.ledger.getLink('wechat')).target.id, 'dsh:b')
+    await until(() => !h.tool(h.a, 'session_manage'), '旧目标失去随行权')
+    await until(() => Boolean(h.tool(h.b, 'session_manage')), '新目标得到随行权')
+    assert.equal(await h.ledger.levelOf('dsh:a'), 'none')
+    assert.equal(await h.ledger.levelOf('dsh:b'), 'none')
+  } finally { await h.cleanup() }
+})
+
+test('随行权断开后恢复原静态档位：contact 仍在、session_manage 收回', async () => {
+  const h = await harness({ waitMs: 30 })
+  try {
+    await h.ledger.grantByUser('dsh:a', 'contact')
+    await h.ledger.setLink('wechat', {
+      version: 1, target: wechatLinkTarget('dsh:a', '甲主会话', '/work/a', '工作区甲', 'ws-a'),
+    })
+    await until(() => Boolean(h.tool(h.a, 'session_manage')), 'contact 加随行权出现 manage')
+    assert.ok(h.tool(h.a, 'session_task'))
+    await h.ledger.clearLink('wechat')
+    await until(() => !h.tool(h.a, 'session_manage'), '断开后收回 manage')
+    assert.ok(h.tool(h.a, 'session_task'), '原 contact 档位还在')
+    assert.equal(await h.ledger.levelOf('dsh:a'), 'contact')
+  } finally { await h.cleanup() }
+})
+
+test('微信首条消息：没有 target 时自动新建 DSH 未分组会话（$DSH_HOME/im），并带微信来源与随行权文本', async () => {
+  const h = await harness({ waitMs: 30 })
+  const oldHome = process.env.DSH_HOME
+  try {
+    const service = h.provided?.sessionManagerWechatLink
+    assert.ok(service, 'sessionManagerWechatLink service 应通过 ctx.provide 暴露')
+    process.env.DSH_HOME = join(h.dir, 'dshhome')
+    const originalCreate = h.sessionController.create
+    h.sessionController.create = async request => {
+      if (request.cwd && request.workspaceId === undefined) {
+        const id = 'new-' + h.nextId++
+        h.sessions.set(id, { header: { id, cwd: request.cwd, origin: 'standard' }, live: true })
+        h.addAgent(id, { title: '', cwd: request.cwd, permission: 'workspace-write' })
+        h.titles.delete(id)
+        const agent = h.agents.get(id)
+        agent.steer = async relay => { h.wechatRelay = relay; return true }
+        return { sessionId: id }
+      }
+      return originalCreate(request)
+    }
+    await h.ledger.setLink('wechat', { version: 1, target: null })
+    const outcome = await service.deliverText('第一句来自微信的话')
+    assert.equal(outcome.status, 'accepted')
+    const link = await h.ledger.getLink('wechat')
+    assert.ok(link.target?.id, '首条消息后写回 target')
+    assert.equal(link.target.runtime, 'dsh')
+    assert.equal(link.target.workspaceId, '')
+    assert.equal(link.target.cwd, join(h.dir, 'dshhome', 'im'))
+    assert.match(link.target.title, /^微信会话/)
+    assert.ok(h.wechatRelay, '消息投给了目标会话')
+    assert.match(h.wechatRelay.source.form, /wechat/)
+    assert.equal(h.wechatRelay.source.purpose, 'wechat')
+    const relayText = h.wechatRelay.content.map(part => part.text || '').join('\n')
+    assert.match(relayText, /【微信消息 · 来自微信用户】/)
+    assert.match(relayText, /第一句来自微信的话/)
+    const set = await service.setSessLevel('contact')
+    assert.equal(set.status, 'completed')
+    assert.equal(set.effective_level, 'contact')
+  } finally {
+    if (oldHome === undefined) delete process.env.DSH_HOME; else process.env.DSH_HOME = oldHome
+    await h.cleanup()
+  }
 })

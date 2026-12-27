@@ -100,7 +100,7 @@ export async function claudeTranscriptCursor(sessionId, { env = process.env } = 
   return best ? { file: best.file, offset: best.offset } : null
 }
 
-export async function pollClaudePeerReply({ file, requestId, offset = 0, seen = false } = {}) {
+export async function pollClaudePeerReply({ file, requestId, offset = 0, seen = false, anyUser = false } = {}) {
   if (!file || !requestId) return { offset, seen, done: false, reply: '' }
   let handle
   try { handle = await fs.open(file, 'r') } catch (error) {
@@ -130,7 +130,7 @@ export async function pollClaudePeerReply({ file, requestId, offset = 0, seen = 
       try { event = JSON.parse(line) } catch { continue }
       const text = transcriptMessageText(event.message)
       if (!seen) {
-        if (event.type === 'user' && event.isMeta === true && event.origin?.kind === 'peer' && text.includes(requestId)) seen = true
+        if (event.type === 'user' && text.includes(requestId) && (anyUser || (event.isMeta === true && event.origin?.kind === 'peer'))) seen = true
         continue
       }
       if (event.type === 'assistant' && event.isSidechain !== true) {

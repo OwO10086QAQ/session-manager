@@ -101,6 +101,7 @@ async function dispatch(method, a) {
     case 'ledger.levels': return { value: [...(await ledger.levels()).entries()] }
     case 'ledger.getSettings': return { value: await ledger.getSettings() }
     case 'ledger.levelOf': return { value: await ledger.levelOf(a.key) }
+    case 'ledger.getLink': return { value: await ledger.getLink(a.surface || 'wechat') }
     case 'ledger.listGrants': return { value: await ledger.listGrants(a.options || {}) }
     case 'ledger.listRequests': return { value: await ledger.listRequests() }
     case 'ledger.getRequest': return { value: await ledger.getRequest(a.id) }

@@ -5,3 +5,6 @@ coverage/
 packages/claude-session-manager/.claude-plugin/types/
 packages/claude-session-manager/tests/.e2e-*
 
+# intentionally vendored QR packages for dsh-wechat-link
+!packages/dsh-wechat-link/vendor/node_modules/
+!packages/dsh-wechat-link/vendor/node_modules/**

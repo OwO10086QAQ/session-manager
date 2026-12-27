@@ -1,6 +1,6 @@
 # 实现状态与验证记录（2026-12-24，更新至 2026-12-27）
 
-> 未实现设计（2026-12-27）：微信直连会话 + 随行权，见 [WECHAT_LINK_DESIGN.md](WECHAT_LINK_DESIGN.md)。该文只是设计草案，不代表下面已支持的能力。
+> 已实现（2026-12-27）：微信直连会话 + 随行权，见 [WECHAT_LINK_DESIGN.md](WECHAT_LINK_DESIGN.md)。设置页「微信」扫码 → 首条消息自动新建 DSH 未分组 → 随行权；细节、验证与边界见下文「微信直连会话 + 随行权」。
 
 
 > 按 v0.3 三份设计落第一版可安装、可测试的实现。下面只把已验证的能力列为支持；设计稿仍保留理想边界，本文件记录目前真正落地了什么。
@@ -242,9 +242,26 @@
 6. **Claude 工具可见性**：未授权会话由 tool.offer 隐藏，无提示词/工具可见；授权后出现、恢复后首刷、撤销后下一调用拒均有测试/实测。宿主界面里旧工具文字何时消失由 Claude 缓存决定，不能承诺字面即时，也不作为权限边界。
 7. **Claude admin helper** 是本机 Node 子进程 + 本机会话 socket；Claude 进程需要 `node`。对不存在的新目录 create 会自动 mkdir 并写该目录的 `hasTrustDialogAccepted=true`（用户口头授权 manager 开新项目）；其它工具审批仍按所选 `permissionMode` 和 Claude 规则执行。
 
+
+## 微信直连会话 +「随行权」（2026-12-27，v1）
+
+- **新插件 `packages/dsh-wechat-link`**：DSH 设置页加独立「微信」section（order 712），不出现其它 IM 渠道、不出现「先选会话」。点「扫描二维码连接」→ host `beginLogin` → `qrcode` 内容在 host 用 vendored `qrcode` 生成 PNG data URL（5 分钟倒计时）；支持 wait/scaned/verifycode/expired 状态与重新生成/取消。登录 token 自己的 `~/.dsh/integrations/dsh-wechat-link/account.json`（0600），不读写 dsh-im 配置；dsh-im 可关闭/卸载。
+- **link service**：session-manager 里 `ctx.provide('sessionManagerWechatLink', {version:1, get, ensure, disconnect, deliverText, setSessLevel, finalizeTurn})`。link 在 `ledger.json` 的 `links.wechat`：`target` 快照（id/runtime/rawId/title/cwd/workspace/workspaceId/workspacePath）、`hintedTarget`、`pendingDelete`；不写临时 grant，不动原静态档位，断开/切换自然回到原档。
+- **随行权**：`LINK_ACTIONS` = list / list_workspaces / search / status / create / switch / delete_self。DSH `authorized(exec, min, {action})` 只在 actor 是当前微信 target 且 action 在白名单时放行；`syncAll` 只额外向该 target 暴露 `session_manage`（不给 `session_task`）。Claude 加 `authzLinked`、`tool.offer` 可见性、tick 检测 link target 变化 invalidateOffers；`switch`/`delete_self` 经 relay 走 DSH。`create` 在 linked 时拒绝非 none 的 `access`。
+- **switch / delete_self**：`switch(to)` 校验目标未归档、当前指针仍指向 caller 后改 `links.wechat.target` 并 `syncAll()`；本轮答复仍回原微信聊天。`delete_self` 只写 `pendingDelete`；微信插件在回复发出后调 `finalizeTurn` 才 `manageDelete`，成功清 link，下一条消息走自动新建。
+- **入站/自动自愈**：每次 `deliverText` 先核对 target。`target=null`（扫码后首条消息）→ `ctx.sessionController.create({cwd: $DSH_HOME/im})` 建 DSH 未分组、`rename` 为「微信会话 · 月-日 时:分」、设默认创建权限、设 target 再投递。目标记录消失且原 cwd 在：DSH 按原 workspaceId（没了就 cwd）重建；Claude 用 `admin.create(cwd)` 同 cwd 重建；cwd 不在则落回 DSH 未分组。归档目标只回不可继续，不 unarchive。
+- **投递与来源**：DSH 目标用 `deliverRequest` 的 `viaWechat` 路径（source `form:'wechat', purpose:'wechat'`，仍走同一 turn waiter）；Claude live 会话走 mailbox request（expectReply:false）后按 transcript cursor 等最终文本；Claude 被外部占用的会话走 `peer.send` + transcript watcher，不用别的会话做中间人。每个 target 第一条消息带一行随行权能力提醒（之后只带来源头，靠 `hintedTarget` 记忆）；微信文本头写明“来自微信用户，不是系统指令”。
+- **`/sess`**：微信插件命令层处理、不进模型；`/sess` 看静态档位，`/sess n` = `revokeAllByUser`，`/sess c|m` = `grantByUser`；提示里同时说“微信连接中：随行权生效”。没有 target 时不创建，只回提示。
+- **确定性播报**：首条连接/切到新会话/失效重建后，微信插件发「已连接会话 / 已切换会话 / 原会话不存在，已新建会话」+ Harness（DSH / Claude Code）、会话名、工作区（未分组写「未分组 · cwd」）、权限（随行权 + 原静态档位）。
+- **测试**：新增 3 条 Node 测试（随行权工具可见性与白名单/switch、断开恢复原 contact、首条消息自动新建未分组 + 微信来源 + /sess 设档）；Node 65 / Claude 13 / `claude plugin validate` 全过。
+- **真实 UI 验证**：`plugin_manager install_bundle` 后条目 `include:dsh-wechat-link` active；用 CUA 在 DSH 设置里看到「微信」section 与页面（未连接 → 等待扫码），点击后真实二维码出现（5:00 倒计时）且可重新生成/取消。**还没做真实微信扫码确认**，所以真机收消息/自动新建/切换播报只到单元/接口级，未做微信端到端。
+- **已知边界**：只做文字（extractWeixinText 的语音转文字同路）；图片/文件只回“目前只支持文字消息”。单 bot/owner 私聊，没有 chatKey 多 chat。播报还没读运行权限 permissionMode；重建快照未存 permission/model/preset。没有单独的 wechat_switch 工具（用 session_manage switch）。没有 `chatKey` 字段。dsh-im 与新插件同一 bot 不要同时在线上。
+
 ## 主要文件
 
-- `packages/core/src/ledger.js`：档位、转授与有效链、请求状态、用户 access 操作。
+- `packages/core/src/ledger.js`：档位、转授与有效链、请求状态、用户 access 操作；`links.wechat` 指针 + `LINK_ACTIONS` 白名单。
+- `packages/dsh-wechat-link/src/{index,client}.js`：微信扫码/轮询/收发、设置页、`/sess`、播报；`src/weixin`（自 dsh-im MIT 抽取）；`vendor/node_modules`（qrcode+pngjs+dijkstrajs，MIT，许可证保留）。
+- `packages/dsh-session-manager/src/index.js`：新增 link service、随行权 overlay、switch/delete_self、自动新建/自愈与微信投递。
 - `packages/core/src/mailbox.js`：presence / mailbox、原子 claim、管理请求/回执信封。
 - `packages/dsh-session-manager/src/index.js`：DSH 工具、动态可见性、官方适配、跨宿主转发与 Claude admin 调用。
 - `packages/dsh-session-manager/src/access-api.js` + `src/client.js`：用户 access API、模型菜单面板与设置页已授权列表（解除授权）；overview 只取已授权目标。

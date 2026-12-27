@@ -10,6 +10,8 @@ export const CREATED_SESSION_PERMISSION_LEVELS = Object.freeze(['full', 'workspa
 export const DEFAULT_CREATED_SESSION_PERMISSION = 'full'
 const LEVEL_RANK = { contact: 1, manage: 2 }
 export const STATE_VERSION = 1
+/** Actions a session may use only because it is the current WeChat link target. */
+export const LINK_ACTIONS = Object.freeze(['list', 'list_workspaces', 'search', 'status', 'create', 'switch', 'delete_self'])
 
 /** The one user-level file shared by every host plugin on this machine. */
 export function defaultLedgerPath(env = process.env) {
@@ -19,7 +21,7 @@ export function defaultLedgerPath(env = process.env) {
 }
 
 function emptyState() {
-  return { version: STATE_VERSION, grants: [], requests: [] }
+  return { version: STATE_VERSION, grants: [], requests: [], links: { wechat: null } }
 }
 
 function normalizeState(raw) {
@@ -376,6 +378,30 @@ export class Ledger {
   async getRequest(id) {
     const state = await this.read()
     return state.requests.find(request => request.id === id) ?? null
+  }
+
+  /** Connection pointer shared by the IM adapter and the session-manager host. */
+  async getLink(surface = 'wechat') {
+    const state = await this.read()
+    return state.links?.[surface] ?? null
+  }
+
+  async setLink(surface, link) {
+    if (typeof surface !== 'string' || !surface) throw ledgerError('BAD_LINK', 'link surface is required')
+    return this.#mutate(state => {
+      state.links = state.links && typeof state.links === 'object' ? state.links : {}
+      state.links[surface] = link && typeof link === 'object' ? link : null
+      return { value: state.links[surface] }
+    })
+  }
+
+  async clearLink(surface = 'wechat') {
+    return this.#mutate(state => {
+      const previous = state.links?.[surface] ?? null
+      if (!state.links || !Object.prototype.hasOwnProperty.call(state.links, surface)) return { write: false, value: previous }
+      state.links[surface] = null
+      return { value: previous }
+    })
   }
 
   async listRequests() {

@@ -11,13 +11,14 @@ var CREATED_SESSION_PERMISSION_LEVELS = Object.freeze(["full", "workspace", "rea
 var DEFAULT_CREATED_SESSION_PERMISSION = "full";
 var LEVEL_RANK = { contact: 1, manage: 2 };
 var STATE_VERSION = 1;
+var LINK_ACTIONS = Object.freeze(["list", "list_workspaces", "search", "status", "create", "switch", "delete_self"]);
 function defaultLedgerPath(env = process.env) {
   if (env.DSH_SESSION_MANAGER_LEDGER) return env.DSH_SESSION_MANAGER_LEDGER;
   const home = env.DSH_HOME || join(homedir(), ".dsh");
   return join(home, "session-manager", "ledger.json");
 }
 function emptyState() {
-  return { version: STATE_VERSION, grants: [], requests: [] };
+  return { version: STATE_VERSION, grants: [], requests: [], links: { wechat: null } };
 }
 function normalizeState(raw) {
   if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
@@ -340,6 +341,27 @@ var Ledger = class {
   async getRequest(id) {
     const state = await this.read();
     return state.requests.find((request) => request.id === id) ?? null;
+  }
+  /** Connection pointer shared by the IM adapter and the session-manager host. */
+  async getLink(surface = "wechat") {
+    const state = await this.read();
+    return state.links?.[surface] ?? null;
+  }
+  async setLink(surface, link) {
+    if (typeof surface !== "string" || !surface) throw ledgerError("BAD_LINK", "link surface is required");
+    return this.#mutate((state) => {
+      state.links = state.links && typeof state.links === "object" ? state.links : {};
+      state.links[surface] = link && typeof link === "object" ? link : null;
+      return { value: state.links[surface] };
+    });
+  }
+  async clearLink(surface = "wechat") {
+    return this.#mutate((state) => {
+      const previous = state.links?.[surface] ?? null;
+      if (!state.links || !Object.prototype.hasOwnProperty.call(state.links, surface)) return { write: false, value: previous };
+      state.links[surface] = null;
+      return { value: previous };
+    });
   }
   async listRequests() {
     return [...(await this.read()).requests];

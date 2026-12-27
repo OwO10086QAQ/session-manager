@@ -1,0 +1,12 @@
+{
+  "id": "dsh-wechat-link",
+  "version": "0.1.0",
+  "main": "./src/index.js",
+  "description": "微信直连会话：扫码连接微信，直接和 DSH / Claude Code 会话对话。",
+  "engines": {
+    "dsh": ">=0.3.0-rc.5"
+  },
+  "contributes": {
+    "tools": []
+  }
+}
