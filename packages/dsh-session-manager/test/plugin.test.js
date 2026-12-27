@@ -1296,6 +1296,25 @@ test('session/title 事件直接更新 titleCache：list 立即看新标题且�
   } finally { await h.cleanup() }
 })
 
+test('微信等待被重载中断时静默：aborted 结果带 silent 且不再带等待被中断 note', async () => {
+  const h = await harness({ waitMs: 30 })
+  try {
+    const service = h.provided?.sessionManagerWechatLink
+    assert.ok(service)
+    await h.ledger.setLink('wechat', { version: 1, target: wechatLinkTarget('dsh:a', '甲主会话', '/work/a', '工作区甲', 'ws-a') })
+    let relay = null
+    h.a.steer = async message => { relay = message; return true }
+    const pending = service.deliverText('中断测试')
+    await until(() => Boolean(relay), '消息投放到目标')
+    for (const fn of [...h.cleanups].reverse()) { try { fn() } catch {} }
+    const out = await pending
+    assert.equal(out.status, 'accepted')
+    assert.equal(out.silent, true)
+    assert.equal(out.note, undefined)
+    assert.ok(!JSON.stringify(out).includes('等待被中断'))
+  } finally { await h.cleanup() }
+})
+
 test('session_task files：同机绝对路径只附地址（不复制），必须在；相对路径拒绝', async () => {
   const h = await harness({ waitMs: 30 })
   try {

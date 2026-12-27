@@ -473,7 +473,10 @@ export function apply(ctx) {
         await sendNotice(reason, message.from_user_id, message)
       }
     }
-    if (out?.status === 'completed') {
+    if (out?.silent === true) {
+      // Waiter was interrupted by reload/dispose; the new instance continues the turn.
+      // Do not send a misleading "waiting interrupted" chat message.
+    } else if (out?.status === 'completed') {
       await reply(message, out.reply || '（没有文字答复）')
     } else if (out?.status === 'accepted') {
       await reply(message, out.note || '消息已交给会话，正在处理中。')

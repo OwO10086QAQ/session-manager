@@ -299,3 +299,9 @@
 - **Claude rows SWR**：`claudeAdminRows(force=false)` 缓存过期且已有旧行时，立即返回旧 cache 并后台 refresh；冷启动（`claudeRowsAt=0`）与 `force=true` 仍阻塞刷新。`claudeRowsAt` 改为完成后时间；失败继续用旧并 30s 限频告警。
 - **真机**：重载后等 20s 的 `session_manage list` 19ms（此前 3359ms），随后 7ms；计时日志 titlesMs=0、claudeRows 后台 129ms。**残留**：重载后第一次填 titleCache 仍要 ~4s（后台冷启动）；可以后续预热。此轮未重测消息投递（上一轮已 499ms）和 Claude 真机。
 - 测试：Node 74（+session/title cache 回归），Claude 15。
+
+## 2026-12-27 深夜：重载中断静默
+
+- 问题：插件 reload/dispose 使旧 `waitOutcome` 得到 `{kind:'aborted'}`，`deliverRequest` 返回 `{status:'accepted', note:'等待被中断；请求仍会继续，完成后宿主会投递回执。'}`，微信 `afterDelivery` 会把它当普通 accepted 发了出去 → 每次 reload 都误报。
+- 修：aborted 的 **viaWechat** 结果改为 `{status:'accepted', silent:true}`、不再带 note；`afterDelivery` 遇 `silent:true` 不回复。非微信调用者的提示保持不变；其他 accepted 提示也照旧。
+- 测试：新增「manually dispose → waiter aborted → status accepted/silent:true/无 note」，Node 75 / Claude 15 全过。

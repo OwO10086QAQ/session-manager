@@ -1827,7 +1827,7 @@ function apply(ctx) {
     }
     if (outcome.kind === "aborted") {
       await ledger.updateRequest(requestId, { status: "accepted" }, { ifStatusIn: ["queued", "anchored"] });
-      return { status: "accepted", request_id: requestId, to: target.id, note: "\u7B49\u5F85\u88AB\u4E2D\u65AD\uFF1B\u8BF7\u6C42\u4ECD\u4F1A\u7EE7\u7EED\uFF0C\u5B8C\u6210\u540E\u5BBF\u4E3B\u4F1A\u6295\u9012\u56DE\u6267\u3002" };
+      return viaWechat ? { status: "accepted", request_id: requestId, to: target.id, silent: true } : { status: "accepted", request_id: requestId, to: target.id, note: "\u7B49\u5F85\u88AB\u4E2D\u65AD\uFF1B\u8BF7\u6C42\u4ECD\u4F1A\u7EE7\u7EED\uFF0C\u5B8C\u6210\u540E\u5BBF\u4E3B\u4F1A\u6295\u9012\u56DE\u6267\u3002" };
     }
     return { status: outcome.status, request_id: requestId, to: target.id, ...outcome.status === "completed" ? { reply: outcome.reply } : {}, ...outcome.reason ? { reason: outcome.reason } : {} };
   }

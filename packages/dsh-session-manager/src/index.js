@@ -749,7 +749,13 @@ export function apply(ctx) {
     }
     if (outcome.kind === 'aborted') {
       await ledger.updateRequest(requestId, { status: 'accepted' }, { ifStatusIn: ['queued', 'anchored'] })
-      return { status: 'accepted', request_id: requestId, to: target.id, note: '等待被中断；请求仍会继续，完成后宿主会投递回执。' }
+      // A reload/dispose aborts the old waiter while the new instance continues
+      // the turn. That is not a state the WeChat user needs to see; WeChat
+      // turns are silent on this path instead of showing the old
+      // “等待被中断” line on every reload.
+      return viaWechat
+        ? { status: 'accepted', request_id: requestId, to: target.id, silent: true }
+        : { status: 'accepted', request_id: requestId, to: target.id, note: '等待被中断；请求仍会继续，完成后宿主会投递回执。' }
     }
     return { status: outcome.status, request_id: requestId, to: target.id, ...(outcome.status === 'completed' ? { reply: outcome.reply } : {}), ...(outcome.reason ? { reason: outcome.reason } : {}) }
   }
