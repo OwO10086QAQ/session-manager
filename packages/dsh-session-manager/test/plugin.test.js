@@ -1209,6 +1209,26 @@ test('微信首条消息：没有 target 时自动新建 DSH 未分组会话（$
   }
 })
 
+test('微信同轮插话：steerText 的文本提醒模型把本轮之前几条微信消息的答复写进最终答复', async () => {
+  const h = await harness({ waitMs: 30 })
+  try {
+    const service = h.provided?.sessionManagerWechatLink
+    assert.ok(service)
+    await h.ledger.setLink('wechat', { version: 1, target: wechatLinkTarget('dsh:a', '甲主会话', '/work/a', '工作区甲', 'ws-a') })
+    let relay = null
+    h.a.steer = async message => { relay = message; return true }
+    const out = await service.steerText('连续发消息测试，2')
+    assert.equal(out.status, 'delivered')
+    assert.ok(relay)
+    const req = await h.ledger.getRequest(relay.source.requestId)
+    assert.equal(req.expectReply, false)
+    const text = relay.content.map(part => part.text || '').join('\n')
+    assert.match(text, /同轮插话/)
+    assert.match(text, /最终只会发送本轮最后一段助手文字/)
+    assert.match(text, /把本轮之前几条微信消息的答复也写进最终答复/)
+  } finally { await h.cleanup() }
+})
+
 test('电脑端同步：微信目标的 DSH 电脑端用户消息与回复都推到同一个微信出口，微信自己发起的那轮不重复推', async t => {
   const h = await harness()
   t.after(() => h.cleanup())

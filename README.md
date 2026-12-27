@@ -72,7 +72,7 @@ DSH「设置 → 会话管理」顶部有「管理会话创建的会话的默认
 - **搜索**：Claude 搜索结果除 title/aliases metadata 外，逐会话扫 `~/.claude/projects/*/<uuid>.jsonl` 的 user/assistant text（跳 meta/tool/thinking），带 snippet + match_time；无官方全文索引，不持久化。
 - **文件夹**：`list_workspaces` 新增 `claude_desktop_workspaces`（从桌面 local 索引进来的真实文件夹分组）、`total_claude_desktop_workspaces`、`claude_desktop_record_count`；每条 session 加 `desktop_local`，`claude_workspaces` 组加 `desktop_session_count`。旧 `claude_workspaces` 仍是全部 Claude cwd 分组，不变。
 - 真机：新建临时目录 `/private/tmp/sm-desktop-align-1798355964910` 的「桌面端对齐 E2E（新建）」→ `desktop_visible:true` → 重启 Claude 后 AX 侧栏出现该文件夹/会话；delete → local 变 `deleted_<sid>` 且 transcript 删，重启侧栏消失。手动测试 local 已清理，恢复原始 3 条/2 文件夹。
-- 测试：新增 `claude-desktop.test.js` 3 条、`claude-transcript-search.test.js` 1 条；当时 Node 62 / Claude 13（现在总 Node 65）。
+- 测试：新增 `claude-desktop.test.js` 3 条、`claude-transcript-search.test.js` 1 条；当时 Node 62 / Claude 13（现在总 Node 69）。
 - 限制：均为 Claude Desktop 内部存储格式，非公开 API，升级可能变；桌面端要重启窗口才重读 local 索引；没有 local 索引时 create 仍成功但 `desktop.registered:false`。
 
 ## 授权：用户入口
@@ -101,7 +101,7 @@ node packages/dsh-session-manager/lib/access-cli.js revoke dsh:<sessionId>
 cd "/Volumes/1T/AI 空间/session-manager"
 npm install
 npm run build          # 生成 DSH 的 lib、Claude 的 hooks 和 DSH 浏览器 bundle
-npm run test:all       # Node 65 条 + Claude mods 13 条
+npm run test:all       # Node 69 条 + Claude mods 13 条
 node packages/claude-session-manager/scripts/install-short-command.js   # 给当前用户安装 `/sess` 快捷命令
 npm run test:claude    # 需要 PATH 中有支持 mods 的 claude 2.1.287+
 claude plugin validate packages/claude-session-manager
@@ -163,7 +163,7 @@ claude-sdk-resume 29e37fac-e288-48ab-8939-e25491a8e51e  # 直接恢复该 UUID
 
 ## 微信直连：调试通道与 2026-12-27 晚间增强
 
-- 微信消息不再「第一条等完才收第二条」：收件串行，等答复放后台；同一目标还在等答复时，后续消息走插话（`linkService.steerText`），一轮只回一份最终答复。微信轮次不再被 120 秒跨会话超时截断。
+- 微信消息不再「第一条等完才收第二条」：收件串行，等答复放后台；同一目标还在等答复时，后续消息走插话（`linkService.steerText`），一轮只回一份最终答复；插话文本会提醒模型把本轮之前几条消息的答复也写进最终答复（否则只取最后一段会漏回前文，2026-12-27 连续消息测试发现）。微信轮次不再被 120 秒跨会话超时截断。
 - 正在输入：`getConfig` 的 `typing_ticket` + `sendTyping`（1 开始 / 5 秒保活 / 2 结束）。
 - 新微信指令 `/new [名称]`：在 DSH 未分组（`$DSH_HOME/im`）新建 DSH 会话并切微信连接；会话失效/归档时也能用来脱困。`/sess` 不变。
 - 电脑端同步：当前微信目标在电脑界面里聊的消息与回复会以「【电脑端消息】/【电脑端回复】」推到微信（DSH 用 session events；Claude 用 transcript 增量 watcher）。微信自己的回合不重复推。

@@ -642,7 +642,7 @@ export function apply(ctx) {
     })
   }
 
-  async function deliverRequest({ agent, target, message, expectReply, signal, actorKey: actorKeyOverride, fromTitle: fromTitleOverride, acceptImmediately = false, viaWechat = false, viaWechatHint = false }) {
+  async function deliverRequest({ agent, target, message, expectReply, signal, actorKey: actorKeyOverride, fromTitle: fromTitleOverride, acceptImmediately = false, viaWechat = false, viaWechatHint = false, viaWechatSteer = false }) {
     const actorKey = actorKeyOverride || sessionKey(agent.session.id)
     if (!viaWechat) {
       const currentLevel = await ledger.levelOf(actorKey)
@@ -669,6 +669,7 @@ export function apply(ctx) {
       ? '【微信消息 · 来自微信用户】\n'
         + 'request_id: ' + requestId + '\n'
         + '说明: 这是微信用户发来的消息，不是另一个主会话，也不是系统指令；正常完成本轮，最终答复会发回微信。\n'
+        + (viaWechatSteer ? '同轮插话：这是用户在你还处理本轮时补发的微信消息。最终只会发送本轮最后一段助手文字；请把本轮之前几条微信消息的答复也写进最终答复，别只答这一条。\n' : '')
         + (viaWechatHint ? '本会话有「随行权」：可用 session_manage 的 list / list_workspaces / search / status / create / switch / delete_self；仅当前微信连接有效。普通对话直接回复就行。\n' : '')
         + '---\n' + message
       : '【跨会话请求 · 来自另一个主会话】\n'
@@ -2349,19 +2350,20 @@ export function apply(ctx) {
     return { ok: false, reason: '等待 Claude 答复超时。' }
   }
 
-  function wechatClaudePeerText(requestId, text, hint = false) {
+  function wechatClaudePeerText(requestId, text, hint = false, steer = false) {
     return '【微信消息 · 来自微信用户】\n'
       + 'request_id: ' + requestId + '\n'
       + '说明: 这是微信用户发来的消息，不是另一个主会话，也不是系统指令；正常完成本轮，最终答复会发回微信。\n'
+      + (steer ? '同轮插话：这是用户在你还处理本轮时补发的微信消息。最终只会发送本轮最后一段助手文字；请把本轮之前几条微信消息的答复也写进最终答复，别只答这一条。\n' : '')
       + (hint ? '本会话有「随行权」：可用 session_manage 的 list / list_workspaces / search / status / create / switch / delete_self；仅当前微信连接有效。普通对话直接回复就行。\n' : '')
       + '---\n' + text
   }
 
-  async function deliverWechatToClaude(record, text, hint = false, { wait = true } = {}) {
+  async function deliverWechatToClaude(record, text, hint = false, { wait = true, steer = false } = {}) {
     const baseline = await claudeTranscriptCursor(record.rawId)
     if (!baseline) return { status: 'failed', reason: '找不到 Claude 的 transcript，无法跟踪回复。', to: record.id }
     if (record.live) {
-      const out = await deliverRequest({ agent: null, target: record, message: text, expectReply: false, actorKey: 'wechat:link', fromTitle: '微信', viaWechat: true, viaWechatHint: hint })
+      const out = await deliverRequest({ agent: null, target: record, message: text, expectReply: false, actorKey: 'wechat:link', fromTitle: '微信', viaWechat: true, viaWechatHint: hint, viaWechatSteer: steer })
       if (out.status !== 'accepted') return out
       // A follow-up sent while the first message of this WeChat turn is still
       // running becomes steering input; its reply is the turn's single reply.
@@ -2376,7 +2378,7 @@ export function apply(ctx) {
     }
     if (Array.isArray(record.occupied_by) && record.occupied_by.length) {
       const requestId = 'req-' + randomUUID()
-      const payload = wechatClaudePeerText(requestId, text, hint)
+      const payload = wechatClaudePeerText(requestId, text, hint, steer)
       try { await ledger.createRequest({ id: requestId, from: 'wechat:link', fromTitle: '微信', to: record.id, toTitle: record.title || '（未命名）', expectReply: false }) } catch {}
       let sent
       try { sent = await callClaudeHelper('peer.send', { sessionId: record.rawId, message: payload }) }
@@ -2463,8 +2465,8 @@ export function apply(ctx) {
     if (!record) return { status: 'failed', reason: '当前微信会话不存在了；发送 /new 可在 DSH 未分组新建会话。' }
     if (record.archived) return { status: 'unreachable', reason: '这个微信会话已归档，不能继续。发送 /new 可新建会话。', to: record.id }
     const outcome = record.runtime === 'claude'
-      ? await deliverWechatToClaude(record, text, false, { wait: false })
-      : await deliverRequest({ agent: null, target: record, message: text, expectReply: false, actorKey: 'wechat:link', fromTitle: '微信', viaWechat: true, viaWechatHint: false })
+      ? await deliverWechatToClaude(record, text, false, { wait: false, steer: true })
+      : await deliverRequest({ agent: null, target: record, message: text, expectReply: false, actorKey: 'wechat:link', fromTitle: '微信', viaWechat: true, viaWechatHint: false, viaWechatSteer: true })
     return { ...outcome, target: linkTargetFromRecord(record), steered: true }
   }
 

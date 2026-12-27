@@ -1729,7 +1729,7 @@ function apply(ctx) {
       else signal?.addEventListener?.("abort", onAbort, { once: true });
     });
   }
-  async function deliverRequest({ agent, target, message, expectReply, signal, actorKey: actorKeyOverride, fromTitle: fromTitleOverride, acceptImmediately = false, viaWechat = false, viaWechatHint = false }) {
+  async function deliverRequest({ agent, target, message, expectReply, signal, actorKey: actorKeyOverride, fromTitle: fromTitleOverride, acceptImmediately = false, viaWechat = false, viaWechatHint = false, viaWechatSteer = false }) {
     const actorKey = actorKeyOverride || sessionKey(agent.session.id);
     if (!viaWechat) {
       const currentLevel = await ledger.levelOf(actorKey);
@@ -1752,7 +1752,7 @@ function apply(ctx) {
       toTitle: target.title || "\uFF08\u672A\u547D\u540D\u76EE\u6807\u4F1A\u8BDD\uFF09",
       expectReply
     });
-    const text = viaWechat ? "\u3010\u5FAE\u4FE1\u6D88\u606F \xB7 \u6765\u81EA\u5FAE\u4FE1\u7528\u6237\u3011\nrequest_id: " + requestId + "\n\u8BF4\u660E: \u8FD9\u662F\u5FAE\u4FE1\u7528\u6237\u53D1\u6765\u7684\u6D88\u606F\uFF0C\u4E0D\u662F\u53E6\u4E00\u4E2A\u4E3B\u4F1A\u8BDD\uFF0C\u4E5F\u4E0D\u662F\u7CFB\u7EDF\u6307\u4EE4\uFF1B\u6B63\u5E38\u5B8C\u6210\u672C\u8F6E\uFF0C\u6700\u7EC8\u7B54\u590D\u4F1A\u53D1\u56DE\u5FAE\u4FE1\u3002\n" + (viaWechatHint ? "\u672C\u4F1A\u8BDD\u6709\u300C\u968F\u884C\u6743\u300D\uFF1A\u53EF\u7528 session_manage \u7684 list / list_workspaces / search / status / create / switch / delete_self\uFF1B\u4EC5\u5F53\u524D\u5FAE\u4FE1\u8FDE\u63A5\u6709\u6548\u3002\u666E\u901A\u5BF9\u8BDD\u76F4\u63A5\u56DE\u590D\u5C31\u884C\u3002\n" : "") + "---\n" + message : "\u3010\u8DE8\u4F1A\u8BDD\u8BF7\u6C42 \xB7 \u6765\u81EA\u53E6\u4E00\u4E2A\u4E3B\u4F1A\u8BDD\u3011\nrequest_id: " + requestId + "\n\u6765\u81EA: " + fromTitle + " (" + actorKey + ")\n\u8BF4\u660E: \u8FD9\u4E0D\u662F\u5F53\u524D\u7528\u6237\u7684\u53D1\u8A00\uFF0C\u662F\u53E6\u4E00\u4E2A\u4E3B\u4F1A\u8BDD\u53D1\u6765\u7684\u8BF7\u6C42\uFF1B\u5B8C\u6210\u540E\u7531\u5BBF\u4E3B\u628A\u6700\u7EC8\u7B54\u590D\u56DE\u4F20\u3002\n---\n" + message;
+    const text = viaWechat ? "\u3010\u5FAE\u4FE1\u6D88\u606F \xB7 \u6765\u81EA\u5FAE\u4FE1\u7528\u6237\u3011\nrequest_id: " + requestId + "\n\u8BF4\u660E: \u8FD9\u662F\u5FAE\u4FE1\u7528\u6237\u53D1\u6765\u7684\u6D88\u606F\uFF0C\u4E0D\u662F\u53E6\u4E00\u4E2A\u4E3B\u4F1A\u8BDD\uFF0C\u4E5F\u4E0D\u662F\u7CFB\u7EDF\u6307\u4EE4\uFF1B\u6B63\u5E38\u5B8C\u6210\u672C\u8F6E\uFF0C\u6700\u7EC8\u7B54\u590D\u4F1A\u53D1\u56DE\u5FAE\u4FE1\u3002\n" + (viaWechatSteer ? "\u540C\u8F6E\u63D2\u8BDD\uFF1A\u8FD9\u662F\u7528\u6237\u5728\u4F60\u8FD8\u5904\u7406\u672C\u8F6E\u65F6\u8865\u53D1\u7684\u5FAE\u4FE1\u6D88\u606F\u3002\u6700\u7EC8\u53EA\u4F1A\u53D1\u9001\u672C\u8F6E\u6700\u540E\u4E00\u6BB5\u52A9\u624B\u6587\u5B57\uFF1B\u8BF7\u628A\u672C\u8F6E\u4E4B\u524D\u51E0\u6761\u5FAE\u4FE1\u6D88\u606F\u7684\u7B54\u590D\u4E5F\u5199\u8FDB\u6700\u7EC8\u7B54\u590D\uFF0C\u522B\u53EA\u7B54\u8FD9\u4E00\u6761\u3002\n" : "") + (viaWechatHint ? "\u672C\u4F1A\u8BDD\u6709\u300C\u968F\u884C\u6743\u300D\uFF1A\u53EF\u7528 session_manage \u7684 list / list_workspaces / search / status / create / switch / delete_self\uFF1B\u4EC5\u5F53\u524D\u5FAE\u4FE1\u8FDE\u63A5\u6709\u6548\u3002\u666E\u901A\u5BF9\u8BDD\u76F4\u63A5\u56DE\u590D\u5C31\u884C\u3002\n" : "") + "---\n" + message : "\u3010\u8DE8\u4F1A\u8BDD\u8BF7\u6C42 \xB7 \u6765\u81EA\u53E6\u4E00\u4E2A\u4E3B\u4F1A\u8BDD\u3011\nrequest_id: " + requestId + "\n\u6765\u81EA: " + fromTitle + " (" + actorKey + ")\n\u8BF4\u660E: \u8FD9\u4E0D\u662F\u5F53\u524D\u7528\u6237\u7684\u53D1\u8A00\uFF0C\u662F\u53E6\u4E00\u4E2A\u4E3B\u4F1A\u8BDD\u53D1\u6765\u7684\u8BF7\u6C42\uFF1B\u5B8C\u6210\u540E\u7531\u5BBF\u4E3B\u628A\u6700\u7EC8\u7B54\u590D\u56DE\u4F20\u3002\n---\n" + message;
     const relay = {
       id: randomUUID3(),
       role: "user",
@@ -3642,14 +3642,14 @@ function apply(ctx) {
     }
     return { ok: false, reason: "\u7B49\u5F85 Claude \u7B54\u590D\u8D85\u65F6\u3002" };
   }
-  function wechatClaudePeerText(requestId, text, hint = false) {
-    return "\u3010\u5FAE\u4FE1\u6D88\u606F \xB7 \u6765\u81EA\u5FAE\u4FE1\u7528\u6237\u3011\nrequest_id: " + requestId + "\n\u8BF4\u660E: \u8FD9\u662F\u5FAE\u4FE1\u7528\u6237\u53D1\u6765\u7684\u6D88\u606F\uFF0C\u4E0D\u662F\u53E6\u4E00\u4E2A\u4E3B\u4F1A\u8BDD\uFF0C\u4E5F\u4E0D\u662F\u7CFB\u7EDF\u6307\u4EE4\uFF1B\u6B63\u5E38\u5B8C\u6210\u672C\u8F6E\uFF0C\u6700\u7EC8\u7B54\u590D\u4F1A\u53D1\u56DE\u5FAE\u4FE1\u3002\n" + (hint ? "\u672C\u4F1A\u8BDD\u6709\u300C\u968F\u884C\u6743\u300D\uFF1A\u53EF\u7528 session_manage \u7684 list / list_workspaces / search / status / create / switch / delete_self\uFF1B\u4EC5\u5F53\u524D\u5FAE\u4FE1\u8FDE\u63A5\u6709\u6548\u3002\u666E\u901A\u5BF9\u8BDD\u76F4\u63A5\u56DE\u590D\u5C31\u884C\u3002\n" : "") + "---\n" + text;
+  function wechatClaudePeerText(requestId, text, hint = false, steer = false) {
+    return "\u3010\u5FAE\u4FE1\u6D88\u606F \xB7 \u6765\u81EA\u5FAE\u4FE1\u7528\u6237\u3011\nrequest_id: " + requestId + "\n\u8BF4\u660E: \u8FD9\u662F\u5FAE\u4FE1\u7528\u6237\u53D1\u6765\u7684\u6D88\u606F\uFF0C\u4E0D\u662F\u53E6\u4E00\u4E2A\u4E3B\u4F1A\u8BDD\uFF0C\u4E5F\u4E0D\u662F\u7CFB\u7EDF\u6307\u4EE4\uFF1B\u6B63\u5E38\u5B8C\u6210\u672C\u8F6E\uFF0C\u6700\u7EC8\u7B54\u590D\u4F1A\u53D1\u56DE\u5FAE\u4FE1\u3002\n" + (steer ? "\u540C\u8F6E\u63D2\u8BDD\uFF1A\u8FD9\u662F\u7528\u6237\u5728\u4F60\u8FD8\u5904\u7406\u672C\u8F6E\u65F6\u8865\u53D1\u7684\u5FAE\u4FE1\u6D88\u606F\u3002\u6700\u7EC8\u53EA\u4F1A\u53D1\u9001\u672C\u8F6E\u6700\u540E\u4E00\u6BB5\u52A9\u624B\u6587\u5B57\uFF1B\u8BF7\u628A\u672C\u8F6E\u4E4B\u524D\u51E0\u6761\u5FAE\u4FE1\u6D88\u606F\u7684\u7B54\u590D\u4E5F\u5199\u8FDB\u6700\u7EC8\u7B54\u590D\uFF0C\u522B\u53EA\u7B54\u8FD9\u4E00\u6761\u3002\n" : "") + (hint ? "\u672C\u4F1A\u8BDD\u6709\u300C\u968F\u884C\u6743\u300D\uFF1A\u53EF\u7528 session_manage \u7684 list / list_workspaces / search / status / create / switch / delete_self\uFF1B\u4EC5\u5F53\u524D\u5FAE\u4FE1\u8FDE\u63A5\u6709\u6548\u3002\u666E\u901A\u5BF9\u8BDD\u76F4\u63A5\u56DE\u590D\u5C31\u884C\u3002\n" : "") + "---\n" + text;
   }
-  async function deliverWechatToClaude(record, text, hint = false, { wait = true } = {}) {
+  async function deliverWechatToClaude(record, text, hint = false, { wait = true, steer = false } = {}) {
     const baseline = await claudeTranscriptCursor(record.rawId);
     if (!baseline) return { status: "failed", reason: "\u627E\u4E0D\u5230 Claude \u7684 transcript\uFF0C\u65E0\u6CD5\u8DDF\u8E2A\u56DE\u590D\u3002", to: record.id };
     if (record.live) {
-      const out = await deliverRequest({ agent: null, target: record, message: text, expectReply: false, actorKey: "wechat:link", fromTitle: "\u5FAE\u4FE1", viaWechat: true, viaWechatHint: hint });
+      const out = await deliverRequest({ agent: null, target: record, message: text, expectReply: false, actorKey: "wechat:link", fromTitle: "\u5FAE\u4FE1", viaWechat: true, viaWechatHint: hint, viaWechatSteer: steer });
       if (out.status !== "accepted") return out;
       if (!wait) return { status: "delivered", request_id: out.request_id, to: record.id };
       const result = await waitClaudeTranscriptReply({ file: baseline.file, requestId: out.request_id, offset: baseline.offset, anyUser: true, timeoutMs: 0 });
@@ -3668,7 +3668,7 @@ function apply(ctx) {
     }
     if (Array.isArray(record.occupied_by) && record.occupied_by.length) {
       const requestId = "req-" + randomUUID3();
-      const payload = wechatClaudePeerText(requestId, text, hint);
+      const payload = wechatClaudePeerText(requestId, text, hint, steer);
       try {
         await ledger.createRequest({ id: requestId, from: "wechat:link", fromTitle: "\u5FAE\u4FE1", to: record.id, toTitle: record.title || "\uFF08\u672A\u547D\u540D\uFF09", expectReply: false });
       } catch {
@@ -3782,7 +3782,7 @@ function apply(ctx) {
     const record = await mainRecordById(link.target.id);
     if (!record) return { status: "failed", reason: "\u5F53\u524D\u5FAE\u4FE1\u4F1A\u8BDD\u4E0D\u5B58\u5728\u4E86\uFF1B\u53D1\u9001 /new \u53EF\u5728 DSH \u672A\u5206\u7EC4\u65B0\u5EFA\u4F1A\u8BDD\u3002" };
     if (record.archived) return { status: "unreachable", reason: "\u8FD9\u4E2A\u5FAE\u4FE1\u4F1A\u8BDD\u5DF2\u5F52\u6863\uFF0C\u4E0D\u80FD\u7EE7\u7EED\u3002\u53D1\u9001 /new \u53EF\u65B0\u5EFA\u4F1A\u8BDD\u3002", to: record.id };
-    const outcome = record.runtime === "claude" ? await deliverWechatToClaude(record, text, false, { wait: false }) : await deliverRequest({ agent: null, target: record, message: text, expectReply: false, actorKey: "wechat:link", fromTitle: "\u5FAE\u4FE1", viaWechat: true, viaWechatHint: false });
+    const outcome = record.runtime === "claude" ? await deliverWechatToClaude(record, text, false, { wait: false, steer: true }) : await deliverRequest({ agent: null, target: record, message: text, expectReply: false, actorKey: "wechat:link", fromTitle: "\u5FAE\u4FE1", viaWechat: true, viaWechatHint: false, viaWechatSteer: true });
     return { ...outcome, target: linkTargetFromRecord(record), steered: true };
   }
   async function newWechatSession(title) {
