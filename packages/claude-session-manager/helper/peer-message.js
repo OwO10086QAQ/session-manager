@@ -75,3 +75,73 @@ export async function sendPeerMessage({ sessionId, message, env = process.env, i
   }
   throw peerError('CLAUDE_PEER_UNAVAILABLE', '没有可用的 Claude Code 跨会话 socket' + (lastReason ? '：' + lastReason : '。'))
 }
+
+function transcriptMessageText(message) {
+  const content = message?.content
+  if (typeof content === 'string') return content
+  if (!Array.isArray(content)) return ''
+  return content.filter(block => block && block.type === 'text' && typeof block.text === 'string').map(block => block.text).join('\n').trim()
+}
+
+export async function claudeTranscriptCursor(sessionId, { env = process.env } = {}) {
+  if (typeof sessionId !== 'string' || !sessionId.trim()) return null
+  const projects = path.join(claudeConfigDir(env), 'projects')
+  let entries
+  try { entries = await fs.readdir(projects, { withFileTypes: true }) } catch { return null }
+  let best = null
+  for (const entry of entries) {
+    if (!entry.isDirectory()) continue
+    const file = path.join(projects, entry.name, sessionId + '.jsonl')
+    try {
+      const st = await fs.stat(file)
+      if (st.isFile() && (!best || st.mtimeMs > best.mtimeMs)) best = { file, offset: st.size, mtimeMs: st.mtimeMs }
+    } catch {}
+  }
+  return best ? { file: best.file, offset: best.offset } : null
+}
+
+export async function pollClaudePeerReply({ file, requestId, offset = 0, seen = false } = {}) {
+  if (!file || !requestId) return { offset, seen, done: false, reply: '' }
+  let handle
+  try { handle = await fs.open(file, 'r') } catch (error) {
+    if (error?.code === 'ENOENT') return { offset, seen, done: false, reply: '', missing: true }
+    throw error
+  }
+  try {
+    const st = await handle.stat()
+    if (st.size < offset) offset = 0
+    if (st.size <= offset) return { offset, seen, done: false, reply: '' }
+    const length = st.size - offset
+    const buf = Buffer.alloc(length)
+    let read = 0
+    while (read < length) {
+      const part = await handle.read(buf, read, length - read, offset + read)
+      if (!part.bytesRead) break
+      read += part.bytesRead
+    }
+    const nl = buf.subarray(0, read).lastIndexOf(10)
+    if (nl < 0) return { offset, seen, done: false, reply: '' }
+    const chunk = buf.subarray(0, nl + 1).toString('utf8')
+    let reply = ''
+    let done = false
+    for (const line of chunk.split('\n')) {
+      if (!line.trim()) continue
+      let event
+      try { event = JSON.parse(line) } catch { continue }
+      const text = transcriptMessageText(event.message)
+      if (!seen) {
+        if (event.type === 'user' && event.isMeta === true && event.origin?.kind === 'peer' && text.includes(requestId)) seen = true
+        continue
+      }
+      if (event.type === 'assistant' && event.isSidechain !== true) {
+        if (text) {
+          reply = text
+          const stop = event.message?.stop_reason
+          if (stop && stop !== 'tool_use') { done = true; break }
+        }
+      }
+      if (event.type === 'system' && event.subtype === 'stop_hook_summary') { done = true; break }
+    }
+    return { offset: offset + nl + 1, seen, done, reply }
+  } finally { await handle.close() }
+}

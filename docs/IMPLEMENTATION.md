@@ -12,7 +12,7 @@
 
 ## 自动化回归
 
-最后运行：`npm run build`（5 个 bundle + 3 个 Claude helper bundle）→ `npm test`（**57 条通过**）→ `npm run test:claude`（**11 条通过**）→ `claude plugin validate packages/claude-session-manager`（通过，仅缺可选 icon 警告）→ `git diff --check`。
+最后运行：`npm run build`（5 个 bundle + 3 个 Claude helper bundle）→ `npm test`（**58 条通过**）→ `npm run test:claude`（**12 条通过**）→ `claude plugin validate packages/claude-session-manager`（通过，仅缺可选 icon 警告）→ `git diff --check`。
 
 | 文件 | 覆盖 |
 |---|---|
@@ -21,13 +21,13 @@
 | `packages/dsh-session-manager/test/plugin.test.js` | 20 条：默认零工具→热显形→撤回；重名不发送；超时 accepted + 一次回执；expect_reply=false；DSH 创建选项与停止/归档；跨宿主邮箱；Claude 管理者经邮箱路由 DSH 管理（实时重验、用户设置上限、access 不越级、首条请求回执、收回后拒绝）；同源用户 access API；用户默认创建权限设置接口（默认 full、切换三档、校验非法值）；授权快照只查授权来源标题、改档校验不枚举全部会话；给未注册的绝对目录自动新建 DSH 工作区并建会话，未知名字不误建；回执 receiptSentAt 去重与同轮多请求合并；stale live 以真实 agent registry 为准、清理孤儿 presence 后无需重启即可 delete；session_manage fork 的分叉、标题递增、at_seq、Claude 拒绝；settleStoppedRequests 的 stop 后残余请求结算；list_workspaces 的空工作区/未归属/归档/workspace_id 分组；rename 标题（保留档位前缀）；list 分页+last_activity_at；search（DSH 全文 + 禁用索引时 readSession 扫描 + Claude metadata）；contact 只读 session_workspaces 在现有可见性用例断言 |
 | `packages/core/test/access-marks.test.js` | 2 条：管理/联络标题前缀可加、可换档、可剥掉且不重复；只剥开头，不动名字里的同字 |
 | `packages/dsh-team-autonomy/test/team-autonomy.test.js` | 3 条：根可自决、子不可见不可调、省略 enabled 只读状态 |
-| `packages/claude-session-manager/tests/manager.test.ts` | 11 条（新增 fromTitle 用真实 Claude 标题而非 /reload-plugins 命令文本）：offer 按授权；恢复后首次提供带 `breakPromptCache`；同宿主 send 与自发 `prompt.submit`；Claude 管理者 list/create 与首条回执；Claude/DSH 生命周期路由且不透传宿主附加字段；默认权限来自插件设置、显式不得高于用户上限、access 默认 none 且不越级；delete 调 admin.delete 后撤授权且不能删自己；同轮多个 Claude 请求合并一条回执且 receiptSentAt 已有则跳过；live:false+occupied_by 的 Claude 目标走 peer socket 返回 delivered |
+| `packages/claude-session-manager/tests/manager.test.ts` | 12 条（新增 fromTitle 用真实 Claude 标题而非 /reload-plugins 命令文本）：offer 按授权；恢复后首次提供带 `breakPromptCache`；同宿主 send 与自发 `prompt.submit`；Claude 管理者 list/create 与首条回执；Claude/DSH 生命周期路由且不透传宿主附加字段；默认权限来自插件设置、显式不得高于用户上限、access 默认 none 且不越级；delete 调 admin.delete 后撤授权且不能删自己；同轮多个 Claude 请求合并一条回执且 receiptSentAt 已有则跳过；live:false+occupied_by 的 Claude 目标走 peer socket 返回 delivered；peer 自动回执 tick 轮询 accepted→completed |
 | `packages/claude-session-manager/test/claude-sdk-resume.test.js` | 3 条：仅生成 resume 调用/拒绝新会话参数；`sdk-ts` 只进子 claude 环境、argv 为 `--resume`；非法参数在启动前退出 2 |
 | `packages/claude-session-manager/test/session-access.test.js` | 3 条：未加载插件时 `/sess c` 明确警告“授权已保存但本会话不会出现工具”；有 presence 心跳时正常；`/sess n` 收回不误报 |
 | `packages/claude-session-manager/test/installed-helper.test.js` | 3 条：模拟只拷贝插件目录（无 node_modules、无兄弟 core）仍能读写账本；三个 helper-dist 入口无相对源码导入；安装副本中的 `/sess` 可独立运行并警告未加载插件 |
 | `packages/claude-session-manager/test/title.test.js` | 3 条：pickUserTitle 跳过 `/reload-plugins` 的 command 标记、`/sess` 等斜杠命令、local-command/system-reminder 和跨会话信封，只取真实用户文字；无真实文字返回空串 |
 | `packages/claude-session-manager/test/session-activity.test.js` | 3 条：Claude 活动索引只认同 sessionId 且 PID 活的记录，孤儿/坏文件不影响；目录不存在返回空、本进程 PID 认作存活；条目读不了时抛错，不能当作无占用放行 |
-| `packages/claude-session-manager/test/peer-message.test.js` | 1 条：临时 Unix socket + CLAUDE_CONFIG_DIR registry/key，断言 auth+user NDJSON 与缺失 peer 的错误 |
+| `packages/claude-session-manager/test/peer-message.test.js` | 2 条：临时 Unix socket + CLAUDE_CONFIG_DIR registry/key，断言 auth+user NDJSON 与缺失 peer 的错误 |
 | `packages/claude-session-manager/test/background-cli.test.js` | 3 条：后台主会话参数带 --bg/--name/--plugin-dir 与 per-session --settings `{"crossSessionInbound":"accept"}`、不带 --session-id；default 不再传 CLI 不识别的 mode；解析 --bg short id、只认 background 行、busy=working/busy |
 
 ## 真机验证（2026-12-24，DSH 0.3.0-rc.5 desktop；Claude Code 2.1.358）
@@ -153,7 +153,7 @@
 
 **验证**：
 
-- `npm run build` 生成 5 个原有 bundle + `helper-dist/{rpc,admin-daemon,session-access}.js` → `npm test` **57 条通过** → `npm run test:claude` **11 条通过** → `claude plugin validate packages/claude-session-manager` 通过（仅缺可选 icon 警告）→ `git diff --check`。
+- `npm run build` 生成 5 个原有 bundle + `helper-dist/{rpc,admin-daemon,session-access}.js` → `npm test` **58 条通过** → `npm run test:claude` **12 条通过** → `claude plugin validate packages/claude-session-manager` 通过（仅缺可选 icon 警告）→ `git diff --check`。
 - 真机：装好用户级插件后用 `claude -p --no-session-persistence --debug-file …` 在临时账本下运行；debug 明确 `hooks module session-manager@session-manager-local loaded (worker, tier user)`，并在临时 `presence/claude/` 写出心跳。额外加 `--plugin-dir` 时宿主提示 “Plugin session-manager from --plugin-dir overrides installed version”，不会重复加载。
 - 真机：临时账本 `admin.create` 创建 `sm-bundle-audit`，stop → release → 把插件目录拷贝到 `/tmp`（不带 `node_modules`）后调用 bundled `admin.resume`：修复前报 `Native CLI binary for darwin-arm64 not found`；加 `pathToClaudeCodeExecutable` 后返回 `resumed:true`。验证完成已 `admin.delete` 该临时会话、杀掉临时 daemon 并删除临时目录；未动 9989 会话与其他用户现场。
 - 边界：用户级安装只对新启动/恢复的 Claude 进程生效，不能热挂到已开的终端；`/sess` 心跳判断是 90 秒窗口，极少数插件被卡住但尚未退出的会话可能仍报未加载（只是提示，不改变授权）；`pathToClaudeCodeExecutable` 通过 `which claude` 查找（POSIX），Windows 未验证；bundle 体积随 SDK 增大。
@@ -163,14 +163,14 @@
 - 用户反馈测试消息“好像在排队，要不把排队改成插话”。按 DSH `dsh-agent` README：`followup()` 排 next-turn；`steer()` 提交 next-step input 并唤醒。Claude Code `prompt.submit` 类型：`wait` 缺省或 true 是等空闲，`wait:false` 会 “enters the running turn … at next step”。
 - 改法：DSH `deliverRequest` 与 `drainDshMailbox` 的请求投递由 `targetAgent.followup(relay)` 改 `targetAgent.steer(relay)`（2 处）；Claude 插件 `processMailbox` 的 request/self `host.promptSubmit({ text, asUser:true })` 加 `wait:false`。**回执路径（DSH deliverReceiptEntries / drain receipt 与 Claude 的 receipt promptSubmit）保持 followup/默认 wait，没有改。**
 - 边界：Claude→Claude 走官方 `host.send`（`SessionSendArgs` 只有 to/text），没有 wait/steer 参数，仍排队；DSH→Claude 的 self 路径和 DSH→DSH 请求都已是插话。steer 不会强杀正在进行的工具调用，只在下一个 step 合入。
-- 测试（Node 57 / Claude 11）：harness agent 加 `steer()` 记 `steered` 并同步进 `followups`；‘唯一标题’用例断言请求 `h.b.steered.length===1`、回执 `h.a.steered.length===0`；Claude 自投递用例断言 `submitted[0].wait === false`。原有测试全部通过。
+- 测试（Node 58 / Claude 12）：harness agent 加 `steer()` 记 `steered` 并同步进 `followups`；‘唯一标题’用例断言请求 `h.b.steered.length===1`、回执 `h.a.steered.length===0`；Claude 自投递用例断言 `submitted[0].wait === false`。原有测试全部通过。
 
 ### Claude 后台主会话 stop 后请求卡 accepted（2026-12-24 巡检，已修）
 
 - 巡检：`session_manage create runtime=claude` 新建临时 Claude，发 sleep30 请求；`status.running` 后 `session_manage stop` → `stopped:true, settled:true`，1s 后 running false，但 ledger 请求仍 accepted；随后 resume 该会话仍 accepted，永不结算。
 - 根因：DSH `manageStop` 的 Claude 分支在 `admin.stop` 后只 4s 轮询等待，不处理 leftover active 请求。Claude 后台主会话 stop 会杀进程，Claude 插件没机会跑 `settleTurn`（aborted→stopped），所以 pending 请求永不写 stopped。
 - 修：抽出可导出的 `settleStoppedRequests(targetId, requests, { ledger, waiters, deliverReceiptEntries })`；DSH 分支原逻辑改用它；Claude 分支在等待后把 leftover active 请求结算 stopped（写 finishedAt/reason；host waiter 则写 receiptSentAt 并 resolve；否则发 stopped 回执），返回加 `stopped_requests`。
-- 验证：reload DSH 后在仍 accepted 的临时 Claude 再 stop → `stopped_requests:1`；ledger `req-1a82d92a…` accepted→stopped（reason 目标当前轮被停止，receiptSentAt 写入），`pending_requests:0`、running false；delete 成功（revoked_grants 0）。Node 57（新增 settleStoppedRequests 单测）/ Claude 11 全过。
+- 验证：reload DSH 后在仍 accepted 的临时 Claude 再 stop → `stopped_requests:1`；ledger `req-1a82d92a…` accepted→stopped（reason 目标当前轮被停止，receiptSentAt 写入），`pending_requests:0`、running false；delete 成功（revoked_grants 0）。Node 58（新增 settleStoppedRequests 单测）/ Claude 12 全过。
 
 ### `session_manage list_workspaces`（2026-12-24 用户反馈）
 
@@ -179,7 +179,7 @@
 - `publicSession` 增 `workspace_id`（普通 list 也可见）。每区 sessions 按 `sessionQuery.listSessions()` 的最近优先顺序（DSH 未暴露绝对活动时间，返回 ordering 明示）；含 archived 会话并带 archived 标记，不做 50 条截断。
 - Claude 侧 `manageSchema.action` 加 `list_workspaces`，`manageHandler` 见该 action 直接 `manageOnDsh(e)` → `relay.manage` → DSH 的 manageHandler（同一条 manage 权限校验），所以 Claude 管理者的 list_workspaces 用的也是同一份 DSH 工作区+Claude cwd 数据。
 - 已知限制：contact 档只有 `session_task`，仍看不到 session_manage / list_workspaces（可用 `/sess m` 升 manage；如要 contact 只读入口需另加工具/权限面）。
-- 测试（Node 57 / Claude 11）：新增 `list_workspaces` 端到端用例，新建空工作区、游离 cwd 会话、归档一个会话，断言 3 个 DSH 工作区、空区仍在、unassigned 单列、workspace_id/archived/access 正确；并加一条 Claude presence 会话断言 claude_workspaces 按 cwd 分组、total_claude_workspaces/total_sessions 正确。
+- 测试（Node 58 / Claude 12）：新增 `list_workspaces` 端到端用例，新建空工作区、游离 cwd 会话、归档一个会话，断言 3 个 DSH 工作区、空区仍在、unassigned 单列、workspace_id/archived/access 正确；并加一条 Claude presence 会话断言 claude_workspaces 按 cwd 分组、total_claude_workspaces/total_sessions 正确。
 - **实测**：写完并 `npm run build` 后曾遇到 `plugin_manager set_plugin` 失败（`HMR transactions cannot be nested`，旧插件仍 active；本会话/subagent/另一个 DSH 会话都试过，仍失败）；稍后再次 `set_plugin enable` 成功（`application: applied`），真机 `list_workspaces` 返回 `total_workspaces=4, total_claude_workspaces=15, total_sessions=80, unassigned_sessions=11`；DSH 四区为 AI 空间/DeepSeek/Obsidian Plugins/iSunshine（会话数 10/10/8/9，共 37），Claude 15 个 cwd 分组共 32 个会话，11 个 DSH 会话不在注册工作区。一次调用即可拿到 DSH 工作区 + Claude cwd 分组的全量（主会话）。
 
 ### 常用功能补齐：rename / contact 只读目录 / 分页+活动时间 / 搜索（2026-12-25）
@@ -191,7 +191,7 @@
 - 真机：reload 后 `session_workspaces` 返回 4/15/80；`list limit:3` 返回 3 条/next_offset 3，`last_activity_at` 存在；`search "工作区"` 在索引禁用下 fallback 成功（3.66s，snippet+seq）。admin-daemon 复用了旧进程；当时 managed_by_plugin=0，SIGTERM 安全重启后 Claude 的 `last_activity_at`（lastModified）出现。
 - 测试：Node **56**（新增 rename、list 分页+活动时间、search 索引 mock、search disabled fallback；contact session_workspaces 断言加在现有 visibility 用例）/ Claude **10**；`claude plugin validate` 通过（仅可选 icon 警告）、`git diff --check` 通过。
 - **Claude 真机（2026-12-25 00:15–00:21，Claude 9989 测试会话）**：contact 时工具清单有 `session_workspaces` + `session_task`、没有 `session_manage`；实际调 `session_workspaces` 得到 4 个工作区/15 cwd 组/80 会话/15 个 claude_workspaces。用户提醒当前会话是 manage 后临时给 9989 manage 实测：`list limit:2` / `offset:2` 正常（total=27 是 Claude 本地合并视图：26 个 Claude + 1 个在线 DSH；看全部 DSH 用 session_workspaces/list_workspaces）；`search 工作区` 返回 `search_mode:'scan'`、`match_type:'content'`、snippet/match_seq；`rename` 自己为「Claude 实测会话」返回 `M · Claude 实测会话`。
-- **发现并修**：Claude 管理者的 `list` 中 DSH 来源行缺 `last_activity_at` 字段（Claude 行有数字）→ Claude `publicSession` 对无 lastModified 的行显式给 `last_activity_at:null`，并在 release→resume 重新加载后验证 3 行字段都在（DSH 行 null）。测完已把 9989 降回 contact（标题 `C · Claude 实测会话`）。修复后 Node 57 / Claude 11 仍全过。
+- **发现并修**：Claude 管理者的 `list` 中 DSH 来源行缺 `last_activity_at` 字段（Claude 行有数字）→ Claude `publicSession` 对无 lastModified 的行显式给 `last_activity_at:null`，并在 release→resume 重新加载后验证 3 行字段都在（DSH 行 null）。测完已把 9989 降回 contact（标题 `C · Claude 实测会话`）。修复后 Node 58 / Claude 12 仍全过。
 - **顺手度优化（2026-12-25 00:30）**：实测初版 `list` 默认 7.7s、`limit:3` 6.6s、`session_workspaces` 7.65s——逐条 `titleOf`（readTitle）~4.0s + 逐条 `observeSession` 活动时间。改 `getMainRecords` 用 `Promise.all(titleOf)`、`lastActivities()` 批量并行，并加 `titleCache` 15s TTL（applyAccessMark/manageRename/manageCreate/manageFork 成功后写回，避免读旧标题）与 DSH `activityCache` 15s TTL。结果：热 `list` 6–10ms、`list_workspaces` 144ms、`session_workspaces` 150ms；冷启动首次 `list` 约 3.3s、activity 冷约 3.8s（15s 内复用）。`readTitleSnapshots` 批量 API 试过没更快（3.66s），已回退保持简单。
 - **注意力优化**：`session_workspaces` 默认 `brief:true`，每会话只回 7 字段（id/title/runtime/live/archived/access/last_activity_at），payload 33→18.2KB（−45%）；`brief:false` 回全量；`session_manage list_workspaces` 仍默认全量。schema/描述同步，Claude 转发保留 brief（单测断言 default true / false）。
 - Claude 9989 contact 真机（release→resume 加载 brief 版后）：默认 `session_workspaces` 返回 brief=true、7 个字段、约 1.65 万字符；`brief:false` 含 `workspace_id` 等、约 3.3 万字符。
@@ -203,10 +203,19 @@
 
 - 起因：2026-12-27 用户要求给 9989 发「今天星期几」，但它被 Claude Desktop（entrypoint=claude-desktop-3p，PID 69492，live:false，occupied_by）占用，resume 被拒、session_task unreachable。UI 窗口虽能发，但需要截图/坐标，成本高，不算顺手。
 - 查得 Claude Code 原生跨会话消息通道：`~/.claude/sessions/<pid>.json` 有 `peerProtocol:1`、`messagingSocketPath:/tmp/cc-socks/69492.sock`；同目录 `<pid>.<sha256(socketPath)>.key` 有 `peerToken`、`procStart`。连 Unix socket 发两行 NDJSON：`{"type":"auth","token":...}` 然后 `{"type":"user","message":{"role":"user","content":...}}`；消息进 command queue，空闲即开一轮，transcript 记 origin.kind=peer、isMeta:true。协议是 Claude Code 内部协议（社区 Quietdeck 逆向/官方 issue 提及未文档），可能随版本变，因此用前校验 `peerProtocol===1`、pid 活、procStart 匹配、key 与 session 匹配；失败回原 unreachable。
-- 实现：新增 `helper/peer-message.js`（sendPeerMessage）；`helper/rpc.js` 加 `peer.send` 分发；DSH taskHandler 与 Claude taskHandler 在目标 `live===false` 且有 `occupied_by` 时先尝试 peer.send。成功返回 `status:'delivered', via:'claude-peer-socket', peer:{pid,entrypoint}, reply_receipt:'none', expects_reply`，并写一条 ledger request 为 delivered；note 明确没有自动回执（回复在目标会话 transcript，不要按 accepted 等回执）。不放弃时附 peer_error 回原 unreachable。
+- 实现（初版）：新增 `helper/peer-message.js`（sendPeerMessage）；`helper/rpc.js` 加 `peer.send` 分发；DSH taskHandler 与 Claude taskHandler 在目标 `live===false` 且有 `occupied_by` 时先尝试 peer.send。初版成功返回 `status:'delivered', via:'claude-peer-socket', peer:{pid,entrypoint}, reply_receipt:'none'` 并写 ledger request 为 delivered；同日 14:33 追加 transcript watcher 自动回执（见下节）。失败时附 peer_error 回原 unreachable。
 - 真机：9989 被 69492 占用（contact）时，DSH `session_task` 直接返回 `delivered / via:claude-peer-socket`；transcript 新增 1094 行 `origin.kind=peer`、`isMeta:true` 的「今天是星期几？」消息，1097 行 assistant 回复「星期日」。会话窗口此时已切到别的会话，无需碰 UI。
 - 测试：新增 `packages/claude-session-manager/test/peer-message.test.js` 1 条（临时 Unix socket server + 临时 CLAUDE_CONFIG_DIR 的 registry/key）；Claude manager.test 增 1 条 peer fallback（未占用仍 unreachable）。总数 Node **57** / Claude **11**。
-- 限制：这是 Claude Code 内部协议，非公开稳定 API；需要目标 process 存活且 `messagingSocketPath` 可用；如果 Claude 的 crossSessionInbound 不是 accept 或权限模式 hold，消息可能等用户批准（本机此前已设 accept）；该通道无自动回执，也不替代 resume，只解决「占用时直接投递消息」。
+- 限制：这是 Claude Code 内部协议，非公开稳定 API；需要目标 process 存活且 `messagingSocketPath` 可用；如果 Claude 的 crossSessionInbound 不是 accept 或权限模式 hold，消息可能等用户批准（本机此前已设 accept）；初版无自动回执（下一节补了 transcript watcher，但无 transcript 时仍退回 delivered/none）；不替代 resume。
+
+### peer socket 自动回执（2026-12-27 14:33）
+
+- 用户指出「没有自动回执」仍未到顺手。补：DSH `deliverViaClaudePeer` 在发送前 `claudeTranscriptCursor(rawId)` 取 `~/.claude/projects/*/<uuid>.jsonl` 的 byte offset；`expect_reply` 且 cursor 存在 → `accepted / reply_receipt:'auto'` → 后台每 700ms `pollClaudePeerReply` 增量读：找到 `origin.kind=peer` 且含本 request_id 的 user 记录后，等**文本非空**的 assistant（`stop_reason` 非 tool_use）→ ledger completed → 现有 `deliverReceiptEntries`（合并/去重）→ `originAgent.followup` 回执。超时（`waitTimeoutMs()`，默认 120s）标 failed 并回执。无 cursor 时仍 delivered/none。
+- Claude 侧同语义：`rpc('peer.transcriptCursor')` / `rpc('peer.poll')`；现有 tick（1200ms）里 `pollPeerWatches`，完成调 `forwardReceipts`；PEER_REPLY_TIMEOUT_MS=120000。
+- bug 修复：真实 transcript 的 thinking-only assistant 也带 `stop_reason=end_turn`，会让 watcher 提前以空答复完成 → 只有文本非空 + 终态 stop_reason 才 done（并保留 stop_hook_summary 兜底）。单测覆盖 thinking→text。
+- 真机：2026-12-27 14:33 对占用中的 9989 发「今天星期几」→ `accepted / reply_receipt:auto / via:claude-peer-socket`；ledger completed + receiptSentAt；transcript 1101 peer user，1104 assistant「星期日」。回执经 followup 排在当前 turn 结束后作为下一条 user 消息出现（同一轮 wait_agent 看不到，是正常语义）。
+- 测试：`peer-message.test.js` 2 条（peer 发送 + transcript poll thinking→text）；Claude manager.test 12 条（新增 watcher accepted→tick completed 自动回执）；Node **58** / Claude **12**。
+- 限制：transcript watcher 是内存中的后台循环，DSH 插件重载会丢 pending accepted watcher（本轮未做跨重载恢复）；找不到 transcript 时退回 delivered/none；仍为 Claude Code 内部协议，可能随版本变。
 
 ## 与 v0.3 设计相比的边界 / 未兑现
 

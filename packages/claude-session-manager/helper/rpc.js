@@ -5,7 +5,7 @@ import { spawn } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import { randomUUID } from 'node:crypto'
 import { Ledger, defaultLedgerPath } from '../../core/src/ledger.js'
-import { sendPeerMessage } from './peer-message.js'
+import { sendPeerMessage, claudeTranscriptCursor, pollClaudePeerReply } from './peer-message.js'
 import { publishPresence, removePresence, readPresence, enqueue, listEnvelopes, claim } from '../../core/src/mailbox.js'
 
 // Claude Code mods cannot import Node built-ins. This helper is the only
@@ -93,6 +93,8 @@ async function relayManage(payload) {
 async function dispatch(method, a) {
   if (method === 'relay.manage') return { value: await relayManage(a) }
   if (method === 'peer.send') return { value: await sendPeerMessage({ sessionId: a.sessionId, message: a.message }) }
+  if (method === 'peer.transcriptCursor') return { value: await claudeTranscriptCursor(a.sessionId) }
+  if (method === 'peer.poll') return { value: await pollClaudePeerReply(a) }
   if (method.startsWith('admin.')) return { value: await adminCall(method, a) }
   const ledger = new Ledger()
   switch (method) {

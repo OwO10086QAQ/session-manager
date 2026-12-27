@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os'
 import path from 'node:path'
 import net from 'node:net'
 import { createHash } from 'node:crypto'
-import { sendPeerMessage } from '../helper/peer-message.js'
+import { sendPeerMessage, claudeTranscriptCursor, pollClaudePeerReply } from '../helper/peer-message.js'
 
 test('Claude peer socket: auth + user NDJSON、key sha256 定位与错误处理', async t => {
   const root = await mkdtemp(path.join(tmpdir(), 'sm-peer-'))
@@ -54,4 +54,28 @@ test('Claude peer socket: auth + user NDJSON、key sha256 定位与错误处理'
   assert.equal(frames[1].message.role, 'user')
   assert.equal(frames[1].message.content, '你好，peer')
   await assert.rejects(sendPeerMessage({ sessionId: 'missing', message: 'x', env }), error => error.code === 'CLAUDE_PEER_UNAVAILABLE')
+})
+test('Claude transcript poll：peer 消息后，thinking end_turn 不提前结束，文本答案才完成', async t => {
+  const root = await mkdtemp(path.join(tmpdir(), 'sm-peer-tx-'))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const projects = path.join(root, 'projects')
+  await mkdir(path.join(projects, 'p'), { recursive: true })
+  const sessionId = '99999999-aaaa-bbbb-cccc-dddddddddddd'
+  const file = path.join(projects, 'p', sessionId + '.jsonl')
+  await writeFile(file, JSON.stringify({ type: 'assistant', message: { content: [{ type: 'text', text: '旧答复' }] } }) + '\n')
+  const env = { ...process.env, CLAUDE_CONFIG_DIR: root }
+  const cursor = await claudeTranscriptCursor(sessionId, { env })
+  assert.ok(cursor && cursor.offset > 0)
+  const requestId = 'req-test-transcript'
+  const lines = [
+    { type: 'user', isMeta: true, origin: { kind: 'peer' }, message: { role: 'user', content: 'Another Claude session sent a message: request_id: ' + requestId } },
+    { type: 'assistant', message: { stop_reason: 'end_turn', content: [{ type: 'thinking', thinking: '想一下' }] } },
+    { type: 'assistant', message: { stop_reason: 'end_turn', content: [{ type: 'text', text: '星期日' }] } },
+    { type: 'system', subtype: 'stop_hook_summary' },
+  ]
+  await writeFile(file, lines.map(line => JSON.stringify(line)).join('\n') + '\n', { flag: 'a' })
+  const out = await pollClaudePeerReply({ file, requestId, offset: cursor.offset, seen: false })
+  assert.equal(out.seen, true)
+  assert.equal(out.done, true)
+  assert.equal(out.reply, '星期日')
 })

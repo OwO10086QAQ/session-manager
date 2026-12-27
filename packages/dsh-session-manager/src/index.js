@@ -7,6 +7,7 @@ import { Ledger, defaultLedgerPath } from '../../core/src/ledger.js'
 import { enqueue, listEnvelopes, claim, readPresence, publishPresence, removePresence } from '../../core/src/mailbox.js'
 import { attachAccessRoutes } from './access-api.js'
 import { stripAccessTitleMark, titleWithAccessMark } from '../../core/src/access-marks.js'
+import { claudeTranscriptCursor, pollClaudePeerReply } from '../../claude-session-manager/helper/peer-message.js'
 
 export const name = 'dsh-session-manager'
 export const inject = [
@@ -1074,6 +1075,29 @@ export function apply(ctx) {
     return { agent: agent || null, actorKey, level, ...(remote ? { remote } : {}) }
   }
 
+  async function watchClaudePeerReply({ requestId, baseline, timeoutMs }) {
+    let offset = baseline.offset
+    let seen = false
+    const deadline = Date.now() + timeoutMs
+    while (!disposed && Date.now() < deadline) {
+      await new Promise(resolve => setTimeout(resolve, 700))
+      if (disposed) return
+      let poll
+      try { poll = await pollClaudePeerReply({ file: baseline.file, requestId, offset, seen }) }
+      catch (error) { logWarn('session-manager: 读取 Claude peer 回执 transcript 失败', error); continue }
+      offset = poll.offset
+      seen = Boolean(poll.seen)
+      if (!poll.done) continue
+      try { await ledger.updateRequest(requestId, { status: 'completed', finishedAt: Date.now() }) } catch {}
+      try { await deliverReceiptEntries([{ request: { id: requestId }, status: 'completed', reply: poll.reply || '' }]) } catch (error) { logWarn('session-manager: 投递 Claude peer 回执失败', error) }
+      return
+    }
+    if (disposed) return
+    const reason = '等待 Claude 会话最终答复超时（' + Math.round(timeoutMs / 1000) + ' 秒）'
+    try { await ledger.updateRequest(requestId, { status: 'failed', finishedAt: Date.now(), reason }) } catch {}
+    try { await deliverReceiptEntries([{ request: { id: requestId }, status: 'failed', reason }]) } catch (error) { logWarn('session-manager: 投递 Claude peer 超时回执失败', error) }
+  }
+
   async function deliverViaClaudePeer({ agent, target, message, expectReply }) {
     const actorKey = sessionKey(agent.session.id)
     const fromTitle = (await titleOf(agent.session.id)) || '（未命名发起会话）'
@@ -1081,8 +1105,13 @@ export function apply(ctx) {
     const text = '【跨会话消息 · 来自另一个主会话】\n'
       + 'request_id: ' + requestId + '\n'
       + '来自: ' + fromTitle + ' (' + actorKey + ')\n'
-      + '说明: 这不是当前用户的发言，是另一个主会话发来的消息；本条通过 Claude Code 本机跨会话 socket 投递，不会自动回传答复。\n'
+      + '说明: 这不是当前用户的发言，是另一个主会话发来的消息；本条通过 Claude Code 本机跨会话 socket 投递，你正常完成这一轮即可。\n'
       + '---\n' + message
+    let baseline = null
+    if (expectReply) {
+      try { baseline = await claudeTranscriptCursor(target.rawId) } catch {}
+    }
+    const watching = Boolean(expectReply && baseline)
     let sent
     try {
       sent = await callClaudeHelper('peer.send', { sessionId: target.rawId, message: text })
@@ -1092,15 +1121,24 @@ export function apply(ctx) {
     }
     if (!sent?.delivered) return { ok: false, error: 'helper 未确认 peer 投递。' }
     try {
-      await ledger.createRequest({ id: requestId, from: actorKey, fromTitle, to: target.id, toTitle: target.title || '（未命名目标会话）', expectReply: false })
-      await ledger.updateRequest(requestId, { status: 'delivered', finishedAt: Date.now() })
+      await ledger.createRequest({ id: requestId, from: actorKey, fromTitle, to: target.id, toTitle: target.title || '（未命名目标会话）', expectReply: watching })
+      await ledger.updateRequest(requestId, { status: watching ? 'accepted' : 'delivered', finishedAt: watching ? undefined : Date.now() })
     } catch {}
     try { activityCache.delete(target.rawId) } catch {}
+    if (watching) {
+      void watchClaudePeerReply({ requestId, baseline, timeoutMs: waitTimeoutMs() }).catch(error => logWarn('session-manager: Claude peer 回执 watcher 失败', error))
+      return { ok: true, out: {
+        status: 'accepted', to: target.id, request_id: requestId,
+        via: 'claude-peer-socket', peer: { pid: sent.pid ?? null, entrypoint: sent.entrypoint ?? null },
+        reply_receipt: 'auto',
+        note: '请求已通过 Claude Code 原生跨会话 socket 投递；完成后宿主会把最终答复作为回执送到本会话，不用轮询或重发。',
+      } }
+    }
     return { ok: true, out: {
       status: 'delivered', to: target.id, request_id: requestId,
       via: 'claude-peer-socket', peer: { pid: sent.pid ?? null, entrypoint: sent.entrypoint ?? null },
       expects_reply: expectReply, reply_receipt: 'none',
-      note: '已通过 Claude Code 原生跨会话 socket 投递到被占用的 Claude 会话；该通道没有自动回执，回复会出现在该会话里（桌面端或 transcript）。',
+      note: '已通过 Claude Code 原生跨会话 socket 投递到被占用的 Claude 会话；未找到可跟踪的 transcript，无法自动回执，回复在目标会话里。',
     } }
   }
 
@@ -2015,7 +2053,7 @@ export function apply(ctx) {
 
   const sessionTask = {
     name: 'session_task',
-    description: '向另一个主会话（DSH 或已接入的 Claude Code，可跨工作区）发一条具体请求或告知。to 用稳定 ID 或唯一标题；结果模糊会返回 candidates 且不发送。expect_reply 默认 true：DSH 目标本轮结束可直接返回最终答复；超时或跨宿主时返回 accepted 和 request_id，不用轮询或重发，宿主会送一次可见回执。收到 accepted 后请先结束本轮，等宿主把回执作为下一条消息送来再继续，不要在同一回合 sleep 等。expect_reply=false 投递成功即 delivered。若目标是被 Claude Code 桌面端等外部进程占用、live:false 的 Claude 会话，会自动通过 Claude Code 原生 peer socket 投递，返回 status=delivered、via=claude-peer-socket、reply_receipt:none；该通道没有自动回执，回复直接出现在目标会话里，不要按 accepted 等回执。',
+    description: '向另一个主会话（DSH 或已接入的 Claude Code，可跨工作区）发一条具体请求或告知。to 用稳定 ID 或唯一标题；结果模糊会返回 candidates 且不发送。expect_reply 默认 true：DSH 目标本轮结束可直接返回最终答复；超时或跨宿主时返回 accepted 和 request_id，不用轮询或重发，宿主会送一次可见回执。收到 accepted 后请先结束本轮，等宿主把回执作为下一条消息送来再继续，不要在同一回合 sleep 等。expect_reply=false 投递成功即 delivered。若目标是被 Claude Code 桌面端等外部进程占用、live:false 的 Claude 会话，会自动通过 Claude Code 原生 peer socket 投递：有可跟踪 transcript 时返回 status=accepted、via=claude-peer-socket、reply_receipt:auto（正常结束本轮等回执）；找不到 transcript 时返回 status=delivered、reply_receipt:none，此时回复只出现在目标会话里。',
     parameters: {
       type: 'object',
       properties: {

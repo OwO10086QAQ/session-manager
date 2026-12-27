@@ -119,6 +119,8 @@ function makeBackend() {
         }
         case 'admin.list': return { status: 'completed', sessions: adminSessions.map(s => ({ ...s })) }
         case 'peer.send': peerCalls.push({ method, args: a }); return { delivered: true, via: 'claude-peer-socket', sessionId: a.sessionId, pid: 69492, entrypoint: 'claude-desktop-3p' }
+        case 'peer.transcriptCursor': return api.peerCursor
+        case 'peer.poll': return api.peerPoll
         case 'relay.manage': relayCalls.push(a); return { status: 'completed', routed: true, ...(a.args?.to ? { to: a.args.to } : {}) }
         case 'admin.create': {
           adminCalls.push({ method, args: a })
@@ -531,7 +533,7 @@ test('session_task：live:false 且被 Claude Desktop 占用的目标走 peer so
   )
   const clock = await startHost($, on, { backend, current: { id: 'c1' }, cwd: '/work/c1' })
   await clock.advance(1200)
-  const raw = await $.tool.call({ tool: TASK_FULL, to: 'claude:c2', message: '你好，桌面端' })
+  const raw = await $.tool.call({ tool: TASK_FULL, to: 'claude:c2', message: '你好，桌面端', expect_reply: false })
   const out = JSON.parse(raw.result)
   expect(out.status).toBe('delivered')
   expect(out.via).toBe('claude-peer-socket')
@@ -545,4 +547,28 @@ test('session_task：live:false 且被 Claude Desktop 占用的目标走 peer so
   const dead = JSON.parse((await $.tool.call({ tool: TASK_FULL, to: 'claude:c3', message: 'x' })).result)
   expect(dead.status).toBe('unreachable')
   expect(backend.peerCalls.length).toBe(1)
+})
+
+test('session_task：peer 占用目标 accepted 后 tick 轮询 transcript 并自动回执', async ($, on) => {
+  const backend = makeBackend()
+  backend.grantUser('claude:c1', 'contact')
+  backend.adminSessions.push(
+    { rawId: 'c1', id: 'claude:c1', title: 'C · 你好', cwd: '/work/c1', runtime: 'claude', live: true, running: false, archived: false, managed_by_plugin: false },
+    { rawId: 'c2', id: 'claude:c2', title: 'Claude 桌面占用目标', cwd: '/work/c2', runtime: 'claude', live: false, running: false, archived: false, managed_by_plugin: false,
+      occupied_by: [{ pid: 69492, entrypoint: 'claude-desktop-3p', kind: 'interactive', status: 'idle' }] },
+  )
+  backend.peerCursor = { file: '/fake/c2.jsonl', offset: 42 }
+  backend.peerPoll = { offset: 99, seen: true, done: true, reply: '星期日' }
+  const clock = await startHost($, on, { backend, current: { id: 'c1' }, cwd: '/work/c1' })
+  await clock.advance(1200)
+  const raw = await $.tool.call({ tool: TASK_FULL, to: 'claude:c2', message: '今天星期几？' })
+  const out = JSON.parse(raw.result)
+  expect(out.status).toBe('accepted')
+  expect(out.via).toBe('claude-peer-socket')
+  expect(out.reply_receipt).toBe('auto')
+  expect(backend.getRequest(out.request_id).status).toBe('accepted')
+  expect(backend.peerCalls.length).toBe(1)
+  await clock.advance(1200)
+  expect(backend.getRequest(out.request_id).status).toBe('completed')
+  expect(backend.mailbox.claude.some(e => e.envelope.kind === 'receipt' && e.envelope.text.includes('星期日'))).toBe(true)
 })

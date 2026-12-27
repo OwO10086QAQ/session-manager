@@ -492,6 +492,92 @@ async function sendPeerMessage({ sessionId, message, env = process.env, isAlive 
   }
   throw peerError("CLAUDE_PEER_UNAVAILABLE", "\u6CA1\u6709\u53EF\u7528\u7684 Claude Code \u8DE8\u4F1A\u8BDD socket" + (lastReason ? "\uFF1A" + lastReason : "\u3002"));
 }
+function transcriptMessageText(message) {
+  const content = message?.content;
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "";
+  return content.filter((block) => block && block.type === "text" && typeof block.text === "string").map((block) => block.text).join("\n").trim();
+}
+async function claudeTranscriptCursor(sessionId, { env = process.env } = {}) {
+  if (typeof sessionId !== "string" || !sessionId.trim()) return null;
+  const projects = path2.join(claudeConfigDir(env), "projects");
+  let entries;
+  try {
+    entries = await fs2.readdir(projects, { withFileTypes: true });
+  } catch {
+    return null;
+  }
+  let best = null;
+  for (const entry of entries) {
+    if (!entry.isDirectory()) continue;
+    const file = path2.join(projects, entry.name, sessionId + ".jsonl");
+    try {
+      const st = await fs2.stat(file);
+      if (st.isFile() && (!best || st.mtimeMs > best.mtimeMs)) best = { file, offset: st.size, mtimeMs: st.mtimeMs };
+    } catch {
+    }
+  }
+  return best ? { file: best.file, offset: best.offset } : null;
+}
+async function pollClaudePeerReply({ file, requestId, offset = 0, seen = false } = {}) {
+  if (!file || !requestId) return { offset, seen, done: false, reply: "" };
+  let handle;
+  try {
+    handle = await fs2.open(file, "r");
+  } catch (error) {
+    if (error?.code === "ENOENT") return { offset, seen, done: false, reply: "", missing: true };
+    throw error;
+  }
+  try {
+    const st = await handle.stat();
+    if (st.size < offset) offset = 0;
+    if (st.size <= offset) return { offset, seen, done: false, reply: "" };
+    const length = st.size - offset;
+    const buf = Buffer.alloc(length);
+    let read = 0;
+    while (read < length) {
+      const part = await handle.read(buf, read, length - read, offset + read);
+      if (!part.bytesRead) break;
+      read += part.bytesRead;
+    }
+    const nl = buf.subarray(0, read).lastIndexOf(10);
+    if (nl < 0) return { offset, seen, done: false, reply: "" };
+    const chunk = buf.subarray(0, nl + 1).toString("utf8");
+    let reply = "";
+    let done = false;
+    for (const line of chunk.split("\n")) {
+      if (!line.trim()) continue;
+      let event;
+      try {
+        event = JSON.parse(line);
+      } catch {
+        continue;
+      }
+      const text = transcriptMessageText(event.message);
+      if (!seen) {
+        if (event.type === "user" && event.isMeta === true && event.origin?.kind === "peer" && text.includes(requestId)) seen = true;
+        continue;
+      }
+      if (event.type === "assistant" && event.isSidechain !== true) {
+        if (text) {
+          reply = text;
+          const stop = event.message?.stop_reason;
+          if (stop && stop !== "tool_use") {
+            done = true;
+            break;
+          }
+        }
+      }
+      if (event.type === "system" && event.subtype === "stop_hook_summary") {
+        done = true;
+        break;
+      }
+    }
+    return { offset: offset + nl + 1, seen, done, reply };
+  } finally {
+    await handle.close();
+  }
+}
 
 // packages/core/src/mailbox.js
 import { promises as fs3 } from "node:fs";
@@ -725,6 +811,8 @@ async function relayManage(payload) {
 async function dispatch(method, a) {
   if (method === "relay.manage") return { value: await relayManage(a) };
   if (method === "peer.send") return { value: await sendPeerMessage({ sessionId: a.sessionId, message: a.message }) };
+  if (method === "peer.transcriptCursor") return { value: await claudeTranscriptCursor(a.sessionId) };
+  if (method === "peer.poll") return { value: await pollClaudePeerReply(a) };
   if (method.startsWith("admin.")) return { value: await adminCall(method, a) };
   const ledger = new Ledger();
   switch (method) {

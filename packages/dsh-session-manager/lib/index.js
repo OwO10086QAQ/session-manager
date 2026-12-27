@@ -378,16 +378,16 @@ function defaultSessionManagerDir(env = process.env) {
 function safeId(id) {
   return String(id).replace(/[^a-zA-Z0-9._-]/g, "_").slice(0, 160) || "unknown";
 }
-async function atomicWrite(path, value) {
-  await fs2.mkdir(dirname2(path), { recursive: true });
-  const tmp = path + ".tmp-" + process.pid + "-" + randomUUID2();
+async function atomicWrite(path3, value) {
+  await fs2.mkdir(dirname2(path3), { recursive: true });
+  const tmp = path3 + ".tmp-" + process.pid + "-" + randomUUID2();
   await fs2.writeFile(tmp, JSON.stringify(value), { mode: 384 });
-  await fs2.rename(tmp, path);
+  await fs2.rename(tmp, path3);
 }
 async function publishPresence(record, env = process.env) {
   if (!RUNTIMES.includes(record.runtime)) throw new Error("unknown runtime");
   if (!record.id) throw new Error("presence needs id");
-  const path = join2(defaultSessionManagerDir(env), "presence", record.runtime, safeId(record.id) + ".json");
+  const path3 = join2(defaultSessionManagerDir(env), "presence", record.runtime, safeId(record.id) + ".json");
   const value = {
     runtime: record.runtime,
     id: record.id,
@@ -397,7 +397,7 @@ async function publishPresence(record, env = process.env) {
     live: record.live !== false,
     updatedAt: Date.now()
   };
-  await atomicWrite(path, value);
+  await atomicWrite(path3, value);
   return value;
 }
 async function removePresence(runtime, id, env = process.env) {
@@ -431,8 +431,8 @@ async function readPresence(runtime, { env = process.env, maxAgeMs = 9e4 } = {})
 async function enqueue(runtime, value, env = process.env) {
   if (!RUNTIMES.includes(runtime)) throw new Error("unknown runtime");
   const envelope = { ...value, id: value.id || "env-" + randomUUID2(), runtime, createdAt: value.createdAt || Date.now() };
-  const path = join2(defaultSessionManagerDir(env), "mailbox", "to-" + runtime, safeId(envelope.id) + ".json");
-  await atomicWrite(path, envelope);
+  const path3 = join2(defaultSessionManagerDir(env), "mailbox", "to-" + runtime, safeId(envelope.id) + ".json");
+  await atomicWrite(path3, envelope);
   return envelope;
 }
 async function listEnvelopes(runtime, env = process.env) {
@@ -447,19 +447,19 @@ async function listEnvelopes(runtime, env = process.env) {
   const out = [];
   for (const name2 of names) {
     if (!name2.endsWith(".json")) continue;
-    const path = join2(dir, name2);
+    const path3 = join2(dir, name2);
     try {
-      out.push({ envelope: JSON.parse(await fs2.readFile(path, "utf8")), path });
+      out.push({ envelope: JSON.parse(await fs2.readFile(path3, "utf8")), path: path3 });
     } catch {
     }
   }
   return out.sort((a, b) => a.envelope.createdAt - b.envelope.createdAt);
 }
-async function claim(runtime, path) {
-  const work = path + ".work-" + process.pid + "-" + randomUUID2();
+async function claim(runtime, path3) {
+  const work = path3 + ".work-" + process.pid + "-" + randomUUID2();
   try {
-    await fs2.rename(path, work);
-    return { path: work, discard: () => fs2.unlink(work), release: () => fs2.rename(work, path) };
+    await fs2.rename(path3, work);
+    return { path: work, discard: () => fs2.unlink(work), release: () => fs2.rename(work, path3) };
   } catch (e) {
     if (e.code === "ENOENT") return null;
     throw e;
@@ -836,6 +836,105 @@ function titleWithAccessMark(title, level) {
   const base = stripAccessTitleMark(title);
   const mark = ACCESS_TITLE_MARKS[level];
   return mark ? mark + base : base;
+}
+
+// packages/claude-session-manager/helper/peer-message.js
+import { promises as fs3 } from "node:fs";
+import path2 from "node:path";
+
+// packages/claude-session-manager/helper/session-activity.js
+import os from "node:os";
+import path from "node:path";
+function claudeConfigDir(env = process.env) {
+  return env.CLAUDE_CONFIG_DIR ? path.resolve(env.CLAUDE_CONFIG_DIR) : path.join(os.homedir(), ".claude");
+}
+
+// packages/claude-session-manager/helper/peer-message.js
+function transcriptMessageText(message) {
+  const content = message?.content;
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "";
+  return content.filter((block) => block && block.type === "text" && typeof block.text === "string").map((block) => block.text).join("\n").trim();
+}
+async function claudeTranscriptCursor(sessionId, { env = process.env } = {}) {
+  if (typeof sessionId !== "string" || !sessionId.trim()) return null;
+  const projects = path2.join(claudeConfigDir(env), "projects");
+  let entries;
+  try {
+    entries = await fs3.readdir(projects, { withFileTypes: true });
+  } catch {
+    return null;
+  }
+  let best = null;
+  for (const entry of entries) {
+    if (!entry.isDirectory()) continue;
+    const file = path2.join(projects, entry.name, sessionId + ".jsonl");
+    try {
+      const st = await fs3.stat(file);
+      if (st.isFile() && (!best || st.mtimeMs > best.mtimeMs)) best = { file, offset: st.size, mtimeMs: st.mtimeMs };
+    } catch {
+    }
+  }
+  return best ? { file: best.file, offset: best.offset } : null;
+}
+async function pollClaudePeerReply({ file, requestId, offset = 0, seen = false } = {}) {
+  if (!file || !requestId) return { offset, seen, done: false, reply: "" };
+  let handle;
+  try {
+    handle = await fs3.open(file, "r");
+  } catch (error) {
+    if (error?.code === "ENOENT") return { offset, seen, done: false, reply: "", missing: true };
+    throw error;
+  }
+  try {
+    const st = await handle.stat();
+    if (st.size < offset) offset = 0;
+    if (st.size <= offset) return { offset, seen, done: false, reply: "" };
+    const length = st.size - offset;
+    const buf = Buffer.alloc(length);
+    let read = 0;
+    while (read < length) {
+      const part = await handle.read(buf, read, length - read, offset + read);
+      if (!part.bytesRead) break;
+      read += part.bytesRead;
+    }
+    const nl = buf.subarray(0, read).lastIndexOf(10);
+    if (nl < 0) return { offset, seen, done: false, reply: "" };
+    const chunk = buf.subarray(0, nl + 1).toString("utf8");
+    let reply = "";
+    let done = false;
+    for (const line of chunk.split("\n")) {
+      if (!line.trim()) continue;
+      let event;
+      try {
+        event = JSON.parse(line);
+      } catch {
+        continue;
+      }
+      const text = transcriptMessageText(event.message);
+      if (!seen) {
+        if (event.type === "user" && event.isMeta === true && event.origin?.kind === "peer" && text.includes(requestId)) seen = true;
+        continue;
+      }
+      if (event.type === "assistant" && event.isSidechain !== true) {
+        if (text) {
+          reply = text;
+          const stop = event.message?.stop_reason;
+          if (stop && stop !== "tool_use") {
+            done = true;
+            break;
+          }
+        }
+      }
+      if (event.type === "system" && event.subtype === "stop_hook_summary") {
+        done = true;
+        break;
+      }
+    }
+    return { offset: offset + nl + 1, seen, done, reply };
+  } finally {
+    await handle.close();
+  }
 }
 
 // packages/dsh-session-manager/src/index.js
@@ -1915,11 +2014,59 @@ function apply(ctx) {
     }
     return { agent: agent || null, actorKey, level, ...remote ? { remote } : {} };
   }
+  async function watchClaudePeerReply({ requestId, baseline, timeoutMs }) {
+    let offset = baseline.offset;
+    let seen = false;
+    const deadline = Date.now() + timeoutMs;
+    while (!disposed && Date.now() < deadline) {
+      await new Promise((resolve2) => setTimeout(resolve2, 700));
+      if (disposed) return;
+      let poll;
+      try {
+        poll = await pollClaudePeerReply({ file: baseline.file, requestId, offset, seen });
+      } catch (error) {
+        logWarn("session-manager: \u8BFB\u53D6 Claude peer \u56DE\u6267 transcript \u5931\u8D25", error);
+        continue;
+      }
+      offset = poll.offset;
+      seen = Boolean(poll.seen);
+      if (!poll.done) continue;
+      try {
+        await ledger.updateRequest(requestId, { status: "completed", finishedAt: Date.now() });
+      } catch {
+      }
+      try {
+        await deliverReceiptEntries([{ request: { id: requestId }, status: "completed", reply: poll.reply || "" }]);
+      } catch (error) {
+        logWarn("session-manager: \u6295\u9012 Claude peer \u56DE\u6267\u5931\u8D25", error);
+      }
+      return;
+    }
+    if (disposed) return;
+    const reason = "\u7B49\u5F85 Claude \u4F1A\u8BDD\u6700\u7EC8\u7B54\u590D\u8D85\u65F6\uFF08" + Math.round(timeoutMs / 1e3) + " \u79D2\uFF09";
+    try {
+      await ledger.updateRequest(requestId, { status: "failed", finishedAt: Date.now(), reason });
+    } catch {
+    }
+    try {
+      await deliverReceiptEntries([{ request: { id: requestId }, status: "failed", reason }]);
+    } catch (error) {
+      logWarn("session-manager: \u6295\u9012 Claude peer \u8D85\u65F6\u56DE\u6267\u5931\u8D25", error);
+    }
+  }
   async function deliverViaClaudePeer({ agent, target, message, expectReply }) {
     const actorKey = sessionKey(agent.session.id);
     const fromTitle = await titleOf(agent.session.id) || "\uFF08\u672A\u547D\u540D\u53D1\u8D77\u4F1A\u8BDD\uFF09";
     const requestId = "req-" + randomUUID3();
-    const text = "\u3010\u8DE8\u4F1A\u8BDD\u6D88\u606F \xB7 \u6765\u81EA\u53E6\u4E00\u4E2A\u4E3B\u4F1A\u8BDD\u3011\nrequest_id: " + requestId + "\n\u6765\u81EA: " + fromTitle + " (" + actorKey + ")\n\u8BF4\u660E: \u8FD9\u4E0D\u662F\u5F53\u524D\u7528\u6237\u7684\u53D1\u8A00\uFF0C\u662F\u53E6\u4E00\u4E2A\u4E3B\u4F1A\u8BDD\u53D1\u6765\u7684\u6D88\u606F\uFF1B\u672C\u6761\u901A\u8FC7 Claude Code \u672C\u673A\u8DE8\u4F1A\u8BDD socket \u6295\u9012\uFF0C\u4E0D\u4F1A\u81EA\u52A8\u56DE\u4F20\u7B54\u590D\u3002\n---\n" + message;
+    const text = "\u3010\u8DE8\u4F1A\u8BDD\u6D88\u606F \xB7 \u6765\u81EA\u53E6\u4E00\u4E2A\u4E3B\u4F1A\u8BDD\u3011\nrequest_id: " + requestId + "\n\u6765\u81EA: " + fromTitle + " (" + actorKey + ")\n\u8BF4\u660E: \u8FD9\u4E0D\u662F\u5F53\u524D\u7528\u6237\u7684\u53D1\u8A00\uFF0C\u662F\u53E6\u4E00\u4E2A\u4E3B\u4F1A\u8BDD\u53D1\u6765\u7684\u6D88\u606F\uFF1B\u672C\u6761\u901A\u8FC7 Claude Code \u672C\u673A\u8DE8\u4F1A\u8BDD socket \u6295\u9012\uFF0C\u4F60\u6B63\u5E38\u5B8C\u6210\u8FD9\u4E00\u8F6E\u5373\u53EF\u3002\n---\n" + message;
+    let baseline = null;
+    if (expectReply) {
+      try {
+        baseline = await claudeTranscriptCursor(target.rawId);
+      } catch {
+      }
+    }
+    const watching = Boolean(expectReply && baseline);
     let sent;
     try {
       sent = await callClaudeHelper("peer.send", { sessionId: target.rawId, message: text });
@@ -1929,13 +2076,25 @@ function apply(ctx) {
     }
     if (!sent?.delivered) return { ok: false, error: "helper \u672A\u786E\u8BA4 peer \u6295\u9012\u3002" };
     try {
-      await ledger.createRequest({ id: requestId, from: actorKey, fromTitle, to: target.id, toTitle: target.title || "\uFF08\u672A\u547D\u540D\u76EE\u6807\u4F1A\u8BDD\uFF09", expectReply: false });
-      await ledger.updateRequest(requestId, { status: "delivered", finishedAt: Date.now() });
+      await ledger.createRequest({ id: requestId, from: actorKey, fromTitle, to: target.id, toTitle: target.title || "\uFF08\u672A\u547D\u540D\u76EE\u6807\u4F1A\u8BDD\uFF09", expectReply: watching });
+      await ledger.updateRequest(requestId, { status: watching ? "accepted" : "delivered", finishedAt: watching ? void 0 : Date.now() });
     } catch {
     }
     try {
       activityCache.delete(target.rawId);
     } catch {
+    }
+    if (watching) {
+      void watchClaudePeerReply({ requestId, baseline, timeoutMs: waitTimeoutMs() }).catch((error) => logWarn("session-manager: Claude peer \u56DE\u6267 watcher \u5931\u8D25", error));
+      return { ok: true, out: {
+        status: "accepted",
+        to: target.id,
+        request_id: requestId,
+        via: "claude-peer-socket",
+        peer: { pid: sent.pid ?? null, entrypoint: sent.entrypoint ?? null },
+        reply_receipt: "auto",
+        note: "\u8BF7\u6C42\u5DF2\u901A\u8FC7 Claude Code \u539F\u751F\u8DE8\u4F1A\u8BDD socket \u6295\u9012\uFF1B\u5B8C\u6210\u540E\u5BBF\u4E3B\u4F1A\u628A\u6700\u7EC8\u7B54\u590D\u4F5C\u4E3A\u56DE\u6267\u9001\u5230\u672C\u4F1A\u8BDD\uFF0C\u4E0D\u7528\u8F6E\u8BE2\u6216\u91CD\u53D1\u3002"
+      } };
     }
     return { ok: true, out: {
       status: "delivered",
@@ -1945,7 +2104,7 @@ function apply(ctx) {
       peer: { pid: sent.pid ?? null, entrypoint: sent.entrypoint ?? null },
       expects_reply: expectReply,
       reply_receipt: "none",
-      note: "\u5DF2\u901A\u8FC7 Claude Code \u539F\u751F\u8DE8\u4F1A\u8BDD socket \u6295\u9012\u5230\u88AB\u5360\u7528\u7684 Claude \u4F1A\u8BDD\uFF1B\u8BE5\u901A\u9053\u6CA1\u6709\u81EA\u52A8\u56DE\u6267\uFF0C\u56DE\u590D\u4F1A\u51FA\u73B0\u5728\u8BE5\u4F1A\u8BDD\u91CC\uFF08\u684C\u9762\u7AEF\u6216 transcript\uFF09\u3002"
+      note: "\u5DF2\u901A\u8FC7 Claude Code \u539F\u751F\u8DE8\u4F1A\u8BDD socket \u6295\u9012\u5230\u88AB\u5360\u7528\u7684 Claude \u4F1A\u8BDD\uFF1B\u672A\u627E\u5230\u53EF\u8DDF\u8E2A\u7684 transcript\uFF0C\u65E0\u6CD5\u81EA\u52A8\u56DE\u6267\uFF0C\u56DE\u590D\u5728\u76EE\u6807\u4F1A\u8BDD\u91CC\u3002"
     } };
   }
   async function taskHandler(args, exec) {
@@ -2201,9 +2360,9 @@ function apply(ctx) {
           sessions: list.map(pub)
         };
       }),
-      claude_workspaces: [...claudeGroups].map(([path, list]) => ({
-        title: path ? basename(path) : "",
-        path,
+      claude_workspaces: [...claudeGroups].map(([path3, list]) => ({
+        title: path3 ? basename(path3) : "",
+        path: path3,
         runtime: "claude",
         session_count: list.length,
         live_count: list.filter((record) => record.live).length,
@@ -2969,7 +3128,7 @@ function apply(ctx) {
   };
   const sessionTask = {
     name: "session_task",
-    description: "\u5411\u53E6\u4E00\u4E2A\u4E3B\u4F1A\u8BDD\uFF08DSH \u6216\u5DF2\u63A5\u5165\u7684 Claude Code\uFF0C\u53EF\u8DE8\u5DE5\u4F5C\u533A\uFF09\u53D1\u4E00\u6761\u5177\u4F53\u8BF7\u6C42\u6216\u544A\u77E5\u3002to \u7528\u7A33\u5B9A ID \u6216\u552F\u4E00\u6807\u9898\uFF1B\u7ED3\u679C\u6A21\u7CCA\u4F1A\u8FD4\u56DE candidates \u4E14\u4E0D\u53D1\u9001\u3002expect_reply \u9ED8\u8BA4 true\uFF1ADSH \u76EE\u6807\u672C\u8F6E\u7ED3\u675F\u53EF\u76F4\u63A5\u8FD4\u56DE\u6700\u7EC8\u7B54\u590D\uFF1B\u8D85\u65F6\u6216\u8DE8\u5BBF\u4E3B\u65F6\u8FD4\u56DE accepted \u548C request_id\uFF0C\u4E0D\u7528\u8F6E\u8BE2\u6216\u91CD\u53D1\uFF0C\u5BBF\u4E3B\u4F1A\u9001\u4E00\u6B21\u53EF\u89C1\u56DE\u6267\u3002\u6536\u5230 accepted \u540E\u8BF7\u5148\u7ED3\u675F\u672C\u8F6E\uFF0C\u7B49\u5BBF\u4E3B\u628A\u56DE\u6267\u4F5C\u4E3A\u4E0B\u4E00\u6761\u6D88\u606F\u9001\u6765\u518D\u7EE7\u7EED\uFF0C\u4E0D\u8981\u5728\u540C\u4E00\u56DE\u5408 sleep \u7B49\u3002expect_reply=false \u6295\u9012\u6210\u529F\u5373 delivered\u3002\u82E5\u76EE\u6807\u662F\u88AB Claude Code \u684C\u9762\u7AEF\u7B49\u5916\u90E8\u8FDB\u7A0B\u5360\u7528\u3001live:false \u7684 Claude \u4F1A\u8BDD\uFF0C\u4F1A\u81EA\u52A8\u901A\u8FC7 Claude Code \u539F\u751F peer socket \u6295\u9012\uFF0C\u8FD4\u56DE status=delivered\u3001via=claude-peer-socket\u3001reply_receipt:none\uFF1B\u8BE5\u901A\u9053\u6CA1\u6709\u81EA\u52A8\u56DE\u6267\uFF0C\u56DE\u590D\u76F4\u63A5\u51FA\u73B0\u5728\u76EE\u6807\u4F1A\u8BDD\u91CC\uFF0C\u4E0D\u8981\u6309 accepted \u7B49\u56DE\u6267\u3002",
+    description: "\u5411\u53E6\u4E00\u4E2A\u4E3B\u4F1A\u8BDD\uFF08DSH \u6216\u5DF2\u63A5\u5165\u7684 Claude Code\uFF0C\u53EF\u8DE8\u5DE5\u4F5C\u533A\uFF09\u53D1\u4E00\u6761\u5177\u4F53\u8BF7\u6C42\u6216\u544A\u77E5\u3002to \u7528\u7A33\u5B9A ID \u6216\u552F\u4E00\u6807\u9898\uFF1B\u7ED3\u679C\u6A21\u7CCA\u4F1A\u8FD4\u56DE candidates \u4E14\u4E0D\u53D1\u9001\u3002expect_reply \u9ED8\u8BA4 true\uFF1ADSH \u76EE\u6807\u672C\u8F6E\u7ED3\u675F\u53EF\u76F4\u63A5\u8FD4\u56DE\u6700\u7EC8\u7B54\u590D\uFF1B\u8D85\u65F6\u6216\u8DE8\u5BBF\u4E3B\u65F6\u8FD4\u56DE accepted \u548C request_id\uFF0C\u4E0D\u7528\u8F6E\u8BE2\u6216\u91CD\u53D1\uFF0C\u5BBF\u4E3B\u4F1A\u9001\u4E00\u6B21\u53EF\u89C1\u56DE\u6267\u3002\u6536\u5230 accepted \u540E\u8BF7\u5148\u7ED3\u675F\u672C\u8F6E\uFF0C\u7B49\u5BBF\u4E3B\u628A\u56DE\u6267\u4F5C\u4E3A\u4E0B\u4E00\u6761\u6D88\u606F\u9001\u6765\u518D\u7EE7\u7EED\uFF0C\u4E0D\u8981\u5728\u540C\u4E00\u56DE\u5408 sleep \u7B49\u3002expect_reply=false \u6295\u9012\u6210\u529F\u5373 delivered\u3002\u82E5\u76EE\u6807\u662F\u88AB Claude Code \u684C\u9762\u7AEF\u7B49\u5916\u90E8\u8FDB\u7A0B\u5360\u7528\u3001live:false \u7684 Claude \u4F1A\u8BDD\uFF0C\u4F1A\u81EA\u52A8\u901A\u8FC7 Claude Code \u539F\u751F peer socket \u6295\u9012\uFF1A\u6709\u53EF\u8DDF\u8E2A transcript \u65F6\u8FD4\u56DE status=accepted\u3001via=claude-peer-socket\u3001reply_receipt:auto\uFF08\u6B63\u5E38\u7ED3\u675F\u672C\u8F6E\u7B49\u56DE\u6267\uFF09\uFF1B\u627E\u4E0D\u5230 transcript \u65F6\u8FD4\u56DE status=delivered\u3001reply_receipt:none\uFF0C\u6B64\u65F6\u56DE\u590D\u53EA\u51FA\u73B0\u5728\u76EE\u6807\u4F1A\u8BDD\u91CC\u3002",
     parameters: {
       type: "object",
       properties: {

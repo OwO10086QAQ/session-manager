@@ -11,6 +11,7 @@ const LEVEL_RANK = { none: 0, contact: 1, manage: 2 }
 const ACTIVE = new Set(['queued', 'anchored', 'accepted'])
 const TERMINAL = new Set(['completed', 'stopped', 'failed', 'delivered'])
 const TICK_MS = 1200
+const PEER_REPLY_TIMEOUT_MS = 120000
 const MAX_REPLY = 12000
 // Claude's mods sandbox forbids Node imports. The bundled core is reached
 // through a tiny Node helper invoked by the host; the model never sees it.
@@ -189,7 +190,7 @@ function parseRequest(text) {
   return id[1]
 }
 
-const taskDescription = '向另一个主会话（DSH 或 Claude Code，可跨工作区）发一条具体请求或告知。to 用稳定 ID 或唯一标题；结果模糊会返回 candidates 且不发送。expect_reply 默认 true：接受后不用轮询、不重发，宿主会在目标完成这一轮后自动给发起会话投递一次可见回执。收到 accepted 后请先结束本轮，等回执作为下一条消息送达再继续，不要在同一回合 sleep 等。expect_reply=false 只投递，不等待答复。若目标是被 Claude Code 桌面端等外部进程占用、live:false 的 Claude 会话，会自动通过 Claude Code 原生 peer socket 投递，返回 status=delivered、via=claude-peer-socket、reply_receipt:none；该通道没有自动回执，回复直接出现在目标会话里，不要按 accepted 等回执。'
+const taskDescription = '向另一个主会话（DSH 或 Claude Code，可跨工作区）发一条具体请求或告知。to 用稳定 ID 或唯一标题；结果模糊会返回 candidates 且不发送。expect_reply 默认 true：接受后不用轮询、不重发，宿主会在目标完成这一轮后自动给发起会话投递一次可见回执。收到 accepted 后请先结束本轮，等回执作为下一条消息送达再继续，不要在同一回合 sleep 等。expect_reply=false 只投递，不等待答复。若目标是被 Claude Code 桌面端等外部进程占用、live:false 的 Claude 会话，会自动通过 Claude Code 原生 peer socket 投递：有可跟踪 transcript 时返回 status=accepted、via=claude-peer-socket、reply_receipt:auto（正常结束本轮等回执）；找不到 transcript 时返回 status=delivered、reply_receipt:none，此时回复只出现在目标会话里。'
 const manageDescription = '管理已授权给你的主会话（DSH 或 Claude Code）；一次只做一个 action。list/list_workspaces/search/rename/status/grant/revoke/list_access 可跨宿主（list_workspaces 按 DSH 注册工作区 + Claude cwd 分组，含空工作区与未归属会话，一次返回全部；list 支持 limit/offset 分页并带 last_activity_at；search 的 DSH 为全文/无索引扫描，Claude 只匹配 title/aliases；rename 改已有会话标题并保留档位前缀）；create/stop/resume/archive/unarchive 也可对任一宿主执行，路由由宿主插件自动处理；release 只操作由 Claude 管理进程持有的 Claude 会话。create 省略 runtime 就在当前宿主创建，runtime 可指定 dsh 或 claude；可设 workspace、title、model、reasoning_effort，并可附首条 message。还可选 access=none|contact|manage（默认 none）：新会话建好后由你转授，不能高于自己的档位；没授权它不会自动拿到工具。Claude 没有与 DSH 同义的 mode/provider，目标为 Claude 时传了会返回 unsupported。create 的默认执行权限与上限由用户的插件设置「管理会话创建的会话的默认权限」决定，默认完全权限（DSH danger-full-access / Claude bypassPermissions），也可设为工作区可写（workspace-write / acceptEdits）或只读（read-only / plan）。不比较管理者自己的权限，也不再向另一 agent 询问审批。省略 permission 用设置值；显式 permission 可更低或等同该设置上限，超过会 needs_user 并提示用户去设置调整；权限模式沿用保守上限映射，不会默默越级。Claude 的 create 使用 Claude Code 官方后台主会话（cli 来源）：新目录会自动创建并写入该目录的 Workspace trust，新会话会出现在普通 /resume，可被用户直接查看。stop 对 SDK 持有的会话只停当前轮，对上述后台主会话则停止该后台进程但保留对话（可 resume）；两者都不碰外部活终端；release 只对由本插件持有且当前不忙、没有待办请求的 Claude 会话生效：停止/关闭它并交还，磁盘记录、UUID 与授权保留，之后终端可以 resume；resume 对后台主会话用同一 UUID 恢复，其他情况只在无其他活进程（含普通 Claude 终端的活动索引）时恢复；archive/unarchive 是目标宿主官方可逆归档；delete 永久删除目标会话（不可恢复），会先停住活动轮次、释放内存 Agent、移出工作区并删会话记录/缓存，不能删除自己。grant 不能超过自己且不能给自己；revoke 只动自己发出的授权；不能改已有会话设置。'
 
 const taskSchema = {
@@ -258,6 +259,7 @@ export function register(on) {
   let lastTickError = ''
   const states = new Map()
   const titles = new Map()
+  const peerWatches = new Map()
 
   function stateFor(sid) {
     let st = states.get(sid)
@@ -425,6 +427,28 @@ export function register(on) {
     }
   }
 
+  async function pollPeerWatches() {
+    if (!peerWatches.size) return
+    for (const watch of [...peerWatches.values()]) {
+      if (!peerWatches.has(watch.requestId)) continue
+      let out
+      try { out = await rpc('peer.poll', { file: watch.file, requestId: watch.requestId, offset: watch.offset, seen: watch.seen }) }
+      catch (error) { lastTickError = errorText(error); continue }
+      watch.offset = out.offset
+      watch.seen = Boolean(out.seen)
+      if (out.done) {
+        peerWatches.delete(watch.requestId)
+        await ledger.updateRequest(watch.requestId, { status: 'completed', finishedAt: Date.now() })
+        await forwardReceipts([{ request: { id: watch.requestId }, status: 'completed', reply: out.reply || '' }])
+      } else if (Date.now() >= watch.deadline) {
+        peerWatches.delete(watch.requestId)
+        const reason = '等待 Claude 会话最终答复超时（120 秒）'
+        await ledger.updateRequest(watch.requestId, { status: 'failed', finishedAt: Date.now(), reason })
+        await forwardReceipts([{ request: { id: watch.requestId }, status: 'failed', reason }])
+      }
+    }
+  }
+
   async function tick() {
     if (ticking) return
     ticking = true
@@ -441,6 +465,7 @@ export function register(on) {
       if (st.lastLevelSeen !== level) await invalidateOffers()
       st.lastLevelSeen = level
       await processMailbox(sid)
+      await pollPeerWatches()
       lastTickError = ''
     } catch (e) { lastTickError = errorText(e) } finally { ticking = false }
   }
@@ -514,24 +539,40 @@ export function register(on) {
   async function deliverPeerFromClaude(rec, e, auth) {
     const requestId = 'req-' + randomUUID()
     const fromTitle = await senderTitle(auth.sid)
+    const rawId = rec.rawId || rawIdOf(rec.id)
+    const expectReply = e.expect_reply !== false
     const text = '【跨会话消息 · 来自另一个主会话】\n'
       + 'request_id: ' + requestId + '\n'
       + '来自: ' + fromTitle + ' (' + auth.key + ')\n'
-      + '说明: 这不是当前用户的发言，是另一个主会话发来的消息；本条通过 Claude Code 本机跨会话 socket 投递，不会自动回传答复。\n'
+      + '说明: 这不是当前用户的发言，是另一个主会话发来的消息；本条通过 Claude Code 本机跨会话 socket 投递，你正常完成这一轮即可。\n'
       + '---\n' + e.message
+    let cursor = null
+    if (expectReply) {
+      try { cursor = await rpc('peer.transcriptCursor', { sessionId: rawId }) } catch {}
+    }
+    const watching = Boolean(expectReply && cursor)
     let sent
-    try { sent = await rpc('peer.send', { sessionId: rec.rawId || rawIdOf(rec.id), message: text }) }
+    try { sent = await rpc('peer.send', { sessionId: rawId, message: text }) }
     catch (error) { return { ok: false, error: errorText(error) } }
     if (!sent?.delivered) return { ok: false, error: 'helper 未确认 peer 投递。' }
     try {
-      await ledger.createRequest({ id: requestId, from: auth.key, fromTitle, to: rec.id, toTitle: rec.title || '（未命名目标会话）', expectReply: false })
-      await ledger.updateRequest(requestId, { status: 'delivered', finishedAt: Date.now() })
+      await ledger.createRequest({ id: requestId, from: auth.key, fromTitle, to: rec.id, toTitle: rec.title || '（未命名目标会话）', expectReply: watching })
+      await ledger.updateRequest(requestId, { status: watching ? 'accepted' : 'delivered', finishedAt: watching ? undefined : Date.now() })
     } catch {}
+    if (watching) {
+      peerWatches.set(requestId, { requestId, file: cursor.file, offset: cursor.offset, seen: false, deadline: Date.now() + PEER_REPLY_TIMEOUT_MS })
+      return { ok: true, out: {
+        status: 'accepted', to: rec.id, request_id: requestId,
+        via: 'claude-peer-socket', peer: { pid: sent.pid ?? null, entrypoint: sent.entrypoint ?? null },
+        reply_receipt: 'auto',
+        note: '请求已通过 Claude Code 原生跨会话 socket 投递；完成后宿主会把最终答复作为回执送到本会话，不用轮询或重发。',
+      } }
+    }
     return { ok: true, out: {
       status: 'delivered', to: rec.id, request_id: requestId,
       via: 'claude-peer-socket', peer: { pid: sent.pid ?? null, entrypoint: sent.entrypoint ?? null },
-      expects_reply: e.expect_reply !== false, reply_receipt: 'none',
-      note: '已通过 Claude Code 原生跨会话 socket 投递到被占用的 Claude 会话；该通道没有自动回执，回复会出现在该会话里（桌面端或 transcript）。',
+      expects_reply: expectReply, reply_receipt: 'none',
+      note: '已通过 Claude Code 原生跨会话 socket 投递到被占用的 Claude 会话；未找到可跟踪的 transcript，无法自动回执，回复在目标会话里。',
     } }
   }
 

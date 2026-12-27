@@ -10,6 +10,7 @@ var LEVEL_RANK = { none: 0, contact: 1, manage: 2 };
 var ACTIVE = /* @__PURE__ */ new Set(["queued", "anchored", "accepted"]);
 var TERMINAL = /* @__PURE__ */ new Set(["completed", "stopped", "failed", "delivered"]);
 var TICK_MS = 1200;
+var PEER_REPLY_TIMEOUT_MS = 12e4;
 var MAX_REPLY = 12e3;
 var RUNTIMES = ["dsh", "claude"];
 var LEVELS = ["contact", "manage"];
@@ -197,7 +198,7 @@ function parseRequest(text) {
   if (!id) return null;
   return id[1];
 }
-var taskDescription = "\u5411\u53E6\u4E00\u4E2A\u4E3B\u4F1A\u8BDD\uFF08DSH \u6216 Claude Code\uFF0C\u53EF\u8DE8\u5DE5\u4F5C\u533A\uFF09\u53D1\u4E00\u6761\u5177\u4F53\u8BF7\u6C42\u6216\u544A\u77E5\u3002to \u7528\u7A33\u5B9A ID \u6216\u552F\u4E00\u6807\u9898\uFF1B\u7ED3\u679C\u6A21\u7CCA\u4F1A\u8FD4\u56DE candidates \u4E14\u4E0D\u53D1\u9001\u3002expect_reply \u9ED8\u8BA4 true\uFF1A\u63A5\u53D7\u540E\u4E0D\u7528\u8F6E\u8BE2\u3001\u4E0D\u91CD\u53D1\uFF0C\u5BBF\u4E3B\u4F1A\u5728\u76EE\u6807\u5B8C\u6210\u8FD9\u4E00\u8F6E\u540E\u81EA\u52A8\u7ED9\u53D1\u8D77\u4F1A\u8BDD\u6295\u9012\u4E00\u6B21\u53EF\u89C1\u56DE\u6267\u3002\u6536\u5230 accepted \u540E\u8BF7\u5148\u7ED3\u675F\u672C\u8F6E\uFF0C\u7B49\u56DE\u6267\u4F5C\u4E3A\u4E0B\u4E00\u6761\u6D88\u606F\u9001\u8FBE\u518D\u7EE7\u7EED\uFF0C\u4E0D\u8981\u5728\u540C\u4E00\u56DE\u5408 sleep \u7B49\u3002expect_reply=false \u53EA\u6295\u9012\uFF0C\u4E0D\u7B49\u5F85\u7B54\u590D\u3002\u82E5\u76EE\u6807\u662F\u88AB Claude Code \u684C\u9762\u7AEF\u7B49\u5916\u90E8\u8FDB\u7A0B\u5360\u7528\u3001live:false \u7684 Claude \u4F1A\u8BDD\uFF0C\u4F1A\u81EA\u52A8\u901A\u8FC7 Claude Code \u539F\u751F peer socket \u6295\u9012\uFF0C\u8FD4\u56DE status=delivered\u3001via=claude-peer-socket\u3001reply_receipt:none\uFF1B\u8BE5\u901A\u9053\u6CA1\u6709\u81EA\u52A8\u56DE\u6267\uFF0C\u56DE\u590D\u76F4\u63A5\u51FA\u73B0\u5728\u76EE\u6807\u4F1A\u8BDD\u91CC\uFF0C\u4E0D\u8981\u6309 accepted \u7B49\u56DE\u6267\u3002";
+var taskDescription = "\u5411\u53E6\u4E00\u4E2A\u4E3B\u4F1A\u8BDD\uFF08DSH \u6216 Claude Code\uFF0C\u53EF\u8DE8\u5DE5\u4F5C\u533A\uFF09\u53D1\u4E00\u6761\u5177\u4F53\u8BF7\u6C42\u6216\u544A\u77E5\u3002to \u7528\u7A33\u5B9A ID \u6216\u552F\u4E00\u6807\u9898\uFF1B\u7ED3\u679C\u6A21\u7CCA\u4F1A\u8FD4\u56DE candidates \u4E14\u4E0D\u53D1\u9001\u3002expect_reply \u9ED8\u8BA4 true\uFF1A\u63A5\u53D7\u540E\u4E0D\u7528\u8F6E\u8BE2\u3001\u4E0D\u91CD\u53D1\uFF0C\u5BBF\u4E3B\u4F1A\u5728\u76EE\u6807\u5B8C\u6210\u8FD9\u4E00\u8F6E\u540E\u81EA\u52A8\u7ED9\u53D1\u8D77\u4F1A\u8BDD\u6295\u9012\u4E00\u6B21\u53EF\u89C1\u56DE\u6267\u3002\u6536\u5230 accepted \u540E\u8BF7\u5148\u7ED3\u675F\u672C\u8F6E\uFF0C\u7B49\u56DE\u6267\u4F5C\u4E3A\u4E0B\u4E00\u6761\u6D88\u606F\u9001\u8FBE\u518D\u7EE7\u7EED\uFF0C\u4E0D\u8981\u5728\u540C\u4E00\u56DE\u5408 sleep \u7B49\u3002expect_reply=false \u53EA\u6295\u9012\uFF0C\u4E0D\u7B49\u5F85\u7B54\u590D\u3002\u82E5\u76EE\u6807\u662F\u88AB Claude Code \u684C\u9762\u7AEF\u7B49\u5916\u90E8\u8FDB\u7A0B\u5360\u7528\u3001live:false \u7684 Claude \u4F1A\u8BDD\uFF0C\u4F1A\u81EA\u52A8\u901A\u8FC7 Claude Code \u539F\u751F peer socket \u6295\u9012\uFF1A\u6709\u53EF\u8DDF\u8E2A transcript \u65F6\u8FD4\u56DE status=accepted\u3001via=claude-peer-socket\u3001reply_receipt:auto\uFF08\u6B63\u5E38\u7ED3\u675F\u672C\u8F6E\u7B49\u56DE\u6267\uFF09\uFF1B\u627E\u4E0D\u5230 transcript \u65F6\u8FD4\u56DE status=delivered\u3001reply_receipt:none\uFF0C\u6B64\u65F6\u56DE\u590D\u53EA\u51FA\u73B0\u5728\u76EE\u6807\u4F1A\u8BDD\u91CC\u3002";
 var manageDescription = "\u7BA1\u7406\u5DF2\u6388\u6743\u7ED9\u4F60\u7684\u4E3B\u4F1A\u8BDD\uFF08DSH \u6216 Claude Code\uFF09\uFF1B\u4E00\u6B21\u53EA\u505A\u4E00\u4E2A action\u3002list/list_workspaces/search/rename/status/grant/revoke/list_access \u53EF\u8DE8\u5BBF\u4E3B\uFF08list_workspaces \u6309 DSH \u6CE8\u518C\u5DE5\u4F5C\u533A + Claude cwd \u5206\u7EC4\uFF0C\u542B\u7A7A\u5DE5\u4F5C\u533A\u4E0E\u672A\u5F52\u5C5E\u4F1A\u8BDD\uFF0C\u4E00\u6B21\u8FD4\u56DE\u5168\u90E8\uFF1Blist \u652F\u6301 limit/offset \u5206\u9875\u5E76\u5E26 last_activity_at\uFF1Bsearch \u7684 DSH \u4E3A\u5168\u6587/\u65E0\u7D22\u5F15\u626B\u63CF\uFF0CClaude \u53EA\u5339\u914D title/aliases\uFF1Brename \u6539\u5DF2\u6709\u4F1A\u8BDD\u6807\u9898\u5E76\u4FDD\u7559\u6863\u4F4D\u524D\u7F00\uFF09\uFF1Bcreate/stop/resume/archive/unarchive \u4E5F\u53EF\u5BF9\u4EFB\u4E00\u5BBF\u4E3B\u6267\u884C\uFF0C\u8DEF\u7531\u7531\u5BBF\u4E3B\u63D2\u4EF6\u81EA\u52A8\u5904\u7406\uFF1Brelease \u53EA\u64CD\u4F5C\u7531 Claude \u7BA1\u7406\u8FDB\u7A0B\u6301\u6709\u7684 Claude \u4F1A\u8BDD\u3002create \u7701\u7565 runtime \u5C31\u5728\u5F53\u524D\u5BBF\u4E3B\u521B\u5EFA\uFF0Cruntime \u53EF\u6307\u5B9A dsh \u6216 claude\uFF1B\u53EF\u8BBE workspace\u3001title\u3001model\u3001reasoning_effort\uFF0C\u5E76\u53EF\u9644\u9996\u6761 message\u3002\u8FD8\u53EF\u9009 access=none|contact|manage\uFF08\u9ED8\u8BA4 none\uFF09\uFF1A\u65B0\u4F1A\u8BDD\u5EFA\u597D\u540E\u7531\u4F60\u8F6C\u6388\uFF0C\u4E0D\u80FD\u9AD8\u4E8E\u81EA\u5DF1\u7684\u6863\u4F4D\uFF1B\u6CA1\u6388\u6743\u5B83\u4E0D\u4F1A\u81EA\u52A8\u62FF\u5230\u5DE5\u5177\u3002Claude \u6CA1\u6709\u4E0E DSH \u540C\u4E49\u7684 mode/provider\uFF0C\u76EE\u6807\u4E3A Claude \u65F6\u4F20\u4E86\u4F1A\u8FD4\u56DE unsupported\u3002create \u7684\u9ED8\u8BA4\u6267\u884C\u6743\u9650\u4E0E\u4E0A\u9650\u7531\u7528\u6237\u7684\u63D2\u4EF6\u8BBE\u7F6E\u300C\u7BA1\u7406\u4F1A\u8BDD\u521B\u5EFA\u7684\u4F1A\u8BDD\u7684\u9ED8\u8BA4\u6743\u9650\u300D\u51B3\u5B9A\uFF0C\u9ED8\u8BA4\u5B8C\u5168\u6743\u9650\uFF08DSH danger-full-access / Claude bypassPermissions\uFF09\uFF0C\u4E5F\u53EF\u8BBE\u4E3A\u5DE5\u4F5C\u533A\u53EF\u5199\uFF08workspace-write / acceptEdits\uFF09\u6216\u53EA\u8BFB\uFF08read-only / plan\uFF09\u3002\u4E0D\u6BD4\u8F83\u7BA1\u7406\u8005\u81EA\u5DF1\u7684\u6743\u9650\uFF0C\u4E5F\u4E0D\u518D\u5411\u53E6\u4E00 agent \u8BE2\u95EE\u5BA1\u6279\u3002\u7701\u7565 permission \u7528\u8BBE\u7F6E\u503C\uFF1B\u663E\u5F0F permission \u53EF\u66F4\u4F4E\u6216\u7B49\u540C\u8BE5\u8BBE\u7F6E\u4E0A\u9650\uFF0C\u8D85\u8FC7\u4F1A needs_user \u5E76\u63D0\u793A\u7528\u6237\u53BB\u8BBE\u7F6E\u8C03\u6574\uFF1B\u6743\u9650\u6A21\u5F0F\u6CBF\u7528\u4FDD\u5B88\u4E0A\u9650\u6620\u5C04\uFF0C\u4E0D\u4F1A\u9ED8\u9ED8\u8D8A\u7EA7\u3002Claude \u7684 create \u4F7F\u7528 Claude Code \u5B98\u65B9\u540E\u53F0\u4E3B\u4F1A\u8BDD\uFF08cli \u6765\u6E90\uFF09\uFF1A\u65B0\u76EE\u5F55\u4F1A\u81EA\u52A8\u521B\u5EFA\u5E76\u5199\u5165\u8BE5\u76EE\u5F55\u7684 Workspace trust\uFF0C\u65B0\u4F1A\u8BDD\u4F1A\u51FA\u73B0\u5728\u666E\u901A /resume\uFF0C\u53EF\u88AB\u7528\u6237\u76F4\u63A5\u67E5\u770B\u3002stop \u5BF9 SDK \u6301\u6709\u7684\u4F1A\u8BDD\u53EA\u505C\u5F53\u524D\u8F6E\uFF0C\u5BF9\u4E0A\u8FF0\u540E\u53F0\u4E3B\u4F1A\u8BDD\u5219\u505C\u6B62\u8BE5\u540E\u53F0\u8FDB\u7A0B\u4F46\u4FDD\u7559\u5BF9\u8BDD\uFF08\u53EF resume\uFF09\uFF1B\u4E24\u8005\u90FD\u4E0D\u78B0\u5916\u90E8\u6D3B\u7EC8\u7AEF\uFF1Brelease \u53EA\u5BF9\u7531\u672C\u63D2\u4EF6\u6301\u6709\u4E14\u5F53\u524D\u4E0D\u5FD9\u3001\u6CA1\u6709\u5F85\u529E\u8BF7\u6C42\u7684 Claude \u4F1A\u8BDD\u751F\u6548\uFF1A\u505C\u6B62/\u5173\u95ED\u5B83\u5E76\u4EA4\u8FD8\uFF0C\u78C1\u76D8\u8BB0\u5F55\u3001UUID \u4E0E\u6388\u6743\u4FDD\u7559\uFF0C\u4E4B\u540E\u7EC8\u7AEF\u53EF\u4EE5 resume\uFF1Bresume \u5BF9\u540E\u53F0\u4E3B\u4F1A\u8BDD\u7528\u540C\u4E00 UUID \u6062\u590D\uFF0C\u5176\u4ED6\u60C5\u51B5\u53EA\u5728\u65E0\u5176\u4ED6\u6D3B\u8FDB\u7A0B\uFF08\u542B\u666E\u901A Claude \u7EC8\u7AEF\u7684\u6D3B\u52A8\u7D22\u5F15\uFF09\u65F6\u6062\u590D\uFF1Barchive/unarchive \u662F\u76EE\u6807\u5BBF\u4E3B\u5B98\u65B9\u53EF\u9006\u5F52\u6863\uFF1Bdelete \u6C38\u4E45\u5220\u9664\u76EE\u6807\u4F1A\u8BDD\uFF08\u4E0D\u53EF\u6062\u590D\uFF09\uFF0C\u4F1A\u5148\u505C\u4F4F\u6D3B\u52A8\u8F6E\u6B21\u3001\u91CA\u653E\u5185\u5B58 Agent\u3001\u79FB\u51FA\u5DE5\u4F5C\u533A\u5E76\u5220\u4F1A\u8BDD\u8BB0\u5F55/\u7F13\u5B58\uFF0C\u4E0D\u80FD\u5220\u9664\u81EA\u5DF1\u3002grant \u4E0D\u80FD\u8D85\u8FC7\u81EA\u5DF1\u4E14\u4E0D\u80FD\u7ED9\u81EA\u5DF1\uFF1Brevoke \u53EA\u52A8\u81EA\u5DF1\u53D1\u51FA\u7684\u6388\u6743\uFF1B\u4E0D\u80FD\u6539\u5DF2\u6709\u4F1A\u8BDD\u8BBE\u7F6E\u3002";
 var taskSchema = {
   type: "object",
@@ -259,6 +260,7 @@ function register(on) {
   let lastTickError = "";
   const states = /* @__PURE__ */ new Map();
   const titles = /* @__PURE__ */ new Map();
+  const peerWatches = /* @__PURE__ */ new Map();
   function stateFor(sid) {
     let st = states.get(sid);
     if (!st) {
@@ -459,6 +461,31 @@ function register(on) {
       }
     }
   }
+  async function pollPeerWatches() {
+    if (!peerWatches.size) return;
+    for (const watch of [...peerWatches.values()]) {
+      if (!peerWatches.has(watch.requestId)) continue;
+      let out;
+      try {
+        out = await rpc("peer.poll", { file: watch.file, requestId: watch.requestId, offset: watch.offset, seen: watch.seen });
+      } catch (error) {
+        lastTickError = errorText(error);
+        continue;
+      }
+      watch.offset = out.offset;
+      watch.seen = Boolean(out.seen);
+      if (out.done) {
+        peerWatches.delete(watch.requestId);
+        await ledger.updateRequest(watch.requestId, { status: "completed", finishedAt: Date.now() });
+        await forwardReceipts([{ request: { id: watch.requestId }, status: "completed", reply: out.reply || "" }]);
+      } else if (Date.now() >= watch.deadline) {
+        peerWatches.delete(watch.requestId);
+        const reason = "\u7B49\u5F85 Claude \u4F1A\u8BDD\u6700\u7EC8\u7B54\u590D\u8D85\u65F6\uFF08120 \u79D2\uFF09";
+        await ledger.updateRequest(watch.requestId, { status: "failed", finishedAt: Date.now(), reason });
+        await forwardReceipts([{ request: { id: watch.requestId }, status: "failed", reason }]);
+      }
+    }
+  }
   async function tick() {
     if (ticking) return;
     ticking = true;
@@ -473,6 +500,7 @@ function register(on) {
       if (st.lastLevelSeen !== level) await invalidateOffers();
       st.lastLevelSeen = level;
       await processMailbox(sid);
+      await pollPeerWatches();
       lastTickError = "";
     } catch (e) {
       lastTickError = errorText(e);
@@ -559,18 +587,40 @@ function register(on) {
   async function deliverPeerFromClaude(rec, e, auth) {
     const requestId = "req-" + randomUUID();
     const fromTitle = await senderTitle(auth.sid);
-    const text = "\u3010\u8DE8\u4F1A\u8BDD\u6D88\u606F \xB7 \u6765\u81EA\u53E6\u4E00\u4E2A\u4E3B\u4F1A\u8BDD\u3011\nrequest_id: " + requestId + "\n\u6765\u81EA: " + fromTitle + " (" + auth.key + ")\n\u8BF4\u660E: \u8FD9\u4E0D\u662F\u5F53\u524D\u7528\u6237\u7684\u53D1\u8A00\uFF0C\u662F\u53E6\u4E00\u4E2A\u4E3B\u4F1A\u8BDD\u53D1\u6765\u7684\u6D88\u606F\uFF1B\u672C\u6761\u901A\u8FC7 Claude Code \u672C\u673A\u8DE8\u4F1A\u8BDD socket \u6295\u9012\uFF0C\u4E0D\u4F1A\u81EA\u52A8\u56DE\u4F20\u7B54\u590D\u3002\n---\n" + e.message;
+    const rawId = rec.rawId || rawIdOf(rec.id);
+    const expectReply = e.expect_reply !== false;
+    const text = "\u3010\u8DE8\u4F1A\u8BDD\u6D88\u606F \xB7 \u6765\u81EA\u53E6\u4E00\u4E2A\u4E3B\u4F1A\u8BDD\u3011\nrequest_id: " + requestId + "\n\u6765\u81EA: " + fromTitle + " (" + auth.key + ")\n\u8BF4\u660E: \u8FD9\u4E0D\u662F\u5F53\u524D\u7528\u6237\u7684\u53D1\u8A00\uFF0C\u662F\u53E6\u4E00\u4E2A\u4E3B\u4F1A\u8BDD\u53D1\u6765\u7684\u6D88\u606F\uFF1B\u672C\u6761\u901A\u8FC7 Claude Code \u672C\u673A\u8DE8\u4F1A\u8BDD socket \u6295\u9012\uFF0C\u4F60\u6B63\u5E38\u5B8C\u6210\u8FD9\u4E00\u8F6E\u5373\u53EF\u3002\n---\n" + e.message;
+    let cursor = null;
+    if (expectReply) {
+      try {
+        cursor = await rpc("peer.transcriptCursor", { sessionId: rawId });
+      } catch {
+      }
+    }
+    const watching = Boolean(expectReply && cursor);
     let sent;
     try {
-      sent = await rpc("peer.send", { sessionId: rec.rawId || rawIdOf(rec.id), message: text });
+      sent = await rpc("peer.send", { sessionId: rawId, message: text });
     } catch (error) {
       return { ok: false, error: errorText(error) };
     }
     if (!sent?.delivered) return { ok: false, error: "helper \u672A\u786E\u8BA4 peer \u6295\u9012\u3002" };
     try {
-      await ledger.createRequest({ id: requestId, from: auth.key, fromTitle, to: rec.id, toTitle: rec.title || "\uFF08\u672A\u547D\u540D\u76EE\u6807\u4F1A\u8BDD\uFF09", expectReply: false });
-      await ledger.updateRequest(requestId, { status: "delivered", finishedAt: Date.now() });
+      await ledger.createRequest({ id: requestId, from: auth.key, fromTitle, to: rec.id, toTitle: rec.title || "\uFF08\u672A\u547D\u540D\u76EE\u6807\u4F1A\u8BDD\uFF09", expectReply: watching });
+      await ledger.updateRequest(requestId, { status: watching ? "accepted" : "delivered", finishedAt: watching ? void 0 : Date.now() });
     } catch {
+    }
+    if (watching) {
+      peerWatches.set(requestId, { requestId, file: cursor.file, offset: cursor.offset, seen: false, deadline: Date.now() + PEER_REPLY_TIMEOUT_MS });
+      return { ok: true, out: {
+        status: "accepted",
+        to: rec.id,
+        request_id: requestId,
+        via: "claude-peer-socket",
+        peer: { pid: sent.pid ?? null, entrypoint: sent.entrypoint ?? null },
+        reply_receipt: "auto",
+        note: "\u8BF7\u6C42\u5DF2\u901A\u8FC7 Claude Code \u539F\u751F\u8DE8\u4F1A\u8BDD socket \u6295\u9012\uFF1B\u5B8C\u6210\u540E\u5BBF\u4E3B\u4F1A\u628A\u6700\u7EC8\u7B54\u590D\u4F5C\u4E3A\u56DE\u6267\u9001\u5230\u672C\u4F1A\u8BDD\uFF0C\u4E0D\u7528\u8F6E\u8BE2\u6216\u91CD\u53D1\u3002"
+      } };
     }
     return { ok: true, out: {
       status: "delivered",
@@ -578,9 +628,9 @@ function register(on) {
       request_id: requestId,
       via: "claude-peer-socket",
       peer: { pid: sent.pid ?? null, entrypoint: sent.entrypoint ?? null },
-      expects_reply: e.expect_reply !== false,
+      expects_reply: expectReply,
       reply_receipt: "none",
-      note: "\u5DF2\u901A\u8FC7 Claude Code \u539F\u751F\u8DE8\u4F1A\u8BDD socket \u6295\u9012\u5230\u88AB\u5360\u7528\u7684 Claude \u4F1A\u8BDD\uFF1B\u8BE5\u901A\u9053\u6CA1\u6709\u81EA\u52A8\u56DE\u6267\uFF0C\u56DE\u590D\u4F1A\u51FA\u73B0\u5728\u8BE5\u4F1A\u8BDD\u91CC\uFF08\u684C\u9762\u7AEF\u6216 transcript\uFF09\u3002"
+      note: "\u5DF2\u901A\u8FC7 Claude Code \u539F\u751F\u8DE8\u4F1A\u8BDD socket \u6295\u9012\u5230\u88AB\u5360\u7528\u7684 Claude \u4F1A\u8BDD\uFF1B\u672A\u627E\u5230\u53EF\u8DDF\u8E2A\u7684 transcript\uFF0C\u65E0\u6CD5\u81EA\u52A8\u56DE\u6267\uFF0C\u56DE\u590D\u5728\u76EE\u6807\u4F1A\u8BDD\u91CC\u3002"
     } };
   }
   async function taskHandler(e) {
