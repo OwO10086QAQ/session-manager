@@ -1,6 +1,6 @@
 # 跨会话管理 · 第一版
 
-> 状态：0.1.0 本地开发版，2026-12-24 在 DSH 0.3.0-rc.5、Claude Code 2.1.358 上验证。
+> 状态：0.1.0 本地开发版；2026-12-24 初版，持续更新至 2026-12-27（DSH 0.3.0-rc.5、Claude Code 2.1.358 上验证）。
 > 设计基线见 `../docs/superpowers/specs/session-manager/README.md`；实现差异、真机证据与未兑现项以 `docs/IMPLEMENTATION.md` 为准。
 
 让 DSH 与 Claude Code 的主会话使用同一套工具互相派活：`session_task` 发请求，`session_manage` 管理已授权的主会话。权限跟着具体会话走，默认全无；没有档位的会话不向模型提供这些工具，也没有本插件的常驻提示词。DSH 用户可以在模型菜单改档、看授权来源、收回；设置页只列已授权会话并可解除授权。Claude Code 会话内可用 `/sess` 设置自己的档位；本机 CLI 保留用于脚本和排查。
@@ -133,6 +133,7 @@ claude-sdk-resume 29e37fac-e288-48ab-8939-e25491a8e51e  # 直接恢复该 UUID
 
 ## 还没做 / 已知边界
 
+- **微信直连会话（设计草案，未实现）**：不经过 dsh-im，微信聊天直接绑定一个 DSH 或 Claude 会话，用自然语言调用 session-manager；引入只在连接期生效、跟着会话指针流动的「随行权」，连接断开/切换后原档位原样。详见 [docs/WECHAT_LINK_DESIGN.md](docs/WECHAT_LINK_DESIGN.md)。
 - **删除已开放**：`session_manage action=delete` 对 DSH、Claude 两宿主都实现了（见上表）。不可恢复；Claude 用官方 SDK `deleteSession`；DSH 没有官方 delete API，由插件在 `agent/created` 捕获 `AgentLoop.ownership.liveAgents` 的 dispose 闭包，delete 时 `dispose()` → `detachSession` → 删 JSONL 根下该会话目录 + projcache → 立即删 presence 并撤授权。仍在真实 agent registry 里、但没有捕获 dispose handle 的旧活 Agent 会返回 `needs_user`；若只是 raw.live/presence 残留而真实 agent 已不在 registry，list 会显示 `live:false` 且 delete 可直接清理，不必重启 DSH。
 - Claude 管理者经路由对 DSH `resume` 以及 Claude→Claude 生命周期动作目前只有自动化测试，没有与 DSH→Claude 同等的真机正面证据。Claude→DSH 的正向 resume 未做：本次 DSH 测试会话一直在当前 host 内保持活进程，无法得到无主目标。
 - **Claude 插件已支持 user-scope 安装，但不会『挂』到已经开着的旧进程**：用户级安装只对之后启动/恢复的会话生效，已有进程需退出重开或 `/reload-plugins`。未加载插件的普通会话可用 Claude 原生 `SendMessage`，但不能冒充本插件的标准会话；/sess 会警告这种「有授权、无工具」的情况。
