@@ -273,3 +273,13 @@
 - `packages/claude-session-manager/helper/admin-daemon.js` 的 `admin.renameTitle`：用官方 `renameSession` 写 Claude 会话标题前缀。
 - `bin/claude-sdk-resume.js`：Claude 原生 `/resume` 的可见性入口（仅 resume，临时子进程环境）。
 - `packages/dsh-team-autonomy/src/index.js`：独立 `team_mode`。
+
+## 微信文件 / 图片（2026-12-27 深夜）
+
+- **首条提示**（仍在每连接目标第一条 `viaWechatHint` / Claude `hint` 里，不每条重复）：新增「微信不能把文字和文件放同一条，会分条发；用户说要发文件/附件但本条无附件 → 只回“好，等你发文件”，不要猜、不要开始处理；本条只有附件没有文字说明 → 先问要做什么」。同条提示也更新随行权为 `... / delete_self / send_file`，并说明 `session_task files` 只传同机绝对路径、不复制。
+- **入站文件/图片**：`api.inboundFiles` / `api.inboundImages` → `stageWechatAttachments` 下载解密一次到 `<dataDir>/inbox/wx-*/NN-安全文件名`（0600；单文件上限 100MB；图片按 magic 补 .png/.jpg/.gif/.webp/.bin）；消息里加 `【微信附件】... 名 · 大小 · 绝对路径` 清单。无文字的纯附件也交模型，依首条提示处理。**没有自动等待状态机**——按用户决定纯提示词。
+- **会话→微信（真发文件）**：新增随行权 `session_manage action=send_file`（`path` 或 `paths`，最多 20 个，绝对或按调用会话 cwd 解析；只对当前微信连接目标开放，DSH 直接、Claude 经 relay.manage 转 DSH）；校验存在/isFile/≤100MB → `linkService.sendFile`（wechatFileSink）→ 插件用现有账号/context token 真正 `sendFile`（常见图片走 `sendImage`，失败回退 `sendFile`）。
+- **会话↔会话（只发地址）**：`session_task` 新增可选 `files: string[]`（最多 20，绝对路径），DSH 校验存在/是普通文件，Claude 校验 `/` 开头；请求文本追加 `【同机文件路径 · 未复制，可直接读取】` + 每行绝对路径；普通队列与 Claude peer 路径共用这段文本。不复制文件。
+- **测试**：Node 71（新：DSH `session_task files`、随行权 `send_file`、首条提示带文件规则；Claude 15：`session_task files` 文本、linked Claude 的 `send_file` relay）。`files` 参数也加到 DSH/Claude 工具 schema、描述、allow-list。
+- **真机**：DSH M 会话用 `session_manage send_file` 发 `/tmp/sm-wechat-file-test.txt`（77B）和 1x1 PNG，两次都 `status:completed`（kind file/image）——出站到微信的真发文件/图片通过。`plugin_manager set_plugin` 当时报 `HMR transactions cannot be nested`（复现）；在 profile `cordis.patch.yml` 末尾加临时 YAML 注释，由 fs watcher 的 `reconcileProfile` 成功加载新 session-manager/微信插件；随后删除注释再 reload，`send_file` 仍可用；`hintedTarget` 置空，下一句微信消息会重新拿到新文件提示。
+- **未真机**：微信→会话的 file/image 入站（要用户发）；Claude 目标的真实 send_file 仅单测；会话↔会话 files 真机只到单测。**上限** 100MB（微信接口可能先拒）；图片最多按常见后缀识别；上传失败由 action 返回给模型；纯提示词无强制等待（这是用户选的方案）。

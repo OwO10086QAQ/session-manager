@@ -141,13 +141,13 @@ v1 的每个 target 第一条微信消息附一行：
 - `switch` 目前允许切到任何未归档已有会话（跨工作区不拦）；列表本来带 runtime/desktop_local。
 - 归档目标 v1 只回「这个微信会话已归档，不能继续。」，不自动 unarchive 或新建。
 - 多 chat 支持的时间和键（`chatKey`）。
-- 图片/文件之后做（现在回「目前只支持文字消息」）；`extractWeixinText` 能拿到语音转文字就走文字。其他未做：运行权限 permissionMode 播报、重建快照 permission/model/preset、严格并发排队、多 chat、`wechat_switch` 独立工具。
+- 文件/图片已实现（见下「2026-12-27 深夜：文件/图片」）；`extractWeixinText` 能拿到语音转文字就走文字。其他未做：运行权限 permissionMode 播报、重建快照 permission/model/preset、严格并发排队、多 chat、`wechat_switch` 独立工具。
 - `/im` 之外的命名：本文暂用「随行权」；内部代码名 `linked` / `link`。
 
 ## v1 实际实现 / 未做
 
 - 已实现：`packages/dsh-wechat-link` 设置页/扫码 QR（真实二维码）、登录状态机、getUpdates、owner 过滤、`/sess`、确定性播报、disconnect、账号/游标状态文件 0600；session-manager link service、随行权 overlay（DSH+Claude）、switch/delete_self、create access 限制、首条消息自动新建 DSH 未分组、cwd 存在自愈（DSH/Claude）与回落 DSH 未分组、DSH/Claude 投递。
-- 已真机：扫码 + 第一条微信消息 + 随行权回复链路（见上）；其余未做/未真机：运行权限 permissionMode 播报；快照 permission/model/preset；严格多消息/电脑并发隔离；图片文件；多 chat/chatKey；独立 wechat_switch 工具（用 session_manage switch）。
+- 已真机：扫码 + 第一条微信消息 + 随行权回复链路（见上）；其余未做/未真机：运行权限 permissionMode 播报；快照 permission/model/preset；严格多消息/电脑并发隔离；多 chat/chatKey；独立 wechat_switch 工具（用 session_manage switch）；微信→会话的 file/image 入站仍待真机验证（出站已真机）。
 - 代码与服务名以 `docs/IMPLEMENTATION.md` 和源文件为准。
 
 ## 2026-12-27 晚间：六项修复与增强
@@ -160,6 +160,16 @@ v1 的每个 target 第一条微信消息附一行：
 - **电脑端同步**：`sessionManagerWechatLink.setSink(fn)` 由微信插件注册；session-manager 在 DSH `session/event` 里认出电脑界面的人类消息（`source.kind==='user'` + `rpcId`、非 sessionManager）→ 推「【电脑端消息】」；`turn/end` 时如果这一轮没有微信请求，再推「【电脑端回复】」。Claude 用 transcript watcher（每 1 秒增量读 link target 的 `<uuid>.jsonl`）：`origin.kind === 'human'` 的用户消息 → 推；assistant 终态文本 → 若该轮有微信消息则不重复推。`origin.kind === 'plugin'/'peer'` 的微信注入不算电脑端。
 - **调试通道**：`$DSH_HOME/integrations/dsh-wechat-link/debug/inbox/*.json` 写入 `{id, text}` → 插件 300ms 扫入，构造与真实微信文字消息同形的入站（唯一区别 `__debugToken`，回复写 `debug/outbox.jsonl` 而不是发微信）。CLI：`node packages/dsh-wechat-link/bin/wechat-debug.mjs send "…" --timeout 120`（`status` / `tail N` / `reset-capture`）。真实目标与指纹（link target）是共享的；调试后要切回用户原本的会话。发送记录 10 分钟内 sink 推送也抓进 outbox，避免测试打扰真实微信。
 - **Claude 桌面端创建位置**：Claude 侧 `manageCreateClaude` 在 `CLAUDE_CODE_ENTRYPOINT` 含 `desktop` 时不再建 `claude --bg` 后台主会话（它不是「桌面端」），而是返回 `use_native_desktop_tool` + `suggested_start_session`，让该桌面会话用自己原生的 `mcp__ccd_session__start_session`（user_asked / fresh / cwd）在桌面端新建，再用 `session_manage switch(to=新会话标题或 id)` 切过去。Claude 插件源码改动在已有进程需 `/reload-plugins` 或新会话才加载。
-- **同轮插话的漏答修复**：连续发 1/2 时 2 在 1 未完成前到，被 `steerText` 并入同一 turn；该轮只取 `lastText`，结果只发了「收到 2」。现于插话文本明确提醒模型「最终只发本轮最后一段助手文字，请把本轮之前几条微信消息的答复也写进最终答复」，并加测试；Node 69。
+- **同轮插话的漏答修复**：连续发 1/2 时 2 在 1 未完成前到，被 `steerText` 并入同一 turn；该轮只取 `lastText`，结果只发了「收到 2」。现于插话文本明确提醒模型「最终只发本轮最后一段助手文字，请把本轮之前几条微信消息的答复也写进最终答复」，并加测试。
 
-- **验证**：`npm test` 69 条全过（新增：吸收 attachment 的 peer poll；DSH 电脑端同步；Claude transcript 电脑端同步）。真机（调试通道）：Claude 后台会话 测试二、Claude 桌面端会话 9989（peer 路径）与 DSH M 会话都做了「sleep 后第一句完成」+ 中途插话「第二句收到」→ 第一句的最终回复包含两行，第二句被标为插话；DSH 首条回复、`/new 调试新建测试` + 新会话回复、超 120 秒的 Claude 长任务（sleep 135）；微信 typing ticket/getConfig/sendTyping 1/2 返回 true。测完已把微信连接恢复为「测试二」，新建的「调试新建测试」DSH 会话留在未分组。
+- **验证**：`npm test` 71 条 + Claude 15 全过（新增：吸收 attachment 的 peer poll；DSH 电脑端同步；Claude transcript 电脑端同步）。真机（调试通道）：Claude 后台会话 测试二、Claude 桌面端会话 9989（peer 路径）与 DSH M 会话都做了「sleep 后第一句完成」+ 中途插话「第二句收到」→ 第一句的最终回复包含两行，第二句被标为插话；DSH 首条回复、`/new 调试新建测试` + 新会话回复、超 120 秒的 Claude 长任务（sleep 135）；微信 typing ticket/getConfig/sendTyping 1/2 返回 true。测完已把微信连接恢复为「测试二」，新建的「调试新建测试」DSH 会话留在未分组。
+
+## 2026-12-27 深夜：文件 / 图片
+
+- **首条提示**（仍在每连接目标第一条 `viaWechatHint` / Claude `hint` 里，不每条重复）：新增「微信不能把文字和文件放同一条，会分条发；用户说要发文件/附件但本条无附件 → 只回“好，等你发文件”，不要猜、不要开始处理；本条只有附件没有文字说明 → 先问要做什么」。同条提示也更新随行权为 `... / delete_self / send_file`，并说明 `session_task files` 只传同机绝对路径、不复制。
+- **入站文件/图片**：`api.inboundFiles` / `api.inboundImages` → `stageWechatAttachments` 下载解密一次到 `<dataDir>/inbox/wx-*/NN-安全文件名`（0600；单文件上限 100MB；图片按 magic 补 .png/.jpg/.gif/.webp/.bin）；消息里加 `【微信附件】... 名 · 大小 · 绝对路径` 清单。无文字的纯附件也交模型，依首条提示处理。**没有自动等待状态机**——按用户决定纯提示词。
+- **会话→微信（真发文件）**：新增随行权 `session_manage action=send_file`（`path` 或 `paths`，最多 20 个，绝对或按调用会话 cwd 解析；只对当前微信连接目标开放，DSH 直接、Claude 经 relay.manage 转 DSH）；校验存在/isFile/≤100MB → `linkService.sendFile`（wechatFileSink）→ 插件用现有账号/context token 真正 `sendFile`（常见图片走 `sendImage`，失败回退 `sendFile`）。
+- **会话↔会话（只发地址）**：`session_task` 新增可选 `files: string[]`（最多 20，绝对路径），DSH 校验存在/是普通文件，Claude 校验 `/` 开头；请求文本追加 `【同机文件路径 · 未复制，可直接读取】` + 每行绝对路径；普通队列与 Claude peer 路径共用这段文本。不复制文件。
+- **测试**：Node 71（新：DSH `session_task files`、随行权 `send_file`、首条提示带文件规则；Claude 15：`session_task files` 文本、linked Claude 的 `send_file` relay）。`files` 参数也加到 DSH/Claude 工具 schema、描述、allow-list。
+- **真机**：DSH M 会话用 `session_manage send_file` 发 `/tmp/sm-wechat-file-test.txt`（77B）和 1x1 PNG，两次都 `status:completed`（kind file/image）——出站到微信的真发文件/图片通过。`plugin_manager set_plugin` 当时报 `HMR transactions cannot be nested`（复现）；在 profile `cordis.patch.yml` 末尾加临时 YAML 注释，由 fs watcher 的 `reconcileProfile` 成功加载新 session-manager/微信插件；随后删除注释再 reload，`send_file` 仍可用；`hintedTarget` 置空，下一句微信消息会重新拿到新文件提示。
+- **未真机**：微信→会话的 file/image 入站（要用户发）；Claude 目标的真实 send_file 仅单测；会话↔会话 files 真机只到单测。**上限** 100MB（微信接口可能先拒）；图片最多按常见后缀识别；上传失败由 action 返回给模型；纯提示词无强制等待（这是用户选的方案）。
