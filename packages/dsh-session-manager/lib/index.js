@@ -1915,6 +1915,39 @@ function apply(ctx) {
     }
     return { agent: agent || null, actorKey, level, ...remote ? { remote } : {} };
   }
+  async function deliverViaClaudePeer({ agent, target, message, expectReply }) {
+    const actorKey = sessionKey(agent.session.id);
+    const fromTitle = await titleOf(agent.session.id) || "\uFF08\u672A\u547D\u540D\u53D1\u8D77\u4F1A\u8BDD\uFF09";
+    const requestId = "req-" + randomUUID3();
+    const text = "\u3010\u8DE8\u4F1A\u8BDD\u6D88\u606F \xB7 \u6765\u81EA\u53E6\u4E00\u4E2A\u4E3B\u4F1A\u8BDD\u3011\nrequest_id: " + requestId + "\n\u6765\u81EA: " + fromTitle + " (" + actorKey + ")\n\u8BF4\u660E: \u8FD9\u4E0D\u662F\u5F53\u524D\u7528\u6237\u7684\u53D1\u8A00\uFF0C\u662F\u53E6\u4E00\u4E2A\u4E3B\u4F1A\u8BDD\u53D1\u6765\u7684\u6D88\u606F\uFF1B\u672C\u6761\u901A\u8FC7 Claude Code \u672C\u673A\u8DE8\u4F1A\u8BDD socket \u6295\u9012\uFF0C\u4E0D\u4F1A\u81EA\u52A8\u56DE\u4F20\u7B54\u590D\u3002\n---\n" + message;
+    let sent;
+    try {
+      sent = await callClaudeHelper("peer.send", { sessionId: target.rawId, message: text });
+    } catch (error) {
+      logWarn("session-manager: Claude peer socket \u6295\u9012\u5931\u8D25", error);
+      return { ok: false, error: errorText(error) };
+    }
+    if (!sent?.delivered) return { ok: false, error: "helper \u672A\u786E\u8BA4 peer \u6295\u9012\u3002" };
+    try {
+      await ledger.createRequest({ id: requestId, from: actorKey, fromTitle, to: target.id, toTitle: target.title || "\uFF08\u672A\u547D\u540D\u76EE\u6807\u4F1A\u8BDD\uFF09", expectReply: false });
+      await ledger.updateRequest(requestId, { status: "delivered", finishedAt: Date.now() });
+    } catch {
+    }
+    try {
+      activityCache.delete(target.rawId);
+    } catch {
+    }
+    return { ok: true, out: {
+      status: "delivered",
+      to: target.id,
+      request_id: requestId,
+      via: "claude-peer-socket",
+      peer: { pid: sent.pid ?? null, entrypoint: sent.entrypoint ?? null },
+      expects_reply: expectReply,
+      reply_receipt: "none",
+      note: "\u5DF2\u901A\u8FC7 Claude Code \u539F\u751F\u8DE8\u4F1A\u8BDD socket \u6295\u9012\u5230\u88AB\u5360\u7528\u7684 Claude \u4F1A\u8BDD\uFF1B\u8BE5\u901A\u9053\u6CA1\u6709\u81EA\u52A8\u56DE\u6267\uFF0C\u56DE\u590D\u4F1A\u51FA\u73B0\u5728\u8BE5\u4F1A\u8BDD\u91CC\uFF08\u684C\u9762\u7AEF\u6216 transcript\uFF09\u3002"
+    } };
+  }
   async function taskHandler(args, exec) {
     const auth = await authorized(exec, "contact");
     if (auth.error) return auth.error;
@@ -1930,7 +1963,14 @@ function apply(ctx) {
     const target = resolved.record;
     if (target.id === auth.actorKey) return fail("\u4E0D\u80FD\u628A session_task \u53D1\u7ED9\u81EA\u5DF1\uFF1B\u8BF7\u76F4\u63A5\u6267\u884C\u3002");
     if (target.archived) return { status: "unreachable", reason: "\u76EE\u6807\u5DF2\u5F52\u6863\uFF1B\u5F52\u6863\u4F1A\u8BDD\u4E0D\u63A5\u65B0\u4EFB\u52A1\u3002", to: target.id };
-    if (!target.live) return { status: "unreachable", to: target.id, reason: "\u76EE\u6807\u5F53\u524D\u6CA1\u6709\u6D3B\u8FDB\u7A0B\u3002\u53EF\u4EE5\u5148\u7528 session_manage \u7684 resume \u6062\u590D\uFF08\u4FDD\u7559\u6388\u6743\uFF09\uFF0C\u518D\u53D1\u4EFB\u52A1\u3002" };
+    if (!target.live) {
+      if (target.runtime === "claude" && Array.isArray(target.occupied_by) && target.occupied_by.length) {
+        const peer = await deliverViaClaudePeer({ agent: auth.agent, target, message: args.message, expectReply: args.expect_reply !== false });
+        if (peer.ok) return peer.out;
+        return { status: "unreachable", to: target.id, reason: "\u76EE\u6807\u88AB\u5916\u90E8 Claude \u8FDB\u7A0B\u5360\u7528\uFF0C\u4F46 Claude peer socket \u6295\u9012\u5931\u8D25\uFF1A" + peer.error, hint: "\u53EF\u5148\u5728\u8BE5 Claude \u684C\u9762\u7AEF\u68C0\u67E5\u4F1A\u8BDD\uFF0C\u6216\u9000\u51FA\u5360\u7528\u8FDB\u7A0B\u540E\u518D resume\u3002" };
+      }
+      return { status: "unreachable", to: target.id, reason: "\u76EE\u6807\u5F53\u524D\u6CA1\u6709\u6D3B\u8FDB\u7A0B\u3002\u53EF\u4EE5\u5148\u7528 session_manage \u7684 resume \u6062\u590D\uFF08\u4FDD\u7559\u6388\u6743\uFF09\uFF0C\u518D\u53D1\u4EFB\u52A1\u3002" };
+    }
     if (target.runtime !== "claude" && (!ctx.agents.get(target.rawId) || !isMainAgent(ctx.agents.get(target.rawId)))) {
       return { status: "unreachable", to: target.id, reason: "\u76EE\u6807\u5F53\u524D\u6CA1\u6709\u6D3B\u8FDB\u7A0B\u3002\u53EF\u4EE5\u5148\u7528 session_manage \u7684 resume \u6062\u590D\uFF08\u4FDD\u7559\u6388\u6743\uFF09\uFF0C\u518D\u53D1\u4EFB\u52A1\u3002" };
     }
@@ -2929,7 +2969,7 @@ function apply(ctx) {
   };
   const sessionTask = {
     name: "session_task",
-    description: "\u5411\u53E6\u4E00\u4E2A\u4E3B\u4F1A\u8BDD\uFF08DSH \u6216\u5DF2\u63A5\u5165\u7684 Claude Code\uFF0C\u53EF\u8DE8\u5DE5\u4F5C\u533A\uFF09\u53D1\u4E00\u6761\u5177\u4F53\u8BF7\u6C42\u6216\u544A\u77E5\u3002to \u7528\u7A33\u5B9A ID \u6216\u552F\u4E00\u6807\u9898\uFF1B\u7ED3\u679C\u6A21\u7CCA\u4F1A\u8FD4\u56DE candidates \u4E14\u4E0D\u53D1\u9001\u3002expect_reply \u9ED8\u8BA4 true\uFF1ADSH \u76EE\u6807\u672C\u8F6E\u7ED3\u675F\u53EF\u76F4\u63A5\u8FD4\u56DE\u6700\u7EC8\u7B54\u590D\uFF1B\u8D85\u65F6\u6216\u8DE8\u5BBF\u4E3B\u65F6\u8FD4\u56DE accepted \u548C request_id\uFF0C\u4E0D\u7528\u8F6E\u8BE2\u6216\u91CD\u53D1\uFF0C\u5BBF\u4E3B\u4F1A\u9001\u4E00\u6B21\u53EF\u89C1\u56DE\u6267\u3002\u6536\u5230 accepted \u540E\u8BF7\u5148\u7ED3\u675F\u672C\u8F6E\uFF0C\u7B49\u5BBF\u4E3B\u628A\u56DE\u6267\u4F5C\u4E3A\u4E0B\u4E00\u6761\u6D88\u606F\u9001\u6765\u518D\u7EE7\u7EED\uFF0C\u4E0D\u8981\u5728\u540C\u4E00\u56DE\u5408 sleep \u7B49\u3002expect_reply=false \u6295\u9012\u6210\u529F\u5373 delivered\u3002",
+    description: "\u5411\u53E6\u4E00\u4E2A\u4E3B\u4F1A\u8BDD\uFF08DSH \u6216\u5DF2\u63A5\u5165\u7684 Claude Code\uFF0C\u53EF\u8DE8\u5DE5\u4F5C\u533A\uFF09\u53D1\u4E00\u6761\u5177\u4F53\u8BF7\u6C42\u6216\u544A\u77E5\u3002to \u7528\u7A33\u5B9A ID \u6216\u552F\u4E00\u6807\u9898\uFF1B\u7ED3\u679C\u6A21\u7CCA\u4F1A\u8FD4\u56DE candidates \u4E14\u4E0D\u53D1\u9001\u3002expect_reply \u9ED8\u8BA4 true\uFF1ADSH \u76EE\u6807\u672C\u8F6E\u7ED3\u675F\u53EF\u76F4\u63A5\u8FD4\u56DE\u6700\u7EC8\u7B54\u590D\uFF1B\u8D85\u65F6\u6216\u8DE8\u5BBF\u4E3B\u65F6\u8FD4\u56DE accepted \u548C request_id\uFF0C\u4E0D\u7528\u8F6E\u8BE2\u6216\u91CD\u53D1\uFF0C\u5BBF\u4E3B\u4F1A\u9001\u4E00\u6B21\u53EF\u89C1\u56DE\u6267\u3002\u6536\u5230 accepted \u540E\u8BF7\u5148\u7ED3\u675F\u672C\u8F6E\uFF0C\u7B49\u5BBF\u4E3B\u628A\u56DE\u6267\u4F5C\u4E3A\u4E0B\u4E00\u6761\u6D88\u606F\u9001\u6765\u518D\u7EE7\u7EED\uFF0C\u4E0D\u8981\u5728\u540C\u4E00\u56DE\u5408 sleep \u7B49\u3002expect_reply=false \u6295\u9012\u6210\u529F\u5373 delivered\u3002\u82E5\u76EE\u6807\u662F\u88AB Claude Code \u684C\u9762\u7AEF\u7B49\u5916\u90E8\u8FDB\u7A0B\u5360\u7528\u3001live:false \u7684 Claude \u4F1A\u8BDD\uFF0C\u4F1A\u81EA\u52A8\u901A\u8FC7 Claude Code \u539F\u751F peer socket \u6295\u9012\uFF0C\u8FD4\u56DE status=delivered\u3001via=claude-peer-socket\u3001reply_receipt:none\uFF1B\u8BE5\u901A\u9053\u6CA1\u6709\u81EA\u52A8\u56DE\u6267\uFF0C\u56DE\u590D\u76F4\u63A5\u51FA\u73B0\u5728\u76EE\u6807\u4F1A\u8BDD\u91CC\uFF0C\u4E0D\u8981\u6309 accepted \u7B49\u56DE\u6267\u3002",
     parameters: {
       type: "object",
       properties: {

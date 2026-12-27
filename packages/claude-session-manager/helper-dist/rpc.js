@@ -1,7 +1,7 @@
 // packages/claude-session-manager/helper/rpc.js
-import { promises as fs3 } from "node:fs";
-import net from "node:net";
-import path from "node:path";
+import { promises as fs4 } from "node:fs";
+import net2 from "node:net";
+import path3 from "node:path";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { randomUUID as randomUUID3 } from "node:crypto";
@@ -368,8 +368,133 @@ var Ledger = class {
   }
 };
 
-// packages/core/src/mailbox.js
+// packages/claude-session-manager/helper/peer-message.js
 import { promises as fs2 } from "node:fs";
+import { createHash } from "node:crypto";
+import net from "node:net";
+import path2 from "node:path";
+
+// packages/claude-session-manager/helper/session-activity.js
+import os from "node:os";
+import path from "node:path";
+function claudeConfigDir(env = process.env) {
+  return env.CLAUDE_CONFIG_DIR ? path.resolve(env.CLAUDE_CONFIG_DIR) : path.join(os.homedir(), ".claude");
+}
+function isLiveProcess(pid) {
+  const n = Number(pid);
+  if (!Number.isInteger(n) || n <= 0) return false;
+  try {
+    process.kill(n, 0);
+    return true;
+  } catch (error) {
+    return error?.code === "EPERM";
+  }
+}
+
+// packages/claude-session-manager/helper/peer-message.js
+function peerError(code, message) {
+  const error = new Error(message);
+  error.code = code;
+  return error;
+}
+function sendFrames(socketPath, token, text, timeoutMs) {
+  return new Promise((resolve, reject) => {
+    const socket = net.createConnection({ path: socketPath });
+    let settled = false;
+    const finish = (error) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try {
+        socket.destroy();
+      } catch {
+      }
+      if (error) reject(error);
+      else resolve();
+    };
+    const timer = setTimeout(() => finish(new Error("Claude Code peer socket timeout")), timeoutMs);
+    socket.once("error", finish);
+    socket.once("connect", () => {
+      try {
+        socket.write(JSON.stringify({ type: "auth", token }) + "\n");
+        socket.write(JSON.stringify({ type: "user", message: { role: "user", content: text } }) + "\n");
+        setTimeout(() => finish(null), 250);
+      } catch (error) {
+        finish(error);
+      }
+    });
+  });
+}
+async function sendPeerMessage({ sessionId, message, env = process.env, isAlive = isLiveProcess, timeoutMs = 2500 } = {}) {
+  if (typeof sessionId !== "string" || !sessionId.trim()) throw peerError("CLAUDE_PEER_INVALID", "\u7F3A\u5C11 sessionId\u3002");
+  if (typeof message !== "string" || !message.trim()) throw peerError("CLAUDE_PEER_INVALID", "message \u4E0D\u80FD\u4E3A\u7A7A\u3002");
+  const dir = path2.join(claudeConfigDir(env), "sessions");
+  let entries;
+  try {
+    entries = await fs2.readdir(dir, { withFileTypes: true });
+  } catch (error) {
+    if (error?.code === "ENOENT") throw peerError("CLAUDE_PEER_UNAVAILABLE", "\u6CA1\u6709 Claude Code \u7684 sessions \u76EE\u5F55\u3002");
+    throw error;
+  }
+  let lastReason = "";
+  for (const entry of entries) {
+    if (!entry.isFile() || !entry.name.endsWith(".json")) continue;
+    let row;
+    try {
+      row = JSON.parse(await fs2.readFile(path2.join(dir, entry.name), "utf8"));
+    } catch {
+      continue;
+    }
+    if (!row || String(row.sessionId || "").toLowerCase() !== sessionId.trim().toLowerCase()) continue;
+    if (row.peerProtocol !== 1) {
+      lastReason = "peerProtocol \u4E0D\u662F 1";
+      continue;
+    }
+    if (typeof row.messagingSocketPath !== "string" || !row.messagingSocketPath) {
+      lastReason = "\u6CA1\u6709 messagingSocketPath";
+      continue;
+    }
+    if (!isAlive(Number(row.pid))) {
+      lastReason = "\u5360\u7528\u8FDB\u7A0B\u5DF2\u4E0D\u5B58\u6D3B";
+      continue;
+    }
+    const digest = createHash("sha256").update(row.messagingSocketPath).digest("hex");
+    const keyPath = path2.join(dir, String(row.pid) + "." + digest + ".key");
+    let key;
+    try {
+      key = JSON.parse(await fs2.readFile(keyPath, "utf8"));
+    } catch {
+      lastReason = "\u627E\u4E0D\u5230 peer auth key";
+      continue;
+    }
+    if (typeof key.peerToken !== "string" || !key.peerToken) {
+      lastReason = "peer auth key \u65E0 token";
+      continue;
+    }
+    if (row.procStart && key.procStart && String(row.procStart) !== String(key.procStart)) {
+      lastReason = "peer key \u4E0E\u8FDB\u7A0B\u4E0D\u5339\u914D";
+      continue;
+    }
+    try {
+      await sendFrames(row.messagingSocketPath, key.peerToken, message, timeoutMs);
+    } catch (error) {
+      lastReason = String(error?.message || error).slice(0, 200);
+      continue;
+    }
+    return {
+      delivered: true,
+      via: "claude-peer-socket",
+      sessionId,
+      pid: Number(row.pid),
+      entrypoint: row.entrypoint || null,
+      status: typeof row.status === "string" ? row.status : null
+    };
+  }
+  throw peerError("CLAUDE_PEER_UNAVAILABLE", "\u6CA1\u6709\u53EF\u7528\u7684 Claude Code \u8DE8\u4F1A\u8BDD socket" + (lastReason ? "\uFF1A" + lastReason : "\u3002"));
+}
+
+// packages/core/src/mailbox.js
+import { promises as fs3 } from "node:fs";
 import { join as join2, dirname as dirname2 } from "node:path";
 import { randomUUID as randomUUID2 } from "node:crypto";
 var RUNTIMES = Object.freeze(["dsh", "claude"]);
@@ -379,16 +504,16 @@ function defaultSessionManagerDir(env = process.env) {
 function safeId(id) {
   return String(id).replace(/[^a-zA-Z0-9._-]/g, "_").slice(0, 160) || "unknown";
 }
-async function atomicWrite(path2, value) {
-  await fs2.mkdir(dirname2(path2), { recursive: true });
-  const tmp = path2 + ".tmp-" + process.pid + "-" + randomUUID2();
-  await fs2.writeFile(tmp, JSON.stringify(value), { mode: 384 });
-  await fs2.rename(tmp, path2);
+async function atomicWrite(path4, value) {
+  await fs3.mkdir(dirname2(path4), { recursive: true });
+  const tmp = path4 + ".tmp-" + process.pid + "-" + randomUUID2();
+  await fs3.writeFile(tmp, JSON.stringify(value), { mode: 384 });
+  await fs3.rename(tmp, path4);
 }
 async function publishPresence(record, env = process.env) {
   if (!RUNTIMES.includes(record.runtime)) throw new Error("unknown runtime");
   if (!record.id) throw new Error("presence needs id");
-  const path2 = join2(defaultSessionManagerDir(env), "presence", record.runtime, safeId(record.id) + ".json");
+  const path4 = join2(defaultSessionManagerDir(env), "presence", record.runtime, safeId(record.id) + ".json");
   const value = {
     runtime: record.runtime,
     id: record.id,
@@ -398,12 +523,12 @@ async function publishPresence(record, env = process.env) {
     live: record.live !== false,
     updatedAt: Date.now()
   };
-  await atomicWrite(path2, value);
+  await atomicWrite(path4, value);
   return value;
 }
 async function removePresence(runtime, id, env = process.env) {
   try {
-    await fs2.unlink(join2(defaultSessionManagerDir(env), "presence", runtime, safeId(id) + ".json"));
+    await fs3.unlink(join2(defaultSessionManagerDir(env), "presence", runtime, safeId(id) + ".json"));
   } catch (e) {
     if (e.code !== "ENOENT") throw e;
   }
@@ -412,7 +537,7 @@ async function readPresence(runtime, { env = process.env, maxAgeMs = 9e4 } = {})
   const dir = join2(defaultSessionManagerDir(env), "presence", runtime);
   let names;
   try {
-    names = await fs2.readdir(dir);
+    names = await fs3.readdir(dir);
   } catch (e) {
     if (e.code === "ENOENT") return [];
     throw e;
@@ -422,7 +547,7 @@ async function readPresence(runtime, { env = process.env, maxAgeMs = 9e4 } = {})
   for (const name of names) {
     if (!name.endsWith(".json")) continue;
     try {
-      const v = JSON.parse(await fs2.readFile(join2(dir, name), "utf8"));
+      const v = JSON.parse(await fs3.readFile(join2(dir, name), "utf8"));
       if (v.runtime === runtime && typeof v.id === "string" && now - v.updatedAt <= maxAgeMs) out2.push(v);
     } catch {
     }
@@ -432,15 +557,15 @@ async function readPresence(runtime, { env = process.env, maxAgeMs = 9e4 } = {})
 async function enqueue(runtime, value, env = process.env) {
   if (!RUNTIMES.includes(runtime)) throw new Error("unknown runtime");
   const envelope = { ...value, id: value.id || "env-" + randomUUID2(), runtime, createdAt: value.createdAt || Date.now() };
-  const path2 = join2(defaultSessionManagerDir(env), "mailbox", "to-" + runtime, safeId(envelope.id) + ".json");
-  await atomicWrite(path2, envelope);
+  const path4 = join2(defaultSessionManagerDir(env), "mailbox", "to-" + runtime, safeId(envelope.id) + ".json");
+  await atomicWrite(path4, envelope);
   return envelope;
 }
 async function listEnvelopes(runtime, env = process.env) {
   const dir = join2(defaultSessionManagerDir(env), "mailbox", "to-" + runtime);
   let names;
   try {
-    names = await fs2.readdir(dir);
+    names = await fs3.readdir(dir);
   } catch (e) {
     if (e.code === "ENOENT") return [];
     throw e;
@@ -448,19 +573,19 @@ async function listEnvelopes(runtime, env = process.env) {
   const out2 = [];
   for (const name of names) {
     if (!name.endsWith(".json")) continue;
-    const path2 = join2(dir, name);
+    const path4 = join2(dir, name);
     try {
-      out2.push({ envelope: JSON.parse(await fs2.readFile(path2, "utf8")), path: path2 });
+      out2.push({ envelope: JSON.parse(await fs3.readFile(path4, "utf8")), path: path4 });
     } catch {
     }
   }
   return out2.sort((a, b) => a.envelope.createdAt - b.envelope.createdAt);
 }
-async function claim(runtime, path2) {
-  const work = path2 + ".work-" + process.pid + "-" + randomUUID2();
+async function claim(runtime, path4) {
+  const work = path4 + ".work-" + process.pid + "-" + randomUUID2();
   try {
-    await fs2.rename(path2, work);
-    return { path: work, discard: () => fs2.unlink(work), release: () => fs2.rename(work, path2) };
+    await fs3.rename(path4, work);
+    return { path: work, discard: () => fs3.unlink(work), release: () => fs3.rename(work, path4) };
   } catch (e) {
     if (e.code === "ENOENT") return null;
     throw e;
@@ -471,11 +596,11 @@ async function claim(runtime, path2) {
 var input = "";
 for await (const chunk of process.stdin) input += chunk;
 function adminSocketPath() {
-  return path.join(path.dirname(defaultLedgerPath(process.env)), "claude-admin.sock");
+  return path3.join(path3.dirname(defaultLedgerPath(process.env)), "claude-admin.sock");
 }
 function connectAdmin(socketPath, timeoutMs) {
   return new Promise((resolve, reject) => {
-    const socket = net.createConnection(socketPath);
+    const socket = net2.createConnection(socketPath);
     let done = false;
     const timer = setTimeout(() => {
       if (!done) {
@@ -508,12 +633,12 @@ async function adminCall(method, args) {
   } catch (error) {
     if (error.code === "ENOENT" || error.code === "ECONNREFUSED") {
       try {
-        await fs3.unlink(socketPath);
+        await fs4.unlink(socketPath);
       } catch {
       }
     }
     const daemon = fileURLToPath(new URL("./admin-daemon.js", import.meta.url));
-    const child = spawn(process.execPath, [daemon], { detached: true, stdio: "ignore", env: process.env, cwd: path.dirname(daemon) });
+    const child = spawn(process.execPath, [daemon], { detached: true, stdio: "ignore", env: process.env, cwd: path3.dirname(daemon) });
     child.unref();
     let last = error;
     for (let i = 0; i < 50 && !socket; i++) {
@@ -599,6 +724,7 @@ async function relayManage(payload) {
 }
 async function dispatch(method, a) {
   if (method === "relay.manage") return { value: await relayManage(a) };
+  if (method === "peer.send") return { value: await sendPeerMessage({ sessionId: a.sessionId, message: a.message }) };
   if (method.startsWith("admin.")) return { value: await adminCall(method, a) };
   const ledger = new Ledger();
   switch (method) {
@@ -643,10 +769,10 @@ async function dispatch(method, a) {
       return { value: hold ? { workPath: hold.path } : null };
     }
     case "mailbox.discard":
-      await fs3.unlink(a.workPath);
+      await fs4.unlink(a.workPath);
       return { value: true };
     case "mailbox.release":
-      await fs3.rename(a.workPath, a.originalPath);
+      await fs4.rename(a.workPath, a.originalPath);
       return { value: true };
     default:
       throw new Error("unknown helper method: " + method);

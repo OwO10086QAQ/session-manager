@@ -16,6 +16,7 @@ function makeBackend() {
   const adminSessions = []
   const adminCalls = []
   const relayCalls = []
+  const peerCalls = []
   const settings = { createdSessionPermission: 'full' }
   const grants = []
   let grantSeq = 0
@@ -26,6 +27,7 @@ function makeBackend() {
     adminSessions,
     adminCalls,
     relayCalls,
+    peerCalls,
     settings,
     grants,
     levels,
@@ -116,6 +118,7 @@ function makeBackend() {
           return true
         }
         case 'admin.list': return { status: 'completed', sessions: adminSessions.map(s => ({ ...s })) }
+        case 'peer.send': peerCalls.push({ method, args: a }); return { delivered: true, via: 'claude-peer-socket', sessionId: a.sessionId, pid: 69492, entrypoint: 'claude-desktop-3p' }
         case 'relay.manage': relayCalls.push(a); return { status: 'completed', routed: true, ...(a.args?.to ? { to: a.args.to } : {}) }
         case 'admin.create': {
           adminCalls.push({ method, args: a })
@@ -515,4 +518,31 @@ test('session_task 的 fromTitle 优先用真实 Claude 会话标题，不用 /r
   const request = backend.getRequest(out.request_id)
   if (!request) throw new Error('request not recorded')
   expect(request.fromTitle).toBe('C · 你好')
+})
+
+test('session_task：live:false 且被 Claude Desktop 占用的目标走 peer socket 返回 delivered', async ($, on) => {
+  const backend = makeBackend()
+  backend.grantUser('claude:c1', 'contact')
+  backend.adminSessions.push(
+    { rawId: 'c1', id: 'claude:c1', title: 'C · 你好', cwd: '/work/c1', runtime: 'claude', live: true, running: false, archived: false, managed_by_plugin: false },
+    { rawId: 'c2', id: 'claude:c2', title: 'Claude 桌面占用目标', cwd: '/work/c2', runtime: 'claude', live: false, running: false, archived: false, managed_by_plugin: false,
+      occupied_by: [{ pid: 69492, entrypoint: 'claude-desktop-3p', kind: 'interactive', status: 'idle' }] },
+    { rawId: 'c3', id: 'claude:c3', title: 'Claude 死目标', cwd: '/work/c3', runtime: 'claude', live: false, running: false, archived: false, managed_by_plugin: false },
+  )
+  const clock = await startHost($, on, { backend, current: { id: 'c1' }, cwd: '/work/c1' })
+  await clock.advance(1200)
+  const raw = await $.tool.call({ tool: TASK_FULL, to: 'claude:c2', message: '你好，桌面端' })
+  const out = JSON.parse(raw.result)
+  expect(out.status).toBe('delivered')
+  expect(out.via).toBe('claude-peer-socket')
+  expect(out.reply_receipt).toBe('none')
+  expect(out.to).toBe('claude:c2')
+  expect(backend.peerCalls.length).toBe(1)
+  expect(backend.peerCalls[0].args.sessionId).toBe('c2')
+  expect(backend.peerCalls[0].args.message).toContain('你好，桌面端')
+  expect(backend.getRequest(out.request_id).status).toBe('delivered')
+  expect(backend.mailbox.claude.length).toBe(0)
+  const dead = JSON.parse((await $.tool.call({ tool: TASK_FULL, to: 'claude:c3', message: 'x' })).result)
+  expect(dead.status).toBe('unreachable')
+  expect(backend.peerCalls.length).toBe(1)
 })

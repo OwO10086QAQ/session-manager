@@ -20,7 +20,7 @@ DSH 与 Claude 两个插件共用 `~/.dsh/session-manager/ledger.json`（可用 
 
 | 能力 | DSH 管理者 | Claude 管理者 |
 |---|---|---|
-| `session_task` 找会话并发请求/消息；唯一标题才发送，重名返回 candidates | 支持，目标可见任务、发起方可收到自动回执 | 支持 |
+| `session_task` 找会话并发请求/消息；唯一标题才发送，重名返回 candidates | 支持，目标可见任务、发起方可收到自动回执；若 Claude 目标被 Claude Code 桌面端等外部进程占用（live:false + occupied_by），自动走 Claude Code 原生 peer socket 投递，返回 delivered（via=claude-peer-socket，无自动回执） | 支持（同上） |
 | `session_manage` 的 `list` / `list_workspaces` / `search` / `status` / `rename` / grant / revoke / list_access | 支持；`list` 支持 `limit/offset` 分页（默认 50、最大 200）并带 `last_activity_at`；`search` 搜索会话内容（DSH 全文，索引不可用时扫描消息；Claude 只做 metadata）；`rename(to,title)` 保留档位前缀；`list_workspaces` 按 DSH 注册工作区 + Claude cwd 分组（含空 DSH 工作区、`unassigned_sessions`、归档标记、`workspace_id`、计数） | 支持（manage）；Claude 管理者的 `list_workspaces` / `search` / `rename` 经 relay 转 DSH；contact 仍看不到 `session_manage`（用 `/sess m` 升 manage），但可用只读 `session_workspaces` |
 | `session_workspaces` 只读目录 | 联络/管理档均可见；默认 `brief:true`：每会话仅 id/title/runtime/live/archived/access/last_activity_at（~18KB；`brief:false` 回全量 cwd/workspace_id 等）。一次返回 DSH 注册工作区 + Claude cwd 分组和全部主会话 | 联络/管理档均可见；默认 brief；经 relay 调 DSH 的 `list_workspaces`（只读） |
 | `create` 一次设工作区、标题、模型、推理等级等；执行权限省略时用用户的「管理会话创建的会话的默认权限」，显式只可等于或更低；可选 `access`（`none` / `contact` / `manage`，默认 `none`，不得高于自己），可附首条请求 | 对 DSH、Claude 均可（Claude 无同义 mode/provider 时明确 `unsupported`；DSH 给一个已存在但未注册的绝对目录时会自动新建工作区） | 对 DSH、Claude 均可；Claude 新建是普通 `/resume` 可见的用户级后台主会话（cli 来源）；与 DSH 管理者读同一份用户设置 |
@@ -75,7 +75,7 @@ node packages/dsh-session-manager/lib/access-cli.js revoke dsh:<sessionId>
 cd "/Volumes/1T/AI 空间/session-manager"
 npm install
 npm run build          # 生成 DSH 的 lib、Claude 的 hooks 和 DSH 浏览器 bundle
-npm run test:all       # Node 56 条 + Claude mods 10 条
+npm run test:all       # Node 57 条 + Claude mods 11 条
 node packages/claude-session-manager/scripts/install-short-command.js   # 给当前用户安装 `/sess` 快捷命令
 npm run test:claude    # 需要 PATH 中有支持 mods 的 claude 2.1.287+
 claude plugin validate packages/claude-session-manager
