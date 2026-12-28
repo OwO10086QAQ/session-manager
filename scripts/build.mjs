@@ -31,6 +31,7 @@ for (const [entry, output] of targets) {
 // node_modules. Bundle every Node helper it invokes into a self-contained file.
 const claudeHelpers = [
   ['packages/claude-session-manager/helper/rpc.js', 'packages/claude-session-manager/helper-dist/rpc.js'],
+  ['packages/claude-session-manager/mcp/server.js', 'packages/claude-session-manager/helper-dist/mcp-server.js'],
   ['packages/claude-session-manager/helper/admin-daemon.js', 'packages/claude-session-manager/helper-dist/admin-daemon.js'],
   ['packages/claude-session-manager/helper/session-access.js', 'packages/claude-session-manager/helper-dist/session-access.js'],
 ]

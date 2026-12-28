@@ -11,7 +11,7 @@
 |---|---|---|
 | `packages/core` | 内部库，不单独安装 | 授权/请求账本、按运行时的本机邮箱与在线心跳 |
 | `packages/dsh-session-manager` | 可单独安装的 DSH 插件 | 标准工具、DSH 适配器、跨宿主路由；模型菜单「会话管理」、设置页已授权会话列表（解除授权） |
-| `packages/claude-session-manager` | 可单独启用的 Claude Code 插件（mods） | 同一套工具、Claude 适配器与 Agent SDK 管理进程；需在该 Claude 会话中加载 |
+| `packages/claude-session-manager` | 可单独启用的 Claude Code 插件（mods）+ 用户级 MCP 服务器 `session-manager-mcp` | 同一套工具（共用 register handlers）、Claude 适配器与 Agent SDK 管理进程；CLI 走 mods，**Claude Desktop Code 会话走 MCP 服务器**（桌面端的 SDK 会话不加载 mods，见下） |
 | `packages/dsh-team-autonomy` | 可单独安装、与会话管理无依赖 | 给根主 Agent `team_mode`，由它看任务自行决定是否用官方 Team；不设模板、不常驻提醒 |
 | `packages/dsh-wechat-link` | 可单独安装的 DSH 插件 | 微信扫码直连：设置页「微信」扫码，微信消息直接进当前绑定会话；首条消息自动新建 DSH 未分组会话；依赖 session-manager 的 `sessionManagerWechatLink` service |
 
@@ -80,7 +80,7 @@ DSH「设置 → 会话管理」顶部有「管理会话创建的会话的默认
 - **搜索**：Claude 搜索结果除 title/aliases metadata 外，逐会话扫 `~/.claude/projects/*/<uuid>.jsonl` 的 user/assistant text（跳 meta/tool/thinking），带 snippet + match_time；无官方全文索引，不持久化。
 - **文件夹**：`list_workspaces` 新增 `claude_desktop_workspaces`（从桌面 local 索引进来的真实文件夹分组）、`total_claude_desktop_workspaces`、`claude_desktop_record_count`；每条 session 加 `desktop_local`，`claude_workspaces` 组加 `desktop_session_count`。旧 `claude_workspaces` 仍是全部 Claude cwd 分组，不变。
 - 真机：新建临时目录 `/private/tmp/sm-desktop-align-1798355964910` 的「桌面端对齐 E2E（新建）」→ `desktop_visible:true` → 重启 Claude 后 AX 侧栏出现该文件夹/会话；delete → local 变 `deleted_<sid>` 且 transcript 删，重启侧栏消失。手动测试 local 已清理，恢复原始 3 条/2 文件夹。
-- 测试：新增 `claude-desktop.test.js` 3 条、`claude-transcript-search.test.js` 1 条；当时 Node 62 / Claude 13（现在总 Node 82 / Claude 15）。
+- 测试：新增 `claude-desktop.test.js` 3 条、`claude-transcript-search.test.js` 1 条；当时 Node 62 / Claude 13（现在总 Node 84 / Claude 15）。
 - 限制：均为 Claude Desktop 内部存储格式，非公开 API，升级可能变；桌面端要重启窗口才重读 local 索引；没有 local 索引时 create 仍成功但 `desktop.registered:false`。
 
 ## 授权：用户入口
@@ -109,7 +109,7 @@ node packages/dsh-session-manager/lib/access-cli.js revoke dsh:<sessionId>
 cd "/Volumes/1T/AI 空间/session-manager"
 npm install
 npm run build          # 生成 DSH 的 lib、Claude 的 hooks 和 DSH 浏览器 bundle
-npm run test:all       # Node 82 条 + Claude mods 15 条
+npm run test:all       # Node 84 条 + Claude mods 15 条
 node packages/claude-session-manager/scripts/install-short-command.js   # 给当前用户安装 `/sess` 快捷命令
 npm run test:claude    # 需要 PATH 中有支持 mods 的 claude 2.1.287+
 claude plugin validate packages/claude-session-manager
@@ -130,7 +130,14 @@ claude plugin install session-manager@session-manager-local --scope user
 
 `claude plugin list` 应显示 `session-manager@session-manager-local`、`Scope: user`、`Status: enabled`；`claude plugin update session-manager@session-manager-local` 会提示从本仓库目录读取，源码改动在下一次会话启动或 `/reload-plugins` 生效。**已经开着的 Claude 进程不会热加载，退出后重新打开（或让会话重启）才会带上插件。**
 
-插件用用户级安装后会对之后启动/恢复的所有 Claude Code 会话加载；未授权会话仍由 `tool.offer` 逐次判定为不提供这些工具，所以「加载了插件」不等于「拿到了权限」。用户级安装解决的是：普通 `claude --resume <uuid>` 不会继承创建会话时的临时 `--plugin-dir`，插件会因此从工具清单里消失。仍可用开发方式 `claude --plugin-dir ".../packages/claude-session-manager"`（只对那次进程生效）。
+插件用用户级安装后会对之后启动/恢复的所有 Claude Code 会话加载；未授权会话仍由 `tool.offer` 逐次判定为不提供这些工具，所以「加载了插件」不等于「拿到了权限」。**但 Claude Desktop 的 Code tab 会话（`claude-desktop-3p`，SDK 方式启动）不加载 mods 插件**——实测重启/新建桌面会话都看不到这些工具（无 presence 心跳；同版本 CLI、内嵌二进制、同入口环境、`--resume` 均正常加载）。因此另加用户级 MCP 服务器 `session-manager-mcp`：
+
+```sh
+npm run build
+claude mcp add --scope user session-manager-mcp -- node "$PWD/packages/claude-session-manager/helper-dist/mcp-server.js"
+```
+
+`mcp/server.js` 用最小宿主 shim 复用 `src/register.js` 的 handlers（`tool.offer`/`tool.call`，同一套授权、随行权与 delete_self 语义），只在 `CLAUDE_CODE_ENTRYPOINT` 含 desktop 时提供工具；CLI 会话里它保持被动（空工具表），避免与 mods 的同名工具重复。会话身份取自 `CLAUDE_CODE_HOST_SESSION_ID`（`local_<x>` 经桌面 local 记录映射到 `cliSessionId`；取不到时回退父进程 `--resume`/`--session-id`）。MCP 模式**不发布 presence**（shim 拦截 `presence.publish`）——否则 DSH 会把桌面会话当 `live` 的目标、走信箱投递，而 MCP 进程无法向自身注入提示；桌面会话仍按 `live:false + occupied_by` 走原生 peer socket 投递。MCP 注册改动同样要**重启 Claude Desktop / 新开 Code 会话**才生效。用户级安装解决的是：普通 `claude --resume <uuid>` 不会继承创建会话时的临时 `--plugin-dir`，插件会因此从工具清单里消失。仍可用开发方式 `claude --plugin-dir ".../packages/claude-session-manager"`（只对那次进程生效）。
 
 `npm run build` 会另外生成 `packages/claude-session-manager/helper-dist/{rpc,admin-daemon,session-access}.js` 三个自包含 bundle：Claude Code 会把插件目录拷贝进自己的缓存，脱离本仓库的 node_modules 后，`helper/` 里的相对导入（core、agent SDK）会失效；`hooks/register.js` 因此调用 `helper-dist/rpc.js`。`admin-daemon` 恢复会话时把本机 `claude` 可执行文件传给 SDK 的 `pathToClaudeCodeExecutable`，避免打包后找不到 SDK 的可选原生二进制。测试 `installed-helper.test.js` 会模拟只拷贝插件目录来验证自包含。
 
