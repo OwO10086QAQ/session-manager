@@ -2432,7 +2432,7 @@ export function apply(ctx) {
     if (typeof to !== 'string' || !to.trim()) return fail('缺少 to 或 query：要切到的会话 ID/唯一标题，或用 query 按聊过的内容找会话。')
     const resolved = await resolveTarget({ to, workspace: args.workspace })
     if (!resolved.ok) return resolved.out
-    const target = resolved.record
+    let target = resolved.record
     const latest = await ledger.getLink('wechat')
     if (!latest || latest.target?.id !== auth.actorKey || latest.pendingDelete) return fail('微信连接已改变，未切换。')
     if (target.id === auth.actorKey) {
@@ -2440,11 +2440,14 @@ export function apply(ctx) {
       return { status: 'completed', changed: false, to: target.id, note: '微信已经在这个会话。', ...(contentMatch ? { matched_by: 'content', content_query: args.query.trim() } : {}) }
     }
     if (target.archived) return fail('目标已归档，不能切过去。')
-    // A Claude session with no live process and no desktop occupant cannot receive
-    // anything: switching would leave WeChat pointing at a dead target. Refuse and
-    // keep the current (working) link instead.
+    // A Claude session with no live process and no desktop occupant: activate it
+    // automatically (official resume) instead of refusing the switch.
     if (target.runtime === 'claude' && !target.live && !(Array.isArray(target.occupied_by) && target.occupied_by.length)) {
-      return { status: 'needs_user', to: target.id, target: { id: target.id, title: target.title || '', runtime: 'claude' }, retryable: true, reason: '目标 Claude 会话当前没有活进程（没在 Claude Desktop 里打开，也不是后台会话）；没有切换微信连接。请先在 Claude Desktop 打开它，或让它在后台运行后再切。', hint: '也可以在 Claude Desktop 新开一个会话，或由当前会话用 session_manage resume 把它恢复成后台会话后再切。' }
+      const ensured = await ensureClaudeTargetActive(target)
+      if (ensured.record) target = ensured.record
+      if (!(target.live || (Array.isArray(target.occupied_by) && target.occupied_by.length))) {
+        return { status: 'needs_user', to: target.id, target: { id: target.id, title: target.title || '', runtime: 'claude' }, retryable: true, reason: '目标 Claude 会话没有活进程，自动激活失败：' + (ensured.error || '未知原因') + '；没有切换。', hint: '请先在 Claude Desktop 打开它，或发 /new 新建 DSH 会话。' }
+      }
     }
     const nextTarget = linkTargetFromRecord(target)
     const deleteSelf = args.delete_self === true
@@ -2552,7 +2555,42 @@ export function apply(ctx) {
       + '---\n' + text
   }
 
+  // Wake a Claude session that has no live process and no desktop occupant via
+  // the official admin.resume path (same as session_manage resume). Used when
+  // a WeChat message targets it or when switching to it.
+  async function ensureClaudeTargetActive(record) {
+    if (!record || record.runtime !== 'claude') return { record, activated: false }
+    const reachable = r => Boolean(r && (r.live || (Array.isArray(r.occupied_by) && r.occupied_by.length)))
+    if (reachable(record)) return { record, activated: false }
+    const refresh = async () => {
+      try { const fresh = (await getMainRecords()).find(r => r.id === record.id); return fresh || null } catch { return null }
+    }
+    let outcome = null
+    let failure = ''
+    try { outcome = await callClaudeHelper('admin.resume', { sessionId: record.rawId }) }
+    catch (error) { failure = errorText(error) }
+    if (outcome && outcome.status !== 'completed') failure = String(outcome.reason || outcome.status || '恢复失败')
+    // Give a starting session a short moment to publish presence (resume can
+    // answer "already alive" while its presence file is still being written).
+    // Only a completed resume, or an "already alive"-style needs_user answer,
+    // is worth waiting for presence; a hard failure returns at once.
+    const waitTries = outcome?.status === 'completed' ? 24 : (outcome?.status === 'needs_user' ? 8 : 0)
+    for (let i = 0; i < waitTries; i += 1) {
+      const fresh = await refresh()
+      if (fresh && reachable(fresh)) return { record: fresh, activated: true }
+      await new Promise(resolve => setTimeout(resolve, 250))
+    }
+    return { record, activated: false, error: failure || '目标会话未能在预期时间内启动' }
+  }
+
   async function deliverWechatToClaude(record, text, hint = false, { wait = true, steer = false } = {}) {
+    if (record?.runtime === 'claude' && !record.live && !(Array.isArray(record.occupied_by) && record.occupied_by.length)) {
+      const ensured = await ensureClaudeTargetActive(record)
+      if (ensured.record) record = ensured.record
+      if (!record.live && !(Array.isArray(record.occupied_by) && record.occupied_by.length)) {
+        return { status: 'unreachable', reason: '这个 Claude 会话当前没有活进程，自动恢复失败：' + (ensured.error || '仍不可达') + '。请先在 Claude Desktop 打开它；或发 /new 新建一个 DSH 会话。', to: record.id }
+      }
+    }
     const baseline = await claudeTranscriptCursor(record.rawId)
     if (!baseline) return { status: 'failed', reason: '找不到 Claude 的 transcript，无法跟踪回复。', to: record.id }
     if (record.live) {
