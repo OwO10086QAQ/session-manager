@@ -28,7 +28,7 @@ DSH、Claude 与微信直连插件共用 `~/.dsh/session-manager/ledger.json`（
 - 连接指向的会话有「随行权」：不是第四档，只在该会话正是当前微信目标时生效；可用 `session_manage` 的 `list` / `list_workspaces` / `search` / `status` / `create` / `switch` / `delete_self` / `send_file`，`create` 的 `access` 只能是 none。断开或切走即消失，原静态档位不变；不给 `session_task`、grant/revoke、删别的会话、fork/归档等。
 - `switch(to)` 改微信连接指针（本轮答复仍回原聊天，下一条消息发给新目标）；`delete_self` 在本轮答复发出后删当前会话。首条连接/切换/丢失后重建会发一条确定性播报：Harness、会话名、工作区、权限（随行权 + 原静态档位）。
 - 每次微信入站先校验目标：不存在但原工作区/cwd 还在 → 同 runtime、同 cwd 自动新建；cwd 也没了 → DSH 未分组。归档目标只提示，不自动 unarchive。
-- 微信命令 `/sess [n|c|m]`：在命令层直接改当前绑定会话的静态档位，不经过模型；不带参数看当前档位，连接期间随行权一直生效。另有 `/new [名称]`：在 DSH 未分组新建并切换（见文末）。
+- 微信命令 `/sess [n|c|m]`：在命令层直接改当前绑定会话的静态档位，不经过模型；不带参数看当前档位，连接期间随行权一直生效。另有 `/help`（指令说明）、`/list`（微信历史会话带编号）、`/switch <编号或标题片段>`、`/back`（按访问栈依次回退）。另有 `/new [名称]`：在 DSH 未分组新建并切换（见文末）。
 - 首条消息会附一句随行权能力提醒（每个目标只提醒一次）；之后每条消息都带微信来源头。
 - 文件/图片：用户可发 `file_item` / `image_item`，单份落盘到 `~/.dsh/integrations/dsh-wechat-link/inbox/wx-*/`，消息给模型「【微信附件】…绝对路径」。首条提示词说明微信文字/文件会分条到：说要发但没附件就「等」，只收到文件没说明就先问。`session_manage action=send_file`（path|paths）把文件真发到当前微信；`session_task files` 给另一会话只传同机绝对路径（不复制）。
 - 顺手度：`session_manage list` 每条带本地可读 `last_activity_text`，当前微信目标带 `current_wechat_target:true`/顶层 `wechat_target_id`；`status` 可省略 to 看当前目标；to 可直接给唯一标题/子串（无需先 list），switch 返回的 session/link_target 即确认。
@@ -80,7 +80,7 @@ DSH「设置 → 会话管理」顶部有「管理会话创建的会话的默认
 - **搜索**：Claude 搜索结果除 title/aliases metadata 外，逐会话扫 `~/.claude/projects/*/<uuid>.jsonl` 的 user/assistant text（跳 meta/tool/thinking），带 snippet + match_time；无官方全文索引，不持久化。
 - **文件夹**：`list_workspaces` 新增 `claude_desktop_workspaces`（从桌面 local 索引进来的真实文件夹分组）、`total_claude_desktop_workspaces`、`claude_desktop_record_count`；每条 session 加 `desktop_local`，`claude_workspaces` 组加 `desktop_session_count`。旧 `claude_workspaces` 仍是全部 Claude cwd 分组，不变。
 - 真机：新建临时目录 `/private/tmp/sm-desktop-align-1798355964910` 的「桌面端对齐 E2E（新建）」→ `desktop_visible:true` → 重启 Claude 后 AX 侧栏出现该文件夹/会话；delete → local 变 `deleted_<sid>` 且 transcript 删，重启侧栏消失。手动测试 local 已清理，恢复原始 3 条/2 文件夹。
-- 测试：新增 `claude-desktop.test.js` 3 条、`claude-transcript-search.test.js` 1 条；当时 Node 62 / Claude 13（现在总 Node 84 / Claude 15）。
+- 测试：新增 `claude-desktop.test.js` 3 条、`claude-transcript-search.test.js` 1 条；当时 Node 62 / Claude 13（现在总 Node 86 / Claude 17）。
 - 限制：均为 Claude Desktop 内部存储格式，非公开 API，升级可能变；桌面端要重启窗口才重读 local 索引；没有 local 索引时 create 仍成功但 `desktop.registered:false`。
 
 ## 授权：用户入口
@@ -109,7 +109,7 @@ node packages/dsh-session-manager/lib/access-cli.js revoke dsh:<sessionId>
 cd "/Volumes/1T/AI 空间/session-manager"
 npm install
 npm run build          # 生成 DSH 的 lib、Claude 的 hooks 和 DSH 浏览器 bundle
-npm run test:all       # Node 84 条 + Claude mods 15 条
+npm run test:all       # Node 86 条 + Claude mods 17 条
 node packages/claude-session-manager/scripts/install-short-command.js   # 给当前用户安装 `/sess` 快捷命令
 npm run test:claude    # 需要 PATH 中有支持 mods 的 claude 2.1.287+
 claude plugin validate packages/claude-session-manager

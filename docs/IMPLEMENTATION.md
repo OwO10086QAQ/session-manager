@@ -345,3 +345,10 @@
 - 踩坑：一开始在 `src/register.js` 的 `publish()` 里用 `if (process.env.DSH_SESSION_MANAGER_MCP === '1') return`，结果 Claude mods 沙箱没有 `process`，`publish()` 抛 ReferenceError → tick 在 `processMailbox` 前中断 → `test:claude` 9 条失败（真实 CLI 也会坏）。已回退，MCP 特例改放 shim。教训：mods 代码不要碰 Node 全局。
 - 注册（本机已执行，写 `~/.claude.json` 用户级 mcpServers）：`claude mcp add --scope user session-manager-mcp -- node "$PWD/packages/claude-session-manager/helper-dist/mcp-server.js"`。改动需重启 Claude Desktop / 新开 Code 会话生效。
 - 测试：Node 84（+`mcp-server.test.js` 2 条：local_→cliSessionId 身份映射 + contact 只给 session_task/session_workspaces + 调 session_manage 被拒；未授权 & 非 desktop 入口空表）/ Claude mods 15 全过；MCP 探针（C 身份）`initialize`→`tools/list`=session_task,session_workspaces、`session_workspaces` 调用 status completed。
+
+## 2026-12-28 晚：Claude 创建改回终端路径、自删强删、微信指令扩展
+
+- 用户决定：不再创建 Claude Desktop 原生会话——桌面会话要用户在桌面端（微信只能出提案卡）、权限模式未知时会被桌面暂缓（permission mode unknown）、被桌面占用时又删不掉。`manageCreateClaude` 去掉 `use_native_desktop_tool` 分支，一律 `admin.create`（官方 `claude --bg` 后台主会话：transcript `entrypoint=cli`，终端 `/resume` 可见（带 bg 标记），写桌面端 local 索引）；desktop 入口下 create 仍传内部标记 `__desktopCrossSession`（helper 守卫只放行带此标记的 admin.create）。当前会话是微信目标（manage 档也查 link）时，create 自动 switch（等待新会话 presence 出现，最多重试 ~3.6s，返回 switched/link_target）。
+- 自删强删：admin-daemon `removeClaudeSession` 收到 `force:true` 且占用者全部是 `claude-desktop-3p` 时先 SIGTERM→SIGKILL 掉桌面端占用进程，再走正常 delete（transcript 删除 + 桌面 local tombstone）。仅 `finalizeWechatLinkAfterTurn`（delete_self / switch delete_self 收尾）传 force；模型直接 `session_manage delete` 不 force，非桌面占用仍 needs_user。
+- 微信指令：`/help`（说明）、`/list`（link.recent 带编号）、`/switch <编号|标题片段>`、`/back`（history 回退栈）；DSH 链接状态增加 `recent` 与 `history`（每次目标变化维护，cap 20），新增 `wechatLinkService.listHistory/switchRef/back`。wechat-link 命令层分发，不经过模型。
+- 测试：Node 86 / Claude mods 17 全过；注意 Claude mods 沙箱没有 `process`（不要放 process.env 判断）；曾因脚本索引写错把 src/register.js 截断，已用 `git checkout HEAD --` 恢复并重做（教训：不要用 indexOf(-1) 切片）。
