@@ -1277,6 +1277,42 @@ test('微信会话历史：switch 维护 recent/history；/switch 编号与标�
   const bad = await service.switchRef('99')
   assert.equal(bad.status, 'failed')
   assert.match(bad.reason, /编号不存在/)
+  // The linked session's model sees the same numbered list and back stack in
+  // session_manage list, and can switch by that number without guessing titles.
+  const listRes = await h.invoke(h.a, 'session_manage', { action: 'list' })
+  assert.equal(listRes.status, 'completed')
+  assert.equal(listRes.wechat_recent[0].n, 1)
+  assert.equal(listRes.wechat_recent[0].id, 'dsh:a')
+  assert.equal(listRes.wechat_recent[0].current, true)
+  assert.equal(listRes.wechat_recent[1].id, 'dsh:b')
+  assert.equal(listRes.wechat_back.id, 'dsh:b')
+  const swNum = await h.invoke(h.a, 'session_manage', { action: 'switch', to: '2' })
+  assert.equal(swNum.status, 'completed')
+  assert.equal((await h.ledger.getLink('wechat')).target.id, 'dsh:b')
+})
+
+test('微信 /delete 解析：不能删当前会话，编号不存在报错；历史项被删后从列表移除', async t => {
+  const h = await harness()
+  t.after(() => h.cleanup())
+  await h.ledger.grantByUser('dsh:a', 'manage')
+  await h.ledger.setLink('wechat', {
+    version: 1,
+    target: wechatLinkTarget('dsh:a', '甲主会话', '/work/a', '工作区甲', 'ws-a'),
+    recent: [
+      wechatLinkTarget('dsh:a', '甲主会话', '/work/a', '工作区甲', 'ws-a'),
+      wechatLinkTarget('dsh:b', '乙主会话', '/work/b', '工作区乙', 'ws-b'),
+    ],
+    history: [wechatLinkTarget('dsh:b', '乙主会话', '/work/b', '工作区乙', 'ws-b')],
+  })
+  await until(() => Boolean(h.tool(h.a, 'session_manage')), '管理工具')
+  const service = h.provided.sessionManagerWechatLink
+  assert.equal(typeof service.deleteRef, 'function')
+  const cur = await service.deleteRef('1')
+  assert.equal(cur.status, 'failed')
+  assert.match(cur.reason, /不能删除当前/)
+  const bad = await service.deleteRef('9')
+  assert.equal(bad.status, 'failed')
+  assert.match(bad.reason, /编号不存在/)
 })
 
 const wechatLinkTarget = (id, title, cwd, workspace, workspaceId) => ({

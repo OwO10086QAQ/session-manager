@@ -556,6 +556,7 @@ export function apply(ctx) {
     '/list — 列出微信历史会话（带编号）',
     '/switch <编号或标题片段> — 切到指定会话（编号来自 /list；也可给会话标题/ID 里独有的片段）',
     '/back — 回到上一个会话（可连续回退）',
+    '/delete <编号或标题片段> — 删除一个历史会话（不能删当前会话）',
     '/new [名称] — 新建并切到一个 DSH 未分组会话',
     '/sess [n|c|m] — 查看/设置当前会话档位（n 无、c 联络、m 管理）',
     '其他文字就是和当前会话聊天；以 / 开头的这些指令不会发给会话。',
@@ -596,6 +597,20 @@ export function apply(ctx) {
       return
     }
     await reply(message, '切换失败：' + (out?.reason || out?.status || '未知原因'))
+  }
+
+  async function handleDeleteCmd(text, message) {
+    const ref = text.trim().replace(/^\/delete(?:\s+|$)/i, '').trim()
+    if (!ref) { await reply(message, '用法：/delete <编号或会话标题中独有的字符串>\n先发 /list 看编号；不能删除当前会话。'); return }
+    let out = null
+    try { out = await linkService.deleteRef(ref) } catch (error) { out = { status: 'failed', reason: String(error?.message || error) } }
+    if (out?.status === 'completed') { await reply(message, '已删除：' + (out.title || out.to || ref)); return }
+    if (out?.status === 'needs_user' && Array.isArray(out.candidates) && out.candidates.length) {
+      const list = out.candidates.slice(0, 8).map((c, i) => (i + 1) + '. ' + (c.title || c.id)).join('\n')
+      await reply(message, (out.reason || '匹配到多个会话，未删除。') + '\n' + list + '\n请给更具体的片段，或先 /list 用编号。')
+      return
+    }
+    await reply(message, '删除失败：' + (out?.reason || out?.status || '未知原因'))
   }
 
   async function handleBack(message) {
@@ -674,6 +689,7 @@ export function apply(ctx) {
     if (!staged.entries.length && !quoted && /^\/list(?:\s|$)/.test(text)) { await handleList(message); await saveStore(); return }
     if (!staged.entries.length && !quoted && /^\/switch(?:\s|$)/.test(text)) { await handleSwitchCmd(text, message); await saveStore(); return }
     if (!staged.entries.length && !quoted && /^\/back(?:\s|$)/.test(text)) { await handleBack(message); await saveStore(); return }
+    if (!staged.entries.length && !quoted && /^\/delete(?:\s|$)/.test(text)) { await handleDeleteCmd(text, message); await saveStore(); return }
     if (!staged.entries.length && !quoted && /^\/sess(?:\s|$)/.test(text)) { await handleSess(text, message); await saveStore(); return }
     if (!staged.entries.length && !quoted && /^\/new(?:\s|$)/.test(text)) { await handleNew(text, message); await saveStore(); return }
     if (staged.entries.length || staged.errors.length) {

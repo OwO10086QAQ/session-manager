@@ -193,7 +193,7 @@ function parseRequest(text) {
 }
 
 const taskDescription = '向另一个主会话（DSH 或 Claude Code，可跨工作区）发一条具体请求或告知。files 可选：附上同机绝对路径数组（最多 20 个），只传地址不复制文件，让目标直接读。to 用稳定 ID 或唯一标题；结果模糊会返回 candidates 且不发送。expect_reply 默认 true：接受后不用轮询、不重发，宿主会在目标完成这一轮后自动给发起会话投递一次可见回执。收到 accepted 后请先结束本轮，等回执作为下一条消息送达再继续，不要在同一回合 sleep 等。expect_reply=false 只投递，不等待答复。若目标是被 Claude Code 桌面端等外部进程占用、live:false 的 Claude 会话，会自动通过 Claude Code 原生 peer socket 投递：有可跟踪 transcript 时返回 status=accepted、via=claude-peer-socket、reply_receipt:auto（正常结束本轮等回执）；找不到 transcript 时返回 status=delivered、reply_receipt:none，此时回复只出现在目标会话里。'
-const manageDescription = '管理已授权给你的主会话（DSH 或 Claude Code）；一次只做一个 action。当前微信连接的会话有「随行权」：可用 list / list_workspaces / search / status / create / switch / delete_self / send_file；switch(to) 把微信连接切到另一个已有会话（下条微信消息生效），delete_self 在本轮回复发出后删除当前会话；switch 可带 delete_self:true，一步完成「切到别的会话并在本轮回复发出后删掉当前会话」。新建会话尊重用户明确指定的位置；用户没说去哪时就在当前会话所在位置/工作区创建。create 一律建 Claude Code 后台主会话（claude --bg，已写桌面端 local 索引，桌面侧栏可见）；不要用原生 mcp__ccd_session__start_session，也不要用 Bash 调 helper/rpc.js 的 admin.create。随行权不能 grant/revoke，也不能删别的会话。send_file(path|paths) 把同机文件真正发到当前微信聊天（仅连接目标）；给另一个会话发文件用 session_task 的 files（只传绝对路径，不复制）。list/list_workspaces/search/rename/status/grant/revoke/list_access 可跨宿主（list_workspaces 按 DSH 注册工作区 + Claude cwd 分组，含空工作区与未归属会话，一次返回全部；claude_desktop_workspaces 另列 Claude Desktop local 索引的文件夹，session 的 desktop_local 表示是否在该索引；list 支持 limit/offset 分页并带 last_activity_at；search 的 DSH 为全文/无索引扫描，Claude 匹配 title/aliases metadata + transcript 正文（逐会话扫描）；rename 改已有会话标题并保留档位前缀）；create/stop/resume/archive/unarchive 也可对任一宿主执行，路由由宿主插件自动处理；release 只操作由 Claude 管理进程持有的 Claude 会话。create 省略 runtime 就在当前宿主创建，runtime 可指定 dsh 或 claude；可设 workspace、title、model、reasoning_effort，并可附首条 message。如果当前 Claude 会话运行在 Claude Desktop 桌面端里也一样：create 走同一条后台主会话路径（不再要求原生桌面会话）。当前会话若是当前微信连接目标，create 会自动把微信切到新会话（返回 switched:true 与 link_target），无需再单独调 switch。还可选 access=none|contact|manage（默认 none）：新会话建好后由你转授，不能高于自己的档位；没授权它不会自动拿到工具。Claude 没有与 DSH 同义的 mode/provider，目标为 Claude 时传了会返回 unsupported。create 的默认执行权限与上限由用户的插件设置「管理会话创建的会话的默认权限」决定，默认完全权限（DSH danger-full-access / Claude bypassPermissions），也可设为工作区可写（workspace-write / acceptEdits）或只读（read-only / plan）。不比较管理者自己的权限，也不再向另一 agent 询问审批。省略 permission 用设置值；显式 permission 可更低或等同该设置上限，超过会 needs_user 并提示用户去设置调整；权限模式沿用保守上限映射，不会默默越级。Claude 的 create 使用 Claude Code 官方后台主会话（cli 来源）：新目录会自动创建并写入该目录的 Workspace trust，新会话会出现在普通 /resume，并写入 Claude Desktop 的 claude-code-sessions local 索引（桌面侧栏显示，返回 desktop_visible），可被用户直接查看。stop 对 SDK 持有的会话只停当前轮，对上述后台主会话则停止该后台进程但保留对话（可 resume）；两者都不碰外部活终端；release 只对由本插件持有且当前不忙、没有待办请求的 Claude 会话生效：停止/关闭它并交还，磁盘记录、UUID 与授权保留，之后终端可以 resume；resume 对后台主会话用同一 UUID 恢复，其他情况只在无其他活进程（含普通 Claude 终端的活动索引）时恢复；archive/unarchive 是目标宿主官方可逆归档；delete 永久删除目标会话（不可恢复），会先停住活动轮次、释放内存 Agent、移出工作区并删会话记录/缓存，不能删除自己；Claude 目标还会移除其桌面 local 记录并写 deleted_ 墓碑。rename 与 archive/unarchive 会同步 Claude Desktop local record 的 title/isArchived。grant 不能超过自己且不能给自己；revoke 只动自己发出的授权；不能改已有会话设置。'
+const manageDescription = '管理已授权给你的主会话（DSH 或 Claude Code）；一次只做一个 action。当前微信连接的会话有「随行权」：可用 list / list_workspaces / search / status / create / switch / delete_self / send_file；switch(to) 把微信连接切到另一个已有会话（下条微信消息生效），delete_self 在本轮回复发出后删除当前会话；switch 可带 delete_self:true，一步完成「切到别的会话并在本轮回复发出后删掉当前会话」。新建会话尊重用户明确指定的位置；用户没说去哪时就在当前会话所在位置/工作区创建。create 一律建 Claude Code 后台主会话（claude --bg，已写桌面端 local 索引，桌面侧栏可见）；不要用原生 mcp__ccd_session__start_session，也不要用 Bash 调 helper/rpc.js 的 admin.create。list 在「随行权」会话里还会返回 wechat_recent（编号 n、会话 id、title、runtime、current；编号与微信 /list 一致；最多 20 条）和 wechat_back（微信 /back 的下一站）；switch({to:"编号"}) 或 switch({to:该 id}) 可直接切过去，不要猜标题。随行权不能 grant/revoke，也不能删别的会话。send_file(path|paths) 把同机文件真正发到当前微信聊天（仅连接目标）；给另一个会话发文件用 session_task 的 files（只传绝对路径，不复制）。list/list_workspaces/search/rename/status/grant/revoke/list_access 可跨宿主（list_workspaces 按 DSH 注册工作区 + Claude cwd 分组，含空工作区与未归属会话，一次返回全部；claude_desktop_workspaces 另列 Claude Desktop local 索引的文件夹，session 的 desktop_local 表示是否在该索引；list 支持 limit/offset 分页并带 last_activity_at；search 的 DSH 为全文/无索引扫描，Claude 匹配 title/aliases metadata + transcript 正文（逐会话扫描）；rename 改已有会话标题并保留档位前缀）；create/stop/resume/archive/unarchive 也可对任一宿主执行，路由由宿主插件自动处理；release 只操作由 Claude 管理进程持有的 Claude 会话。create 省略 runtime 就在当前宿主创建，runtime 可指定 dsh 或 claude；可设 workspace、title、model、reasoning_effort，并可附首条 message。如果当前 Claude 会话运行在 Claude Desktop 桌面端里也一样：create 走同一条后台主会话路径（不再要求原生桌面会话）。当前会话若是当前微信连接目标，create 会自动把微信切到新会话（返回 switched:true 与 link_target），无需再单独调 switch。还可选 access=none|contact|manage（默认 none）：新会话建好后由你转授，不能高于自己的档位；没授权它不会自动拿到工具。Claude 没有与 DSH 同义的 mode/provider，目标为 Claude 时传了会返回 unsupported。create 的默认执行权限与上限由用户的插件设置「管理会话创建的会话的默认权限」决定，默认完全权限（DSH danger-full-access / Claude bypassPermissions），也可设为工作区可写（workspace-write / acceptEdits）或只读（read-only / plan）。不比较管理者自己的权限，也不再向另一 agent 询问审批。省略 permission 用设置值；显式 permission 可更低或等同该设置上限，超过会 needs_user 并提示用户去设置调整；权限模式沿用保守上限映射，不会默默越级。Claude 的 create 使用 Claude Code 官方后台主会话（cli 来源）：新目录会自动创建并写入该目录的 Workspace trust，新会话会出现在普通 /resume，并写入 Claude Desktop 的 claude-code-sessions local 索引（桌面侧栏显示，返回 desktop_visible），可被用户直接查看。stop 对 SDK 持有的会话只停当前轮，对上述后台主会话则停止该后台进程但保留对话（可 resume）；两者都不碰外部活终端；release 只对由本插件持有且当前不忙、没有待办请求的 Claude 会话生效：停止/关闭它并交还，磁盘记录、UUID 与授权保留，之后终端可以 resume；resume 对后台主会话用同一 UUID 恢复，其他情况只在无其他活进程（含普通 Claude 终端的活动索引）时恢复；archive/unarchive 是目标宿主官方可逆归档；delete 永久删除目标会话（不可恢复），会先停住活动轮次、释放内存 Agent、移出工作区并删会话记录/缓存，不能删除自己；Claude 目标还会移除其桌面 local 记录并写 deleted_ 墓碑。rename 与 archive/unarchive 会同步 Claude Desktop local record 的 title/isArchived。grant 不能超过自己且不能给自己；revoke 只动自己发出的授权；不能改已有会话设置。'
 
 const taskSchema = {
   type: 'object',
@@ -815,7 +815,8 @@ export function register(on) {
     if (action === 'switch' || action === 'delete_self' || action === 'send_file') return await manageOnDsh(e, auth)
     if (action === 'list_workspaces' || action === 'rename' || action === 'search') return await manageOnDsh(e, auth)
     if (action === 'list') {
-      let rows = await readAll()
+      const allRows = await readAll()
+      let rows = allRows
       if (e.runtime !== undefined) {
         if (e.runtime !== 'dsh' && e.runtime !== 'claude') return { status: 'unsupported', reason: 'runtime 只能是 dsh 或 claude。' }
         rows = rows.filter(r => r.runtime === e.runtime)
@@ -830,7 +831,27 @@ export function register(on) {
       const levels = await ledger.levels()
       const sessions = rows.slice(offset, offset + limit).map(r => publicSession(r, levels.get(r.id) || 'none'))
       const next = offset + sessions.length
-      return { status: 'completed', your_access: auth.level, sessions, total: rows.length, offset, limit, ...(next < rows.length ? { truncated: true, next_offset: next } : {}) }
+      // The current WeChat target also sees the same numbered visit list and
+      // back stack as the /list command (titles refreshed from live rows).
+      const wechatExtras = {}
+      if (linkedToWechat) {
+        try {
+          const link = await ledger.getLink()
+          const byId = new Map(allRows.map(r => [r.id, r]))
+          const rawRecent = Array.isArray(link?.recent) && link.recent.length ? link.recent : (link?.target?.id ? [link.target] : [])
+          const wechatRecent = rawRecent.slice(0, 20).map((entry, i) => {
+            const rec = byId.get(entry.id)
+            const item = { n: i + 1, id: entry.id, title: rec?.title || entry.title || '（未命名）', runtime: entry.runtime || rec?.runtime || '' }
+            if (entry.id === link?.target?.id) item.current = true
+            return item
+          })
+          if (wechatRecent.length) wechatExtras.wechat_recent = wechatRecent
+          const stack = Array.isArray(link?.history) ? link.history : []
+          const top = stack[stack.length - 1]
+          wechatExtras.wechat_back = top?.id ? { id: top.id, title: byId.get(top.id)?.title || top.title || '（未命名）', runtime: top.runtime || byId.get(top.id)?.runtime || '' } : null
+        } catch {}
+      }
+      return { status: 'completed', your_access: auth.level, ...wechatExtras, sessions, total: rows.length, offset, limit, ...(next < rows.length ? { truncated: true, next_offset: next } : {}) }
     }
     if (action === 'status' || action === 'grant' || action === 'revoke' || action === 'list_access') {
       if (action === 'list_access' && e.to === undefined) {

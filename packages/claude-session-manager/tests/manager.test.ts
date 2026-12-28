@@ -351,6 +351,14 @@ test('Claude 管理者：list 合并离线官方索引；create 遵循共享权�
   const backend = makeBackend()
   const current = { id: 'c1' }
   const submitted = []
+  backend.setWechatLink({
+    target: { id: 'claude:c1', title: '当前会话', runtime: 'claude' },
+    recent: [
+      { id: 'claude:c1', title: '当前会话', runtime: 'claude' },
+      { id: 'claude:old', title: '旧 Claude 会话', runtime: 'claude' },
+    ],
+    history: [{ id: 'claude:old', title: '旧 Claude 会话', runtime: 'claude' }],
+  })
   const clock = await startHost($, on, { backend, current, setup(register) {
     register('prompt.submit', ($, e) => { submitted.push(e.text); return { text: e.text } })
   } })
@@ -361,6 +369,10 @@ test('Claude 管理者：list 合并离线官方索引；create 遵循共享权�
   const listed = JSON.parse((await $.tool.call({ tool: MANAGE_FULL, action: 'list', runtime: 'claude' })).result)
   expect(listed.status).toBe('completed')
   if (!listed.sessions.some(s => s.id === 'claude:old' && s.live === false)) throw new Error('LIST_DEBUG ' + JSON.stringify(listed).slice(0, 3000))
+  // The WeChat target sees the same numbered history/back stack as /list.
+  expect(listed.wechat_recent[0]).toMatchObject({ n: 1, id: 'claude:c1', current: true })
+  expect(listed.wechat_recent[1]).toMatchObject({ n: 2, id: 'claude:old' })
+  expect(listed.wechat_back).toMatchObject({ id: 'claude:old' })
 
   const page1 = JSON.parse((await $.tool.call({ tool: MANAGE_FULL, action: 'list', runtime: 'claude', limit: 1 })).result)
   expect(page1.sessions.length).toBe(1)

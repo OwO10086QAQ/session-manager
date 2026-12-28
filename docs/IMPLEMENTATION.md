@@ -352,3 +352,12 @@
 - 自删强删：admin-daemon `removeClaudeSession` 收到 `force:true` 且占用者全部是 `claude-desktop-3p` 时先 SIGTERM→SIGKILL 掉桌面端占用进程，再走正常 delete（transcript 删除 + 桌面 local tombstone）。仅 `finalizeWechatLinkAfterTurn`（delete_self / switch delete_self 收尾）传 force；模型直接 `session_manage delete` 不 force，非桌面占用仍 needs_user。
 - 微信指令：`/help`（说明）、`/list`（link.recent 带编号）、`/switch <编号|标题片段>`、`/back`（history 回退栈）；DSH 链接状态增加 `recent` 与 `history`（每次目标变化维护，cap 20），新增 `wechatLinkService.listHistory/switchRef/back`。wechat-link 命令层分发，不经过模型。
 - 测试：Node 86 / Claude mods 17 全过；注意 Claude mods 沙箱没有 `process`（不要放 process.env 判断）；曾因脚本索引写错把 src/register.js 截断，已用 `git checkout HEAD --` 恢复并重做（教训：不要用 indexOf(-1) 切片）。
+
+## 2026-12-28 晚：有随行权的模型可见微信历史 / 编号切换 / `/delete` / 新建会话无 transcript 修复
+
+- **模型与 /list 同源**：DSH `manageList`（仅 `auth.linked`）与 Claude 侧 `list` 返回 `wechat_recent`（从 `link.recent` 取，`n` 1 起、`id`、`title` 用 `getMainRecords()`/`readAll()` 刷新、`runtime`、`current:true`）与 `wechat_back`（`history` 栈顶或 null），上限 `WECHAT_HISTORY_LIMIT = 20`。工具描述写明。
+- **switch 支持编号**：`manageSwitch` 在 `to` 为纯数字且调用者有随行权时，映射 `link.recent[n-1].id`（与 `/switch <n>` 同源），不存在返回失败；Claude 侧 switch 走 `manageOnDsh` 自动享有。
+- **`listHistory` 刷新标题**：每次 `/list` 从 `getMainRecords()` 取实时标题，历史项不再显示创建时的「（未命名）」。
+- **`/delete <编号|标题片段>`**：DSH `wechatLinkService.deleteRef`（数字→recent；标题→resolveTarget；当前目标拒绝；调 `manageDelete` 非 force；成功后从 recent/history 移除）；wechat-link `handleDeleteCmd` + 分发 + `/help` 文案。
+- **修「找不到 Claude 的 transcript」**：`deliverWechatToClaude` 不再在投递前因 `claudeTranscriptCursor()` 为空失败；先投递（live 走 deliverRequest、桌面占用走 peer.send），再轮询 transcript 文件最多 20s（80×250ms），从 offset 0 读（新文件），仍无才失败。
+- **测试**：Node 87（+微信历史测试内 list/编号 switch 断言、`/delete` 解析拒绝 1 条）/ Claude mods 17（list 测试 + `wechat_recent`/`wechat_back` 断言）；`npm run build` 成功。
