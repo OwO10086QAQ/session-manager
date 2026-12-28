@@ -1474,6 +1474,10 @@ export function apply(ctx) {
     const limit = args.limit === undefined ? 20 : args.limit
     if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100) return fail('limit 必须是 1–100 的整数。')
     if (args.cursor !== undefined && typeof args.cursor !== 'string') return fail('cursor 必须是字符串。')
+    const SEARCH_FIELDS = ['title', 'prompt', 'response', 'thinking', 'tool-call', 'tool-result']
+    if (args.fields !== undefined && (!Array.isArray(args.fields) || args.fields.length === 0 || args.fields.some(f => !SEARCH_FIELDS.includes(f)))) {
+      return fail('fields 必须是这些字段的非空数组：' + SEARCH_FIELDS.join(', '))
+    }
     const records = await getMainRecords()
     const byId = new Map(records.map(record => [record.id, record]))
     const levels = await ledger.levels()
@@ -1491,7 +1495,7 @@ export function apply(ctx) {
           try { const caps = sessionSearch.capabilities?.(); if (caps && caps.enabled === false) enabled = false } catch {}
           if (enabled) {
             try {
-              const out = await sessionSearch.search({ query: q, limit }, { preferContentExcerpt: true })
+              const out = await sessionSearch.search({ query: q, limit, ...(args.fields ? { fields: args.fields } : {}) }, { preferContentExcerpt: true })
               const next = []
               for (const hit of out?.items || []) {
                 const rawId = String(hit?.sessionId || '')
@@ -2369,18 +2373,32 @@ export function apply(ctx) {
 
   async function manageSwitch(args, auth) {
     if (!auth.linked) return fail('只有当前连着微信的会话可以切换微信会话。')
-    if (typeof args.to !== 'string' || !args.to.trim()) return fail('缺少 to：要切到的会话 ID 或唯一标题。')
-    const resolved = await resolveTarget({ to: args.to, workspace: args.workspace })
+    let to = args.to
+    let contentMatch = null
+    if ((typeof to !== 'string' || !to.trim()) && typeof args.query === 'string' && args.query.trim()) {
+      const q = args.query.trim()
+      const searched = await manageSearch({ query: q, runtime: args.runtime, fields: args.fields, workspace: args.workspace, limit: args.limit === undefined ? 5 : args.limit }, auth)
+      if (searched.status !== 'completed') return searched
+      const hits = (searched.results || []).filter(result => result.id !== auth.actorKey)
+      if (hits.length === 0) return { status: 'unreachable', reason: '没有找到内容匹配的会话：' + q, retryable: true, hint: '可以换关键词、加 workspace，或先 session_manage search 看候选。' }
+      if (hits.length > 1) {
+        return { status: 'needs_user', reason: '内容匹配到多个会话，未切换；请给更具体的关键词或直接给 to=会话ID。', candidates: hits.slice(0, 5).map(hit => ({ id: hit.id, title: hit.title, runtime: hit.runtime, workspace: hit.workspace, last_activity_text: hit.last_activity_text || null, snippet: hit.snippet, match_field: hit.match_field || null })), total_matches: hits.length, search: { query: q, fields: args.fields || null, mode: searched.search_mode } }
+      }
+      contentMatch = hits[0]
+      to = hits[0].id
+    }
+    if (typeof to !== 'string' || !to.trim()) return fail('缺少 to 或 query：要切到的会话 ID/唯一标题，或用 query 按聊过的内容找会话。')
+    const resolved = await resolveTarget({ to, workspace: args.workspace })
     if (!resolved.ok) return resolved.out
     const target = resolved.record
     const latest = await ledger.getLink('wechat')
     if (!latest || latest.target?.id !== auth.actorKey || latest.pendingDelete) return fail('微信连接已改变，未切换。')
-    if (target.id === auth.actorKey) return { status: 'completed', changed: false, to: target.id, note: '微信已经在这个会话。' }
+    if (target.id === auth.actorKey) return { status: 'completed', changed: false, to: target.id, note: '微信已经在这个会话。', ...(contentMatch ? { matched_by: 'content', content_query: args.query.trim() } : {}) }
     if (target.archived) return fail('目标已归档，不能切过去。')
     const nextTarget = linkTargetFromRecord(target)
     await ledger.setLink('wechat', { ...latest, target: nextTarget, updatedAt: Date.now() })
     try { await syncAll() } catch {}
-    return { status: 'completed', changed: true, to: target.id, session: publicSession(target, await ledger.levelOf(target.id)), link_target: nextTarget, note: '已切换微信会话。下一条微信消息会发给新会话；本轮回复仍回到当前微信聊天。' }
+    return { status: 'completed', changed: true, to: target.id, session: publicSession(target, await ledger.levelOf(target.id)), link_target: nextTarget, note: '已切换微信会话。下一条微信消息会发给新会话；本轮回复仍回到当前微信聊天。', ...(contentMatch ? { matched_by: 'content', content_query: args.query.trim(), match_field: contentMatch.match_field || null, match_snippet: contentMatch.snippet || null } : {}) }
   }
 
   async function manageDeleteSelf(args, auth) {
@@ -2780,7 +2798,7 @@ export function apply(ctx) {
     if (auth.error) return auth.error
     const allowedByAction = {
       list: ['action', 'query', 'workspace', 'runtime', 'include_archived', 'limit', 'offset'],
-      search: ['action', 'query', 'workspace', 'runtime', 'limit', 'cursor'],
+      search: ['action', 'query', 'workspace', 'runtime', 'limit', 'cursor', 'fields'],
       status: ['action', 'to', 'workspace'],
       fork: ['action', 'to', 'workspace', 'title', 'at_seq'],
       rename: ['action', 'to', 'workspace', 'title'],
@@ -2792,7 +2810,7 @@ export function apply(ctx) {
       archive: ['action', 'to', 'workspace'],
       unarchive: ['action', 'to', 'workspace'],
       delete: ['action', 'to', 'workspace'],
-      switch: ['action', 'to', 'workspace'],
+      switch: ['action', 'to', 'workspace', 'query', 'fields', 'runtime', 'limit'],
       delete_self: ['action'],
       send_file: ['action', 'path', 'paths'],
       grant: ['action', 'to', 'level', 'workspace'],
@@ -2855,19 +2873,20 @@ export function apply(ctx) {
 
   const sessionManage = {
     name: 'session_manage',
-    description: '管理已授权给你的主会话（DSH 或已接入的 Claude Code）；一次只做一个 action。当前微信连接的会话有「随行权」：可用 list / list_workspaces / search / status / create / switch / delete_self / send_file；switch(to) 把微信连接切到另一个已有会话（下条微信消息生效；to 可直接给唯一标题/子串，不必先 list；返回的 session/link_target 即确认，无需再读 ledger），delete_self 在本轮回复发出后删除当前会话。随行权不能 grant/revoke，也不能删别的会话。send_file(path|paths) 把同机文件真正发到当前微信聊天（仅连接目标）；给另一个会话发文件用 session_task 的 files（只传绝对路径，不复制）。list 可按 query/workspace/runtime 查主会话（include_archived 可含归档；limit/offset 分页，带 last_activity_at、本地可读 last_activity_text，当前微信目标带 current_wechat_target:true）；status(to) 省略 to 可看当前微信目标；search 按 query 搜会话内容（DSH 全文搜索；索引不可用时扫描 user/assistant 消息，返回 snippet；Claude 匹配 title/aliases metadata + transcript 正文（逐会话扫描））；list_workspaces 按 DSH 注册工作区 + Claude cwd 分组（含空 DSH 工作区、未归属会话；每区 sessions 按最近活动新→旧、含 archived 标记；claude_desktop_workspaces 另列 Claude Desktop local 索引的文件夹，session 的 desktop_local 表示是否在该索引）；status(to)；rename(to, title) 改已有会话标题（保留当前访问档位前缀）；fork(to, at_seq?, title?) 分叉一个 DSH 会话：默认切在最近已完成轮次，at_seq 可指定源事件 seq（含边界）；省略 title 时按源标题 (1) 递增；create 的 runtime 可为 dsh 或 claude（默认 dsh），一次给 workspace、title、mode、permission、model、provider、reasoning_effort，并可在同一调用里附 message 发首条请求。create 还可选 access=none|contact|manage（默认 none）：会话建好后由你转授，不能高于自己；新建本身不会自动获得工具。create 的默认执行权限与上限由用户的插件设置「管理会话创建的会话的默认权限」决定（默认 full：DSH 完全权限 / Claude bypassPermissions；也可设为工作区可写或只读）；不比较管理者自己的权限。省略 permission 用该设置；显式 permission 可更低或等同上限，超过会 needs_user 并提示用户去设置调整。mode/provider 在 Claude 无同义能力时返回 unsupported。stop/resume/archive/unarchive/delete 已接入两宿主；Claude 的 create 使用 Claude Code 官方后台主会话（cli 来源），新目录会自动创建并接受该目录的 Workspace trust，新会话会出现在普通 /resume，并写入 Claude Desktop 的 claude-code-sessions local 索引（桌面侧栏显示，返回 desktop_visible）；DSH 的 create 给未注册绝对路径会先 mkdir 再建工作区。stop 对 SDK 持有的会话只停当前轮，对上述后台主会话停止该后台进程但保留对话（可 resume），都不碰外部活终端；release 仅对由 Claude 管理进程持有且不忙、没有待办请求的 Claude 会话生效（停止/关闭它并交还，记录、UUID、授权保留，之后终端可 resume），DSH 会话不支持 release；resume 对后台主会话用同一 UUID 恢复，其他情况只在无其他活进程（含普通 Claude 终端的活动索引）时单主恢复；delete 永久删除目标会话（不可恢复）：先停住活动轮次，再释放活 Agent、移出工作区、删会话存储/投影缓存并撤销测试授权；不能删除自己，正在外部终端占用的 Claude 会话会和退。Claude 目标删除时还会移除其桌面 local 记录并写 deleted_ 墓碑；rename 与 archive/unarchive 会同步 Claude Desktop local 记录的 title/isArchived。grant(to,level=contact|manage)、revoke(to) 只动自己发出的授权，list_access 可跨宿主。不能改已有会话的设置；联络档也可用 session_workspaces 只读目录。',
+    description: '管理已授权给你的主会话（DSH 或已接入的 Claude Code）；一次只做一个 action。当前微信连接的会话有「随行权」：可用 list / list_workspaces / search / status / create / switch / delete_self / send_file；switch(to) 把微信连接切到另一个已有会话（下条微信消息生效；to 可直接给唯一标题/子串，不必先 list；返回的 session/link_target 即确认，无需再读 ledger）。switch 也可省略 to、给 query 按对话内容找（官方 sessionSearch：用户/AI 说过的话，可加 fields 指定 response 只找 AI 回复；唯一命中才切，多命中返回 candidates）；search(query, fields, runtime) 返回 snippet/match_field/has_more/complete，delete_self 在本轮回复发出后删除当前会话。随行权不能 grant/revoke，也不能删别的会话。send_file(path|paths) 把同机文件真正发到当前微信聊天（仅连接目标）；给另一个会话发文件用 session_task 的 files（只传绝对路径，不复制）。list 可按 query/workspace/runtime 查主会话（include_archived 可含归档；limit/offset 分页，带 last_activity_at、本地可读 last_activity_text，当前微信目标带 current_wechat_target:true）；status(to) 省略 to 可看当前微信目标；search 按 query 搜会话内容（DSH 全文搜索；索引不可用时扫描 user/assistant 消息，返回 snippet；Claude 匹配 title/aliases metadata + transcript 正文（逐会话扫描））；list_workspaces 按 DSH 注册工作区 + Claude cwd 分组（含空 DSH 工作区、未归属会话；每区 sessions 按最近活动新→旧、含 archived 标记；claude_desktop_workspaces 另列 Claude Desktop local 索引的文件夹，session 的 desktop_local 表示是否在该索引）；status(to)；rename(to, title) 改已有会话标题（保留当前访问档位前缀）；fork(to, at_seq?, title?) 分叉一个 DSH 会话：默认切在最近已完成轮次，at_seq 可指定源事件 seq（含边界）；省略 title 时按源标题 (1) 递增；create 的 runtime 可为 dsh 或 claude（默认 dsh），一次给 workspace、title、mode、permission、model、provider、reasoning_effort，并可在同一调用里附 message 发首条请求。create 还可选 access=none|contact|manage（默认 none）：会话建好后由你转授，不能高于自己；新建本身不会自动获得工具。create 的默认执行权限与上限由用户的插件设置「管理会话创建的会话的默认权限」决定（默认 full：DSH 完全权限 / Claude bypassPermissions；也可设为工作区可写或只读）；不比较管理者自己的权限。省略 permission 用该设置；显式 permission 可更低或等同上限，超过会 needs_user 并提示用户去设置调整。mode/provider 在 Claude 无同义能力时返回 unsupported。stop/resume/archive/unarchive/delete 已接入两宿主；Claude 的 create 使用 Claude Code 官方后台主会话（cli 来源），新目录会自动创建并接受该目录的 Workspace trust，新会话会出现在普通 /resume，并写入 Claude Desktop 的 claude-code-sessions local 索引（桌面侧栏显示，返回 desktop_visible）；DSH 的 create 给未注册绝对路径会先 mkdir 再建工作区。stop 对 SDK 持有的会话只停当前轮，对上述后台主会话停止该后台进程但保留对话（可 resume），都不碰外部活终端；release 仅对由 Claude 管理进程持有且不忙、没有待办请求的 Claude 会话生效（停止/关闭它并交还，记录、UUID、授权保留，之后终端可 resume），DSH 会话不支持 release；resume 对后台主会话用同一 UUID 恢复，其他情况只在无其他活进程（含普通 Claude 终端的活动索引）时单主恢复；delete 永久删除目标会话（不可恢复）：先停住活动轮次，再释放活 Agent、移出工作区、删会话存储/投影缓存并撤销测试授权；不能删除自己，正在外部终端占用的 Claude 会话会和退。Claude 目标删除时还会移除其桌面 local 记录并写 deleted_ 墓碑；rename 与 archive/unarchive 会同步 Claude Desktop local 记录的 title/isArchived。grant(to,level=contact|manage)、revoke(to) 只动自己发出的授权，list_access 可跨宿主。不能改已有会话的设置；联络档也可用 session_workspaces 只读目录。',
     parameters: {
       type: 'object',
       properties: {
         action: { type: 'string', enum: ['list', 'list_workspaces', 'search', 'status', 'create', 'fork', 'rename', 'stop', 'release', 'resume', 'archive', 'unarchive', 'delete', 'switch', 'delete_self', 'send_file', 'grant', 'revoke', 'list_access'] },
         to: { type: 'string', description: '目标主会话的稳定 ID 或唯一标题/标题子串（唯一匹配即可，直接传，不必先 list；status 省略 to=当前微信目标）。' },
         workspace: { type: 'string', description: '工作区名或路径：按标题匹配目标时作限定；list 时作筛选；create 时指定新会话所在工作区。create DSH 时，给一个已存在但未注册的绝对目录路径会先新建并注册该 DSH 工作区。' },
-        query: { type: 'string', description: 'list：按标题、ID 或工作区筛选的子串。' },
+        query: { type: 'string', description: 'list：按标题、ID 或工作区筛选的子串；search：会话内容全文；switch（省略 to 时）：按内容搜唯一会话直接切。官方 sessionSearch 是大小写折叠的子串匹配，不是语义向量——自然语言请提炼 1–2 个关键词。' },
         runtime: { type: 'string', description: 'list：dsh、claude 或 all；create：dsh 或 claude（省略用本宿主）。' },
         include_archived: { type: 'boolean', description: 'list：是否也列出已归档会话。' },
         limit: { type: 'integer', minimum: 1, maximum: 200, description: 'list：每页条数，默认 50，最大 200。' },
         offset: { type: 'integer', minimum: 0, description: 'list：分页偏移，默认 0；用返回的 next_offset 翻页。' },
-        cursor: { type: 'string', description: 'search：DSH 全文搜索的上一页 next_cursor。' },
+        cursor: { type: 'string', description: 'search：DSH 旧全文搜索的上一页 next_cursor（新 sessionSearch 不支持 cursor；要更多可调大 limit）。' },
+        fields: { type: 'array', items: { type: 'string', enum: ['title', 'prompt', 'response', 'thinking', 'tool-call', 'tool-result'] }, description: 'search/switch(query)：只搜这些字段；prompt=用户说过的话，response=AI 回复，title=标题等。省略=默认全字段。' },
         brief: { type: 'boolean', description: 'list_workspaces：true 只回精简会话字段（id/title/runtime/live/archived/access/last_activity_at/desktop_local）；默认 false 全量。session_workspaces 工具默认 true。' },
         title: { type: 'string', description: 'create/fork/rename：会话标题（rename 必填，长度≤200）；fork 省略时按源标题 (1) 递增。' },
         at_seq: { type: 'integer', minimum: 0, description: 'fork：可选，源会话某个事件的 seq（含边界）。省略时取最近已完成轮次；分叉可含正在进行的轮次（宿主会补 closers）。' },

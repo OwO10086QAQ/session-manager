@@ -1100,6 +1100,30 @@ test('session_manage search：DSH 全文 snippet/cursor + Claude metadata fallba
   assert.equal(empty.status, 'failed')
 })
 
+test('switch(query)：按内容搜到唯一目标（排除自己）并切换；fields 透传', async t => {
+  const h = await harness()
+  t.after(() => h.cleanup())
+  await h.ledger.grantByUser('dsh:a', 'manage')
+  await h.ledger.setLink('wechat', { version: 1, target: wechatLinkTarget('dsh:a', '甲主会话', '/work/a', '工作区甲', 'ws-a') })
+  await until(() => !!h.tool(h.a, 'session_manage'), '管理工具')
+  let captured = null
+  h.sessionSearch = { capabilities: () => ({ enabled: true }), search: async (query, options) => { captured = { query, options }; return { items: [
+    { sessionId: 'a', match: { field: 'prompt', snippet: '当前会话也提到这个话题', time: 8, seq: 1 } },
+    { sessionId: 'b', match: { field: 'response', snippet: '…昨天聊过的话题的 AI 回复…', time: 9, seq: 2 } },
+  ], hasMore: false, complete: true } } }
+  const out = await h.invoke(h.a, 'session_manage', { action: 'switch', query: '昨天的话题', fields: ['response'] })
+  assert.equal(out.status, 'completed')
+  assert.equal(out.changed, true)
+  assert.equal(out.to, 'dsh:b')
+  assert.equal(out.matched_by, 'content')
+  assert.equal(out.content_query, '昨天的话题')
+  assert.equal(out.match_field, 'response')
+  assert.equal(captured.query.query, '昨天的话题')
+  assert.deepEqual(captured.query.fields, ['response'])
+  assert.equal(captured.query.limit, 5)
+  assert.equal((await h.ledger.getLink('wechat')).target.id, 'dsh:b')
+})
+
 test('search fallback：session-query 索引被禁用时扫描 readSession 事件，带 snippet/time/seq', async t => {
   const h = await harness()
   t.after(() => h.cleanup())
@@ -1150,6 +1174,9 @@ test('session_manage search：优先 ctx.sessionSearch 新服务（snippet/match
   assert.match(hit.snippet, /话题甲/)
   assert.equal(out.has_more, true)
   assert.equal(out.complete, true)
+
+  await h.invoke(h.a, 'session_manage', { action: 'search', query: '话题甲', runtime: 'dsh', limit: 5, fields: ['response'] })
+  assert.deepEqual(captured.query.fields, ['response'])
 })
 
 const wechatLinkTarget = (id, title, cwd, workspace, workspaceId) => ({

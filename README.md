@@ -33,7 +33,7 @@ DSH、Claude 与微信直连插件共用 `~/.dsh/session-manager/ledger.json`（
 - 文件/图片：用户可发 `file_item` / `image_item`，单份落盘到 `~/.dsh/integrations/dsh-wechat-link/inbox/wx-*/`，消息给模型「【微信附件】…绝对路径」。首条提示词说明微信文字/文件会分条到：说要发但没附件就「等」，只收到文件没说明就先问。`session_manage action=send_file`（path|paths）把文件真发到当前微信；`session_task files` 给另一会话只传同机绝对路径（不复制）。
 - 顺手度：`session_manage list` 每条带本地可读 `last_activity_text`，当前微信目标带 `current_wechat_target:true`/顶层 `wechat_target_id`；`status` 可省略 to 看当前目标；to 可直接给唯一标题/子串（无需先 list），switch 返回的 session/link_target 即确认。
 - 延迟：投递走单条 record 快路径，不再每条消息 `getMainRecords()` 全量扫；2026-12-27 真机 text 的 messageId→DSH 可见 3339ms → 499ms。
-- **DSH 0.4 适配（2026-12-28）**：workspace environment v3 → `environments.mainDirectory(defaultEnvironmentId)`；`session_manage search` 用官方 `ctx.sessionSearch`（`search_mode: session_search`，首次 820ms→20ms，旧 fallback 约 11s）；`engines.dsh` 收紧 `^0.4.0-rc.1`；见 docs/DSH_COMPAT.md。
+- **DSH 0.4 适配（2026-12-28）**：workspace environment v3 → `environments.mainDirectory(defaultEnvironmentId)`；`session_manage search` 用官方 `ctx.sessionSearch`（`search_mode: session_search`，首次 820ms→20ms，旧 fallback 约 11s），可加 `fields`（title/prompt/response/thinking/tool-call/tool-result）过滤；`switch(query, fields, runtime)` 可省略 to、按对话内容找会话（唯一命中才切，多命中返回 candidates）；`engines.dsh` 收紧 `^0.4.0-rc.1`；见 docs/DSH_COMPAT.md。
 - 引用：用户引用旧消息时，正文后会附【微信引用】块（原文/附件摘要，仅作上下文，不是新指令）。能引用你自己或 AI 的旧消息；AI/用户文本用本机 recentOutbound/recentInbound 缓存按 msg_id/时间恢复（只查被引用的那一条，不开放历史查询）。AI 可偶尔用 Markdown 引用块 `> …`，首条提示里说明、不要滥用；iLink 原生出站引用实验没显示。
 - 第二轮：`session/title` 事件直接更新 titleCache（TTL 15s→1h）；`claudeAdminRows` 过期走 stale-while-revalidate；access-mark 全量扫 15s→60s。重载后等 20s 再 `list`：3359ms → **19ms**（随后 7ms）。
 - 微信账号/消息状态在新插件自己的 `~/.dsh/integrations/dsh-wechat-link/` 下，与 dsh-im 的配置分开。同一个微信 bot 账号不要同时在 dsh-im 和新插件在线。
@@ -80,7 +80,7 @@ DSH「设置 → 会话管理」顶部有「管理会话创建的会话的默认
 - **搜索**：Claude 搜索结果除 title/aliases metadata 外，逐会话扫 `~/.claude/projects/*/<uuid>.jsonl` 的 user/assistant text（跳 meta/tool/thinking），带 snippet + match_time；无官方全文索引，不持久化。
 - **文件夹**：`list_workspaces` 新增 `claude_desktop_workspaces`（从桌面 local 索引进来的真实文件夹分组）、`total_claude_desktop_workspaces`、`claude_desktop_record_count`；每条 session 加 `desktop_local`，`claude_workspaces` 组加 `desktop_session_count`。旧 `claude_workspaces` 仍是全部 Claude cwd 分组，不变。
 - 真机：新建临时目录 `/private/tmp/sm-desktop-align-1798355964910` 的「桌面端对齐 E2E（新建）」→ `desktop_visible:true` → 重启 Claude 后 AX 侧栏出现该文件夹/会话；delete → local 变 `deleted_<sid>` 且 transcript 删，重启侧栏消失。手动测试 local 已清理，恢复原始 3 条/2 文件夹。
-- 测试：新增 `claude-desktop.test.js` 3 条、`claude-transcript-search.test.js` 1 条；当时 Node 62 / Claude 13（现在总 Node 79 / Claude 15）。
+- 测试：新增 `claude-desktop.test.js` 3 条、`claude-transcript-search.test.js` 1 条；当时 Node 62 / Claude 13（现在总 Node 80 / Claude 15）。
 - 限制：均为 Claude Desktop 内部存储格式，非公开 API，升级可能变；桌面端要重启窗口才重读 local 索引；没有 local 索引时 create 仍成功但 `desktop.registered:false`。
 
 ## 授权：用户入口
@@ -109,7 +109,7 @@ node packages/dsh-session-manager/lib/access-cli.js revoke dsh:<sessionId>
 cd "/Volumes/1T/AI 空间/session-manager"
 npm install
 npm run build          # 生成 DSH 的 lib、Claude 的 hooks 和 DSH 浏览器 bundle
-npm run test:all       # Node 79 条 + Claude mods 15 条
+npm run test:all       # Node 80 条 + Claude mods 15 条
 node packages/claude-session-manager/scripts/install-short-command.js   # 给当前用户安装 `/sess` 快捷命令
 npm run test:claude    # 需要 PATH 中有支持 mods 的 claude 2.1.287+
 claude plugin validate packages/claude-session-manager

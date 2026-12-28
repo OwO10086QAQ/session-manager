@@ -324,3 +324,8 @@
 - 修 workspace：`src/dsh-compat.js` 的 `workspaceMainDirectoryOf` 优先 `ctx.workspaceRegistry.environments.mainDirectory`、缺时回退旧 `.path`；全部 `.path` 调用替换（create 返回的 workspace/paths、list_workspaces、Claude create cwd 解析等）。getMainRecords/resolveWorkspace 不再凭 cwd 推断工作区成员，信 `sessionIds`（0.4 新语义）。真机 `list_workspaces.path` 空值（旧 bug）恢复为 `/Volumes/1T/AI 空间`。
 - 新功能：`session_manage search` 用 `ctx.sessionSearch.search({query,limit}, {preferContentExcerpt:true})` 映射 snippet/match_field/has_more/complete；旧 `sessionQuery.searchSessions`/扫描保留 fallback（无服务、禁用、带 cursor）。真机：旧 fallback 11.3s（scan）→ session_search 首次 820ms → 20ms，`match_field:prompt`；`complete:false` 为历史索引仍补。
 - 稳定性：`dsh-compat.js` 集中可选服务/字段适配；`engines.dsh ^0.4.0-rc.1`（0.5 起明确 refuse 而非静默半坏）；测试 79（+new/old workspace 2、sessionSearch 1） / Claude 15；`docs/DSH_COMPAT.md` 记录升级清单/用到的 surface/脆弱面。
+
+### 内容搜索切会话（session_manage search fields / switch query）
+- `session_manage search` 新增 `fields` 数组（title/prompt/response/thinking/tool-call/tool-result），透传给 `ctx.sessionSearch.search`；结果带 `match_field`、`has_more`、`complete`。
+- `session_manage switch` 可省略 `to` 传 `query`（+`fields`/`runtime`/`limit`）：内容搜索后排除当前目标；唯一命中直接切并回 `matched_by:'content'`/`content_query`/`match_field`/`match_snippet`；多命中返回 `needs_user` + `candidates`（含 snippet/match_field）；0 命中 `unreachable`。`session_manage` 描述已教 AI 把自然语言提炼成 1–2 个关键词（官方 sessionSearch 是大小写折叠子串，不是语义向量）。
+- 测试 80（+switch(query)/fields 1 条，并扩展 sessionSearch 快路径测试断言 fields 透传）/ Claude 15；build 通过。真机 0.4.0-rc.1 验证：`fields:['response']` 命中 `match_field:response`、`fields:['title']` 不命中正文；`switch(query:'微信')` 命中 4 个 → `needs_user` + candidates，未发生切换；`search` 81ms。
