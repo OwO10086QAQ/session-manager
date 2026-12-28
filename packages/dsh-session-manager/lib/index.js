@@ -3721,6 +3721,9 @@ function apply(ctx) {
       return { status: "completed", changed: false, to: target.id, note: "\u5FAE\u4FE1\u5DF2\u7ECF\u5728\u8FD9\u4E2A\u4F1A\u8BDD\u3002", ...contentMatch ? { matched_by: "content", content_query: args.query.trim() } : {} };
     }
     if (target.archived) return fail("\u76EE\u6807\u5DF2\u5F52\u6863\uFF0C\u4E0D\u80FD\u5207\u8FC7\u53BB\u3002");
+    if (target.runtime === "claude" && !target.live && !(Array.isArray(target.occupied_by) && target.occupied_by.length)) {
+      return { status: "needs_user", to: target.id, target: { id: target.id, title: target.title || "", runtime: "claude" }, retryable: true, reason: "\u76EE\u6807 Claude \u4F1A\u8BDD\u5F53\u524D\u6CA1\u6709\u6D3B\u8FDB\u7A0B\uFF08\u6CA1\u5728 Claude Desktop \u91CC\u6253\u5F00\uFF0C\u4E5F\u4E0D\u662F\u540E\u53F0\u4F1A\u8BDD\uFF09\uFF1B\u6CA1\u6709\u5207\u6362\u5FAE\u4FE1\u8FDE\u63A5\u3002\u8BF7\u5148\u5728 Claude Desktop \u6253\u5F00\u5B83\uFF0C\u6216\u8BA9\u5B83\u5728\u540E\u53F0\u8FD0\u884C\u540E\u518D\u5207\u3002", hint: "\u4E5F\u53EF\u4EE5\u5728 Claude Desktop \u65B0\u5F00\u4E00\u4E2A\u4F1A\u8BDD\uFF0C\u6216\u7531\u5F53\u524D\u4F1A\u8BDD\u7528 session_manage resume \u628A\u5B83\u6062\u590D\u6210\u540E\u53F0\u4F1A\u8BDD\u540E\u518D\u5207\u3002" };
+    }
     const nextTarget = linkTargetFromRecord(target);
     const deleteSelf = args.delete_self === true;
     await ledger.setLink("wechat", { ...latest, target: nextTarget, updatedAt: Date.now(), ...deleteSelf ? { pendingDelete: { id: auth.actorKey, at: Date.now() } } : {} });
@@ -3882,7 +3885,7 @@ function apply(ctx) {
       }
       return { status: "completed", reply: result.reply, to: record.id };
     }
-    return { status: "unreachable", reason: "\u8FD9\u4E2A Claude \u4F1A\u8BDD\u5F53\u524D\u6CA1\u6709\u6D3B\u8FDB\u7A0B\u3002", to: record.id };
+    return { status: "unreachable", reason: "\u8FD9\u4E2A Claude \u4F1A\u8BDD\u5F53\u524D\u6CA1\u6709\u6D3B\u8FDB\u7A0B\uFF08\u6CA1\u5728 Claude Desktop \u6253\u5F00\uFF09\u3002\u8BF7\u5148\u5728 Claude Desktop \u6253\u5F00\u5B83\uFF1B\u6216\u53D1 /new \u65B0\u5EFA\u4E00\u4E2A DSH \u4F1A\u8BDD\u3002", to: record.id };
   }
   async function recreateWechatTarget(link) {
     const prev = link.target || {};

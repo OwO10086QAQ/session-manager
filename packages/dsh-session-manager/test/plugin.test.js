@@ -1230,6 +1230,20 @@ test('switch(delete_self:true)：切走后本轮回复后删除旧会话，保�
   assert.equal(afterFail.pendingDelete || null, null, '删除失败不能留下永不清理的 pendingDelete')
 })
 
+test('switch：目标 Claude 会话没有活进程（未在桌面打开、也不是后台会话）时拒绝切换且连接不变', async t => {
+  const h = await harness()
+  t.after(() => h.cleanup())
+  await h.ledger.grantByUser('dsh:a', 'manage')
+  await h.ledger.setLink('wechat', { version: 1, target: wechatLinkTarget('dsh:a', '甲主会话', '/work/a', '工作区甲', 'ws-a') })
+  await publishPresence({ runtime: 'claude', id: 'claude:csleep', rawId: 'csleep', title: '睡着的 Claude', cwd: '/work/csleep', live: false }, process.env)
+  await until(() => !!h.tool(h.a, 'session_manage'), '管理工具')
+  const out = await h.invoke(h.a, 'session_manage', { action: 'switch', to: 'claude:csleep' })
+  assert.equal(out.status, 'needs_user')
+  assert.match(out.reason, /没有活进程/)
+  const link = await h.ledger.getLink('wechat')
+  assert.equal(link.target.id, 'dsh:a', '微信连接不应被切到死目标')
+})
+
 const wechatLinkTarget = (id, title, cwd, workspace, workspaceId) => ({
   id, runtime: 'dsh', rawId: id.slice(4), title, cwd,
   workspace: workspace || '', workspaceId: workspaceId || '', workspacePath: cwd || '',

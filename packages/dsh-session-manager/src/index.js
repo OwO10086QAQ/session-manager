@@ -2415,6 +2415,12 @@ export function apply(ctx) {
       return { status: 'completed', changed: false, to: target.id, note: '微信已经在这个会话。', ...(contentMatch ? { matched_by: 'content', content_query: args.query.trim() } : {}) }
     }
     if (target.archived) return fail('目标已归档，不能切过去。')
+    // A Claude session with no live process and no desktop occupant cannot receive
+    // anything: switching would leave WeChat pointing at a dead target. Refuse and
+    // keep the current (working) link instead.
+    if (target.runtime === 'claude' && !target.live && !(Array.isArray(target.occupied_by) && target.occupied_by.length)) {
+      return { status: 'needs_user', to: target.id, target: { id: target.id, title: target.title || '', runtime: 'claude' }, retryable: true, reason: '目标 Claude 会话当前没有活进程（没在 Claude Desktop 里打开，也不是后台会话）；没有切换微信连接。请先在 Claude Desktop 打开它，或让它在后台运行后再切。', hint: '也可以在 Claude Desktop 新开一个会话，或由当前会话用 session_manage resume 把它恢复成后台会话后再切。' }
+    }
     const nextTarget = linkTargetFromRecord(target)
     const deleteSelf = args.delete_self === true
     // delete_self=true lets one call do both halves of "switch away and drop
@@ -2555,7 +2561,7 @@ export function apply(ctx) {
       try { await ledger.updateRequest(requestId, { status: 'completed', finishedAt: Date.now() }) } catch {}
       return { status: 'completed', reply: result.reply, to: record.id }
     }
-    return { status: 'unreachable', reason: '这个 Claude 会话当前没有活进程。', to: record.id }
+    return { status: 'unreachable', reason: '这个 Claude 会话当前没有活进程（没在 Claude Desktop 打开）。请先在 Claude Desktop 打开它；或发 /new 新建一个 DSH 会话。', to: record.id }
   }
 
   async function recreateWechatTarget(link) {
