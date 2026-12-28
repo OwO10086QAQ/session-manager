@@ -4110,15 +4110,23 @@ function apply(ctx) {
         }
         return { ...outcome, pending: false, cleared: true };
       }
-      const latest = await ledger.getLink("wechat");
-      if (latest?.pendingDelete?.id === pendingId) await ledger.setLink("wechat", { ...latest, pendingDelete: null, updatedAt: Date.now() });
+      const latest2 = await ledger.getLink("wechat");
+      if (latest2?.pendingDelete?.id === pendingId) await ledger.setLink("wechat", { ...latest2, pendingDelete: null, updatedAt: Date.now() });
       try {
         await syncAll();
       } catch {
       }
       return { ...outcome, pending: false, cleared: false };
     }
-    return { ...outcome || {}, status: outcome?.status || "failed", pending: true };
+    const latest = await ledger.getLink("wechat");
+    if (latest?.pendingDelete?.id === pendingId) {
+      await ledger.setLink("wechat", { ...latest, pendingDelete: null, updatedAt: Date.now() });
+    }
+    try {
+      await syncAll();
+    } catch {
+    }
+    return { ...outcome || {}, status: outcome?.status || "failed", pending: false, pending_cleared: true };
   }
   function setWechatPushSink(sink) {
     const registered = typeof sink === "function" ? sink : null;

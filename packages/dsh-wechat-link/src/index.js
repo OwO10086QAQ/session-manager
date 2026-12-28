@@ -574,7 +574,11 @@ export function apply(ctx) {
     }
     try {
       const fin = await linkService.finalizeTurn()
-      if (fin?.deleted) await reply(message, '当前会话已删除。下一条消息会自动新建。')
+      // `cleared` means the *linked* session was deleted (delete_self). A
+      // switch(delete_self:true) deletes the old session while the new link
+      // stays, so it must not claim the current session is gone.
+      if (fin?.deleted && fin?.cleared) await reply(message, '当前会话已删除。下一条消息会自动新建。')
+      else if (fin?.pending_cleared) await reply(message, '会话没有删掉：' + (fin.reason || fin.status || '未知原因'))
     } catch (error) { logWarn('微信插件：结束本轮清理失败', error) }
     await saveStore()
   }

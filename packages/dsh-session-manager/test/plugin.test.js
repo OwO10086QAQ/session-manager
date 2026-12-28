@@ -1221,6 +1221,13 @@ test('switch(delete_self:true)：切走后本轮回复后删除旧会话，保�
   // 目标就是自己时拒绝切换并删除自己
   const self = await h.invoke(h.b, 'session_manage', { action: 'switch', to: 'dsh:b', delete_self: true })
   assert.equal(self.status, 'failed')
+  // 删除失败时清掉 pendingDelete，避免卡住后续切换
+  await h.ledger.setLink('wechat', { version: 1, target: wechatLinkTarget('dsh:b', '乙目标', '/work/b', '工作区乙', 'ws-b'), pendingDelete: { id: 'dsh:ghost', at: Date.now() } })
+  const failFin = await h.provided.sessionManagerWechatLink.finalizeTurn()
+  assert.equal(failFin.pending_cleared, true)
+  const afterFail = await h.ledger.getLink('wechat')
+  assert.equal(afterFail.target.id, 'dsh:b')
+  assert.equal(afterFail.pendingDelete || null, null, '删除失败不能留下永不清理的 pendingDelete')
 })
 
 const wechatLinkTarget = (id, title, cwd, workspace, workspaceId) => ({

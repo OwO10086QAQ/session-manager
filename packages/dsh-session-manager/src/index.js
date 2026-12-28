@@ -2753,7 +2753,15 @@ export function apply(ctx) {
       try { await syncAll() } catch {}
       return { ...outcome, pending: false, cleared: false }
     }
-    return { ...(outcome || {}), status: outcome?.status || 'failed', pending: true }
+    // The delete did not run (for example admin.delete refuses a Claude
+    // Desktop-occupied session). Drop the pending mark so a stale entry cannot
+    // block later switches, and tell the chat through pending_cleared.
+    const latest = await ledger.getLink('wechat')
+    if (latest?.pendingDelete?.id === pendingId) {
+      await ledger.setLink('wechat', { ...latest, pendingDelete: null, updatedAt: Date.now() })
+    }
+    try { await syncAll() } catch {}
+    return { ...(outcome || {}), status: outcome?.status || 'failed', pending: false, pending_cleared: true }
   }
 
   // Outbound sink registered by dsh-wechat-link: pushes that originate on the
