@@ -317,3 +317,10 @@
 - **AI 原生出站引用**：试过在 sendmessage 的 text item 加 `ref_msg`（服务端 ret 0、返回 message_id），但微信客户端不显示引用气泡；官方 openclaw-weixin 也只读入站 ref_msg。暂按不支持处理，用 Markdown 引用块回退。
 - 测试：Node 76（新 `微信引用匹配` 回归 + 首条 hint 断言），Claude 15 全过。
 - **真机确认（23:00 截图）**：AI 的 `>` 引用块在微信渲染为左侧竖线引用样式，Markdown 引用回退可行。
+
+## 2026-12-28：DSH 0.4.0-rc.1 兼容（0.3.0-rc.5 → 0.4.0-rc.1）
+
+- 读取当前 GLOBAL `@deepseek-ai/dsh` 0.4.0-rc.1 的 upgrade-guide v0.4.0-alpha.1/2/3。命中：**workspace environment v3**（Workspace.path/status 删除 → environments.mainDirectory(defaultEnvironmentId)）与 **sessionSearch** 新服务；其余 breaking 项（agentLoop.create/st timer/agentCarrier/request-error/session search remote/workspace follow 等）全仓 grep 无引用。
+- 修 workspace：`src/dsh-compat.js` 的 `workspaceMainDirectoryOf` 优先 `ctx.workspaceRegistry.environments.mainDirectory`、缺时回退旧 `.path`；全部 `.path` 调用替换（create 返回的 workspace/paths、list_workspaces、Claude create cwd 解析等）。getMainRecords/resolveWorkspace 不再凭 cwd 推断工作区成员，信 `sessionIds`（0.4 新语义）。真机 `list_workspaces.path` 空值（旧 bug）恢复为 `/Volumes/1T/AI 空间`。
+- 新功能：`session_manage search` 用 `ctx.sessionSearch.search({query,limit}, {preferContentExcerpt:true})` 映射 snippet/match_field/has_more/complete；旧 `sessionQuery.searchSessions`/扫描保留 fallback（无服务、禁用、带 cursor）。真机：旧 fallback 11.3s（scan）→ session_search 首次 820ms → 20ms，`match_field:prompt`；`complete:false` 为历史索引仍补。
+- 稳定性：`dsh-compat.js` 集中可选服务/字段适配；`engines.dsh ^0.4.0-rc.1`（0.5 起明确 refuse 而非静默半坏）；测试 79（+new/old workspace 2、sessionSearch 1） / Claude 15；`docs/DSH_COMPAT.md` 记录升级清单/用到的 surface/脆弱面。

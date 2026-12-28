@@ -1153,6 +1153,30 @@ async function searchClaudeTranscripts(query, { env = process.env, limit = 100 }
   return hits;
 }
 
+// packages/dsh-session-manager/src/dsh-compat.js
+function workspaceMainDirectoryOf(ctx, workspace) {
+  if (!workspace || typeof workspace !== "object") return "";
+  try {
+    const envId = workspace.defaultEnvironmentId;
+    const envs = ctx?.workspaceRegistry?.environments;
+    if (envId !== void 0 && envId !== null && typeof envs?.mainDirectory === "function") {
+      const dir = envs.mainDirectory(envId);
+      if (typeof dir === "string" && dir) return dir;
+    }
+  } catch {
+  }
+  return typeof workspace.path === "string" ? workspace.path : "";
+}
+function optionalSessionSearch(ctx) {
+  try {
+    const viaGet = typeof ctx?.get === "function" ? ctx.get("sessionSearch") : null;
+    if (viaGet) return viaGet;
+    return ctx?.sessionSearch || null;
+  } catch {
+    return null;
+  }
+}
+
 // packages/dsh-session-manager/src/index.js
 var name = "dsh-session-manager";
 var inject = [
@@ -1446,7 +1470,7 @@ function apply(ctx) {
       if (header.origin === "subagent" || header.origin === "side") continue;
       const sid = String(header.id);
       const agent = ctx.agents.get(sid);
-      const workspace = workspaceBySession.get(sid) || workspaces.find((item) => item.path === header.cwd);
+      const workspace = workspaceBySession.get(sid);
       dshBases.push({ header, sid, agent, workspace });
     }
     const titles = await Promise.all(dshBases.map((base) => titleOf(base.sid)));
@@ -1460,7 +1484,7 @@ function apply(ctx) {
         runtime: "dsh",
         workspaceId: workspace?.id ? String(workspace.id) : "",
         workspace: workspace?.title || (header.cwd ? basename(header.cwd) : ""),
-        workspacePath: workspace?.path || header.cwd || "",
+        workspacePath: workspaceMainDirectory(workspace) || header.cwd || "",
         // The real agent registry is authoritative; sessionQuery raw.live can
         // outlive the agent after a plugin reload (stale ghost).
         live: Boolean(agent),
@@ -1565,6 +1589,9 @@ function apply(ctx) {
     }
     return false;
   }
+  function workspaceMainDirectory(workspace) {
+    return workspaceMainDirectoryOf(ctx, workspace);
+  }
   function workspaceMatches(record, query) {
     const q = norm(query);
     if (!q) return true;
@@ -1604,7 +1631,10 @@ function apply(ctx) {
     if (workspaceArg !== void 0) {
       if (typeof workspaceArg !== "string" || !workspaceArg.trim()) return { ok: false, out: fail("workspace \u5FC5\u987B\u662F\u975E\u7A7A\u7684\u5DE5\u4F5C\u533A\u540D\u6216\u8DEF\u5F84\u3002") };
       const q = norm(workspaceArg);
-      const hits = workspaces.filter((workspace) => norm(workspace.id) === q || norm(workspace.path) === q || norm(workspace.title) === q || norm(workspace.path).includes(q) || norm(workspace.title).includes(q));
+      const hits = workspaces.filter((workspace) => {
+        const dir = workspaceMainDirectory(workspace);
+        return norm(workspace.id) === q || norm(dir) === q || norm(workspace.title) === q || norm(dir).includes(q) || norm(workspace.title).includes(q);
+      });
       if (hits.length === 0) {
         if (isAbsolute(workspaceArg)) {
           try {
@@ -1617,16 +1647,16 @@ function apply(ctx) {
         }
         return {
           ok: false,
-          out: { status: "unreachable", reason: "\u6CA1\u6709\u627E\u5230\u5DE5\u4F5C\u533A\uFF1A" + workspaceArg, candidates: workspaces.map((w) => ({ id: String(w.id), title: w.title, path: w.path })) }
+          out: { status: "unreachable", reason: "\u6CA1\u6709\u627E\u5230\u5DE5\u4F5C\u533A\uFF1A" + workspaceArg, candidates: workspaces.map((w) => ({ id: String(w.id), title: w.title, path: workspaceMainDirectory(w) })) }
         };
       }
       if (hits.length > 1) {
-        return { ok: false, out: { status: "needs_user", reason: "\u5DE5\u4F5C\u533A\u540D\u5339\u914D\u591A\u4E2A\u76EE\u5F55\uFF0C\u8BF7\u6539\u7528\u5B8C\u6574\u8DEF\u5F84\u6216\u5DE5\u4F5C\u533A ID\u3002", candidates: hits.map((w) => ({ id: String(w.id), title: w.title, path: w.path })) } };
+        return { ok: false, out: { status: "needs_user", reason: "\u5DE5\u4F5C\u533A\u540D\u5339\u914D\u591A\u4E2A\u76EE\u5F55\uFF0C\u8BF7\u6539\u7528\u5B8C\u6574\u8DEF\u5F84\u6216\u5DE5\u4F5C\u533A ID\u3002", candidates: hits.map((w) => ({ id: String(w.id), title: w.title, path: workspaceMainDirectory(w) })) } };
       }
       return { ok: true, workspace: hits[0] };
     }
     const sid = String(agent.session.id);
-    const chosen = workspaces.find((w) => (w.sessionIds || []).map(String).includes(sid)) || workspaces.find((w) => w.path === agent.session.header?.cwd);
+    const chosen = workspaces.find((w) => (w.sessionIds || []).map(String).includes(sid));
     if (!chosen) return { ok: false, out: { status: "needs_user", reason: "\u65E0\u6CD5\u786E\u5B9A\u8C03\u7528\u8005\u5F53\u524D\u5DE5\u4F5C\u533A\uFF1B\u8BF7\u4F20 workspace\uFF08\u5DE5\u4F5C\u533A\u540D\u6216\u8DEF\u5F84\uFF09\u3002" } };
     return { ok: true, workspace: chosen };
   }
@@ -2654,68 +2684,112 @@ function apply(ctx) {
     const results = [];
     let nextCursor = null;
     let usedFallback = false;
+    let usedSessionSearch = false;
+    let searchHasMore = null;
+    let searchComplete = null;
     if (runtime !== "claude") {
-      let page;
-      try {
-        page = await ctx.sessionQuery.searchSessions({
-          query: q,
-          limit,
-          ...args.cursor ? { cursor: args.cursor } : {}
-        });
-      } catch (error) {
-        if (!/session search is disabled/i.test(errorText(error))) return fail("\u641C\u7D22\u5931\u8D25\uFF1A" + errorText(error));
-        usedFallback = true;
-        for (const record of records) {
-          if (record.runtime !== "dsh") continue;
-          if (args.workspace !== void 0 && !workspaceMatches(record, args.workspace)) continue;
-          let snapshot;
+      if (!args.cursor) {
+        const sessionSearch = optionalSessionSearch(ctx);
+        if (sessionSearch && typeof sessionSearch.search === "function") {
+          let enabled = true;
           try {
-            snapshot = await ctx.sessionQuery.readSession(record.rawId);
+            const caps = sessionSearch.capabilities?.();
+            if (caps && caps.enabled === false) enabled = false;
           } catch {
-            continue;
           }
-          const events = Array.isArray(snapshot?.events) ? snapshot.events : [];
-          const needle = norm(q);
-          let hit = null;
-          let hitText = "";
-          for (let index = events.length - 1; index >= 0; index--) {
-            const event = events[index];
-            const text = eventSearchText(event);
-            if (text && norm(text).includes(needle)) {
-              hit = event;
-              hitText = text;
-              break;
+          if (enabled) {
+            try {
+              const out = await sessionSearch.search({ query: q, limit }, { preferContentExcerpt: true });
+              const next = [];
+              for (const hit of out?.items || []) {
+                const rawId = String(hit?.sessionId || "");
+                const id = sessionKey(rawId);
+                const record = byId.get(id);
+                if (!record || record.runtime !== "dsh") continue;
+                if (args.workspace !== void 0 && !workspaceMatches(record, args.workspace)) continue;
+                next.push({
+                  ...publicSession(record, levels.get(record.id)),
+                  snippet: String(hit.match?.snippet || ""),
+                  match_type: "content",
+                  match_field: hit.match?.field || null,
+                  match_time: hit.match?.time ?? null,
+                  match_seq: hit.match?.seq ?? null
+                });
+              }
+              results.length = 0;
+              results.push(...next);
+              usedSessionSearch = true;
+              searchHasMore = Boolean(out?.hasMore);
+              searchComplete = out?.complete !== false;
+            } catch (error) {
+              logWarn("session-manager: sessionSearch \u641C\u7D22\u5931\u8D25\uFF0C\u56DE\u9000 sessionQuery", error);
             }
           }
-          if (!hit) continue;
-          const at = norm(hitText).indexOf(needle);
-          const start = Math.max(0, at - 60);
-          const end = Math.min(hitText.length, at + q.length + 140);
-          results.push({
-            ...publicSession(record, levels.get(record.id)),
-            snippet: (start > 0 ? "\u2026" : "") + hitText.slice(start, end) + (end < hitText.length ? "\u2026" : ""),
-            match_type: "content",
-            match_time: hit.time ?? null,
-            match_seq: hit.seq ?? null
-          });
-          if (results.length >= limit) break;
         }
       }
-      if (!usedFallback) {
-        nextCursor = page?.nextCursor ?? null;
-        for (const hit of page?.items || []) {
-          const id = sessionKey(String(hit.header?.id || ""));
-          const record = byId.get(id);
-          if (!record) continue;
-          if (args.workspace !== void 0 && !workspaceMatches(record, args.workspace)) continue;
-          if (runtime === "dsh" && record.runtime !== "dsh") continue;
-          results.push({
-            ...publicSession(record, levels.get(record.id)),
-            snippet: String(hit.bestMatch?.snippet || ""),
-            match_type: "content",
-            match_time: hit.bestMatch?.time ?? null,
-            match_seq: hit.bestMatch?.seq ?? null
+      if (!usedSessionSearch) {
+        let page;
+        try {
+          page = await ctx.sessionQuery.searchSessions({
+            query: q,
+            limit,
+            ...args.cursor ? { cursor: args.cursor } : {}
           });
+        } catch (error) {
+          if (!/session search is disabled/i.test(errorText(error))) return fail("\u641C\u7D22\u5931\u8D25\uFF1A" + errorText(error));
+          usedFallback = true;
+          for (const record of records) {
+            if (record.runtime !== "dsh") continue;
+            if (args.workspace !== void 0 && !workspaceMatches(record, args.workspace)) continue;
+            let snapshot;
+            try {
+              snapshot = await ctx.sessionQuery.readSession(record.rawId);
+            } catch {
+              continue;
+            }
+            const events = Array.isArray(snapshot?.events) ? snapshot.events : [];
+            const needle = norm(q);
+            let hit = null;
+            let hitText = "";
+            for (let index = events.length - 1; index >= 0; index--) {
+              const event = events[index];
+              const text = eventSearchText(event);
+              if (text && norm(text).includes(needle)) {
+                hit = event;
+                hitText = text;
+                break;
+              }
+            }
+            if (!hit) continue;
+            const at = norm(hitText).indexOf(needle);
+            const start = Math.max(0, at - 60);
+            const end = Math.min(hitText.length, at + q.length + 140);
+            results.push({
+              ...publicSession(record, levels.get(record.id)),
+              snippet: (start > 0 ? "\u2026" : "") + hitText.slice(start, end) + (end < hitText.length ? "\u2026" : ""),
+              match_type: "content",
+              match_time: hit.time ?? null,
+              match_seq: hit.seq ?? null
+            });
+            if (results.length >= limit) break;
+          }
+        }
+        if (!usedFallback) {
+          nextCursor = page?.nextCursor ?? null;
+          for (const hit of page?.items || []) {
+            const id = sessionKey(String(hit.header?.id || ""));
+            const record = byId.get(id);
+            if (!record) continue;
+            if (args.workspace !== void 0 && !workspaceMatches(record, args.workspace)) continue;
+            if (runtime === "dsh" && record.runtime !== "dsh") continue;
+            results.push({
+              ...publicSession(record, levels.get(record.id)),
+              snippet: String(hit.bestMatch?.snippet || ""),
+              match_type: "content",
+              match_time: hit.bestMatch?.time ?? null,
+              match_seq: hit.bestMatch?.seq ?? null
+            });
+          }
         }
       }
     }
@@ -2761,8 +2835,9 @@ function apply(ctx) {
       query: q,
       results: results.slice(0, limit),
       next_cursor: nextCursor,
-      search_mode: usedFallback ? "scan" : "index",
-      note: usedFallback ? "\u5F53\u524D\u90E8\u7F72\u7684 session-query \u5168\u6587\u7D22\u5F15\u672A\u542F\u7528\uFF08openAt:never\uFF09\uFF1BDSH \u7ED3\u679C\u6539\u4E3A\u9010\u4F1A\u8BDD\u626B\u63CF user/assistant \u6D88\u606F\u5E76\u53D6\u6700\u8FD1\u5339\u914D\uFF0Cnext_cursor \u4E0D\u9002\u7528\u3002Claude \u7ED3\u679C\u4E3A title/aliases metadata + \u8F6C\u5199\u6B63\u6587\u7684\u6700\u8FD1\u5339\u914D\uFF08\u9010\u4F1A\u8BDD\u626B\u63CF\uFF0C\u65E0\u5B98\u65B9\u5168\u6587\u641C\u7D22 API\uFF09\u3002" : "DSH \u7ED3\u679C\u4E3A\u5168\u6587\u641C\u7D22\uFF08snippet\uFF09\uFF1BClaude \u7ED3\u679C\u4E3A title/aliases metadata + \u8F6C\u5199\u6B63\u6587\u7684\u6700\u8FD1\u5339\u914D\uFF08\u9010\u4F1A\u8BDD\u626B\u63CF\uFF0C\u65E0\u5B98\u65B9\u5168\u6587\u641C\u7D22 API\uFF09\u3002"
+      search_mode: usedSessionSearch ? "session_search" : usedFallback ? "scan" : "index",
+      ...searchHasMore === null ? {} : { has_more: searchHasMore, complete: searchComplete },
+      note: usedSessionSearch ? "DSH \u7ED3\u679C\u6765\u81EA\u5B98\u65B9 sessionSearch\uFF08snippet + match_field\uFF1B\u65E0 cursor \u5206\u9875\uFF0C\u66F4\u591A\u7ED3\u679C\u53EF\u8C03\u5927 limit\uFF09\uFF1BClaude \u7ED3\u679C\u4E3A title/aliases metadata + \u8F6C\u5199\u6B63\u6587\u7684\u6700\u8FD1\u5339\u914D\uFF08\u9010\u4F1A\u8BDD\u626B\u63CF\uFF0C\u65E0\u5B98\u65B9\u5168\u6587\u641C\u7D22 API\uFF09\u3002" : usedFallback ? "\u5F53\u524D\u90E8\u7F72\u7684 session-query \u5168\u6587\u7D22\u5F15\u672A\u542F\u7528\uFF08openAt:never\uFF09\uFF1BDSH \u7ED3\u679C\u6539\u4E3A\u9010\u4F1A\u8BDD\u626B\u63CF user/assistant \u6D88\u606F\u5E76\u53D6\u6700\u8FD1\u5339\u914D\uFF0Cnext_cursor \u4E0D\u9002\u7528\u3002Claude \u7ED3\u679C\u4E3A title/aliases metadata + \u8F6C\u5199\u6B63\u6587\u7684\u6700\u8FD1\u5339\u914D\uFF08\u9010\u4F1A\u8BDD\u626B\u63CF\uFF0C\u65E0\u5B98\u65B9\u5168\u6587\u641C\u7D22 API\uFF09\u3002" : "DSH \u7ED3\u679C\u4E3A\u5168\u6587\u641C\u7D22\uFF08snippet\uFF09\uFF1BClaude \u7ED3\u679C\u4E3A title/aliases metadata + \u8F6C\u5199\u6B63\u6587\u7684\u6700\u8FD1\u5339\u914D\uFF08\u9010\u4F1A\u8BDD\u626B\u63CF\uFF0C\u65E0\u5B98\u65B9\u5168\u6587\u641C\u7D22 API\uFF09\u3002"
     };
   }
   async function manageList(args, auth) {
@@ -2859,10 +2934,11 @@ function apply(ctx) {
       linked: Boolean(auth.linked),
       workspaces: workspaces.map((workspace) => {
         const list = byWorkspace.get(String(workspace.id)) || [];
+        const dir = workspaceMainDirectory(workspace);
         return {
           id: String(workspace.id),
-          title: workspace.title || (workspace.path ? basename(workspace.path) : ""),
-          path: workspace.path || "",
+          title: workspace.title || (dir ? basename(dir) : ""),
+          path: dir,
           updated_at: workspace.updatedAt ?? null,
           session_count: list.length,
           live_count: list.filter((record) => record.live).length,
@@ -2948,10 +3024,11 @@ function apply(ctx) {
     }
     const resolved = await resolveWorkspaceForCreate(workspaceArg, agent);
     if (!resolved.ok) return resolved;
+    const dir = workspaceMainDirectory(resolved.workspace);
     return {
       ok: true,
-      cwd: resolved.workspace.path,
-      workspaceTitle: resolved.workspace.title || basename(resolved.workspace.path),
+      cwd: dir,
+      workspaceTitle: resolved.workspace.title || basename(dir),
       workspaceId: String(resolved.workspace.id)
     };
   }
@@ -3092,7 +3169,8 @@ function apply(ctx) {
         reason: "\u8BF7\u6C42\u7684 DSH \u6267\u884C\u6743\u9650\u300C" + requestedPermission + "\u300D\u9AD8\u4E8E\u7528\u6237\u5728\u63D2\u4EF6\u8BBE\u7F6E\u300C\u7BA1\u7406\u4F1A\u8BDD\u521B\u5EFA\u7684\u4F1A\u8BDD\u7684\u9ED8\u8BA4\u6743\u9650\u300D\u4E2D\u5141\u8BB8\u7684\u4E0A\u9650\uFF08" + policy.label + "\uFF0C\u5BF9\u5E94 " + policy.dsh + "\uFF09\u3002\u6CA1\u6709\u521B\u5EFA\u4F1A\u8BDD\u3002\u8BF7\u964D\u4F4E permission\uFF0C\u6216\u8BA9\u7528\u6237\u5728\u8BBE\u7F6E\u7684\u4F1A\u8BDD\u7BA1\u7406\u91CC\u8C03\u6574\u8FD9\u4E2A\u9ED8\u8BA4\u6743\u9650\u3002"
       };
     }
-    const requested = { runtime: "dsh", workspace: workspace.path, permission: requestedPermission, permission_source: permissionSource };
+    const workspaceDir = workspaceMainDirectory(workspace);
+    const requested = { runtime: "dsh", workspace: workspaceDir, permission: requestedPermission, permission_source: permissionSource };
     for (const field of ["title", "mode", "model", "provider", "reasoning_effort", "access"]) {
       if (args[field] !== void 0) requested[field] = args[field];
     }
@@ -3117,7 +3195,7 @@ function apply(ctx) {
     if (!createdAgent) {
       return { status: "failed", reason: "\u4F1A\u8BDD\u5DF2\u521B\u5EFA\uFF0C\u4F46\u8FD8\u6CA1\u6709\u6D3B Agent\uFF0C\u65E0\u6CD5\u7EE7\u7EED\u5E94\u7528\u8BBE\u7F6E\u3002", session_id: targetId, requested };
     }
-    const actual = { runtime: "dsh", workspace: workspace.path, workspace_id: String(workspace.id) };
+    const actual = { runtime: "dsh", workspace: workspaceDir, workspace_id: String(workspace.id) };
     try {
       ctx.permissionPresets.setPreset({ sessionId: rawId, preset: requestedPermission });
       const actualPermission = ctx.permissionPresets.current(createdAgent.session);
@@ -3184,9 +3262,9 @@ function apply(ctx) {
         id: targetId,
         title: actual.title || "",
         runtime: "dsh",
-        workspace: workspace.title || basename(workspace.path),
+        workspace: workspace.title || basename(workspaceDir),
         workspaceId: String(workspace.id),
-        workspacePath: workspace.path,
+        workspacePath: workspaceDir,
         live: true,
         running: false,
         archived: false

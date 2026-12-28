@@ -7,6 +7,7 @@ import { apply, settleStoppedRequests } from '../src/index.js'
 import { Ledger } from '../../core/src/ledger.js'
 import { publishPresence, enqueue, listEnvelopes, readPresence } from '../../core/src/mailbox.js'
 import { ACCESS_TITLE_MARKS, stripAccessTitleMark } from '../../core/src/access-marks.js'
+import { workspaceMainDirectoryOf, optionalSessionSearch } from '../src/dsh-compat.js'
 
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
 const until = async (check, label = '条件', timeout = 3000) => {
@@ -17,6 +18,23 @@ const until = async (check, label = '条件', timeout = 3000) => {
     await sleep(15)
   }
 }
+
+test('dsh-compat：workspace 目录优先走 0.4 的 environments.mainDirectory，旧 .path 兜底', () => {
+  const ctx = { workspaceRegistry: { environments: { mainDirectory: id => id === 'env1' ? '/new/dir' : '/other' } } }
+  assert.equal(workspaceMainDirectoryOf(ctx, { defaultEnvironmentId: 'env1' }), '/new/dir')
+  assert.equal(workspaceMainDirectoryOf({}, { path: '/old/dir' }), '/old/dir')
+  assert.equal(workspaceMainDirectoryOf(ctx, { defaultEnvironmentId: 'env1', path: '/old/dir' }), '/new/dir')
+  assert.equal(workspaceMainDirectoryOf({}, {}), '')
+  assert.equal(workspaceMainDirectoryOf({ workspaceRegistry: { environments: { mainDirectory() { throw new Error('unknown env') } } } }, { defaultEnvironmentId: 'x', path: '/p' }), '/p')
+})
+
+test('dsh-compat：optionalSessionSearch 支持 ctx.get 或直挂，缺失返回 null', () => {
+  const svc = { search() {} }
+  assert.equal(optionalSessionSearch({ get: name => name === 'sessionSearch' ? svc : null }), svc)
+  assert.equal(optionalSessionSearch({ sessionSearch: svc }), svc)
+  assert.equal(optionalSessionSearch({}), null)
+  assert.equal(optionalSessionSearch({ get() { throw new Error('no service') } }), null)
+})
 
 const specs = {
   'read-only': { sandbox: 'read-only', approval: 'ask', name: '只读' },
@@ -184,6 +202,7 @@ async function harness({ waitMs = 1200, callerPermission = 'workspace-write', de
     agentLoop: h.agentLoop,
     sessionPersistence: h.sessionPersistence,
     tools: { include(registry) { h.registry = registry; return () => {} } },
+    get(name) { return name === 'sessionSearch' ? h.sessionSearch || null : undefined },
     sessionQuery: h.sessionQuery,
     sessionController: h.sessionController,
     workspaceRegistry: h.workspaceRegistry,
@@ -1105,6 +1124,33 @@ test('search fallback：session-query 索引被禁用时扫描 readSession 事�
   assert.ok(hit.snippet.includes('话题乙'))
 })
 
+
+test('session_manage search：优先 ctx.sessionSearch 新服务（snippet/match_field/has_more），不走旧 searchSessions', async t => {
+  const h = await harness()
+  t.after(() => h.cleanup())
+  await h.ledger.grantByUser('dsh:a', 'manage')
+  await until(() => !!h.tool(h.a, 'session_manage'), '管理工具')
+  let captured = null
+  h.sessionSearch = {
+    capabilities: () => ({ enabled: true, maxLimit: 100 }),
+    search: async (query, options) => { captured = { query, options }; return { items: [{ sessionId: 'b', match: { field: 'response', snippet: '…话题甲的片段…', time: 4321, seq: 7 } }], hasMore: true, complete: true } },
+  }
+  h.sessionQuery.searchSessions = async () => { throw new Error('旧 searchSessions 不应被调用') }
+  const out = await h.invoke(h.a, 'session_manage', { action: 'search', query: '话题甲', runtime: 'dsh', limit: 5 })
+  assert.equal(out.status, 'completed')
+  assert.equal(out.search_mode, 'session_search')
+  assert.equal(captured.query.query, '话题甲')
+  assert.equal(captured.query.limit, 5)
+  assert.equal(captured.options.preferContentExcerpt, true)
+  const hit = out.results.find(r => r.id === 'dsh:b')
+  assert.ok(hit)
+  assert.equal(hit.match_field, 'response')
+  assert.equal(hit.match_seq, 7)
+  assert.equal(hit.match_time, 4321)
+  assert.match(hit.snippet, /话题甲/)
+  assert.equal(out.has_more, true)
+  assert.equal(out.complete, true)
+})
 
 const wechatLinkTarget = (id, title, cwd, workspace, workspaceId) => ({
   id, runtime: 'dsh', rawId: id.slice(4), title, cwd,

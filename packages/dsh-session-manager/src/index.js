@@ -11,6 +11,7 @@ import { stripAccessTitleMark, titleWithAccessMark } from '../../core/src/access
 import { claudeTranscriptCursor, pollClaudePeerReply } from '../../claude-session-manager/helper/peer-message.js'
 import { listDesktopSessions, desktopFolderOf } from '../../claude-session-manager/helper/claude-desktop.js'
 import { searchClaudeTranscripts } from '../../claude-session-manager/helper/claude-transcript-search.js'
+import { workspaceMainDirectoryOf, optionalSessionSearch } from './dsh-compat.js'
 
 export const name = 'dsh-session-manager'
 export const inject = [
@@ -334,7 +335,6 @@ export function apply(ctx) {
       const sid = String(header.id)
       const agent = ctx.agents.get(sid)
       const workspace = workspaceBySession.get(sid)
-        || workspaces.find(item => item.path === header.cwd)
       dshBases.push({ header, sid, agent, workspace })
     }
     const titles = await Promise.all(dshBases.map(base => titleOf(base.sid)))
@@ -348,7 +348,7 @@ export function apply(ctx) {
         runtime: 'dsh',
         workspaceId: workspace?.id ? String(workspace.id) : '',
         workspace: workspace?.title || (header.cwd ? basename(header.cwd) : ''),
-        workspacePath: workspace?.path || header.cwd || '',
+        workspacePath: workspaceMainDirectory(workspace) || header.cwd || '',
         // The real agent registry is authoritative; sessionQuery raw.live can
         // outlive the agent after a plugin reload (stale ghost).
         live: Boolean(agent),
@@ -464,6 +464,8 @@ export function apply(ctx) {
     return false
   }
 
+  function workspaceMainDirectory(workspace) { return workspaceMainDirectoryOf(ctx, workspace) }
+
   function workspaceMatches(record, query) {
     const q = norm(query)
     if (!q) return true
@@ -506,12 +508,14 @@ export function apply(ctx) {
     if (workspaceArg !== undefined) {
       if (typeof workspaceArg !== 'string' || !workspaceArg.trim()) return { ok: false, out: fail('workspace 必须是非空的工作区名或路径。') }
       const q = norm(workspaceArg)
-      const hits = workspaces.filter(workspace =>
-        norm(workspace.id) === q
-        || norm(workspace.path) === q
-        || norm(workspace.title) === q
-        || norm(workspace.path).includes(q)
-        || norm(workspace.title).includes(q))
+      const hits = workspaces.filter(workspace => {
+        const dir = workspaceMainDirectory(workspace)
+        return norm(workspace.id) === q
+          || norm(dir) === q
+          || norm(workspace.title) === q
+          || norm(dir).includes(q)
+          || norm(workspace.title).includes(q)
+      })
       if (hits.length === 0) {
         // A manager may create the first session of a brand-new project. Only
         // an explicit absolute directory is eligible; names still require an
@@ -530,17 +534,16 @@ export function apply(ctx) {
         }
         return {
           ok: false,
-          out: { status: 'unreachable', reason: '没有找到工作区：' + workspaceArg, candidates: workspaces.map(w => ({ id: String(w.id), title: w.title, path: w.path })) },
+          out: { status: 'unreachable', reason: '没有找到工作区：' + workspaceArg, candidates: workspaces.map(w => ({ id: String(w.id), title: w.title, path: workspaceMainDirectory(w) })) },
         }
       }
       if (hits.length > 1) {
-        return { ok: false, out: { status: 'needs_user', reason: '工作区名匹配多个目录，请改用完整路径或工作区 ID。', candidates: hits.map(w => ({ id: String(w.id), title: w.title, path: w.path })) } }
+        return { ok: false, out: { status: 'needs_user', reason: '工作区名匹配多个目录，请改用完整路径或工作区 ID。', candidates: hits.map(w => ({ id: String(w.id), title: w.title, path: workspaceMainDirectory(w) })) } }
       }
       return { ok: true, workspace: hits[0] }
     }
     const sid = String(agent.session.id)
     const chosen = workspaces.find(w => (w.sessionIds || []).map(String).includes(sid))
-      || workspaces.find(w => w.path === agent.session.header?.cwd)
     if (!chosen) return { ok: false, out: { status: 'needs_user', reason: '无法确定调用者当前工作区；请传 workspace（工作区名或路径）。' } }
     return { ok: true, workspace: chosen }
   }
@@ -1477,8 +1480,46 @@ export function apply(ctx) {
     const results = []
     let nextCursor = null
     let usedFallback = false
+    let usedSessionSearch = false
+    let searchHasMore = null
+    let searchComplete = null
     if (runtime !== 'claude') {
-      let page
+      if (!args.cursor) {
+        const sessionSearch = optionalSessionSearch(ctx)
+        if (sessionSearch && typeof sessionSearch.search === 'function') {
+          let enabled = true
+          try { const caps = sessionSearch.capabilities?.(); if (caps && caps.enabled === false) enabled = false } catch {}
+          if (enabled) {
+            try {
+              const out = await sessionSearch.search({ query: q, limit }, { preferContentExcerpt: true })
+              const next = []
+              for (const hit of out?.items || []) {
+                const rawId = String(hit?.sessionId || '')
+                const id = sessionKey(rawId)
+                const record = byId.get(id)
+                if (!record || record.runtime !== 'dsh') continue
+                if (args.workspace !== undefined && !workspaceMatches(record, args.workspace)) continue
+                next.push({
+                  ...publicSession(record, levels.get(record.id)),
+                  snippet: String(hit.match?.snippet || ''),
+                  match_type: 'content',
+                  match_field: hit.match?.field || null,
+                  match_time: hit.match?.time ?? null,
+                  match_seq: hit.match?.seq ?? null,
+                })
+              }
+              results.length = 0
+              results.push(...next)
+              usedSessionSearch = true
+              searchHasMore = Boolean(out?.hasMore)
+              searchComplete = out?.complete !== false
+            } catch (error) {
+              logWarn('session-manager: sessionSearch 搜索失败，回退 sessionQuery', error)
+            }
+          }
+        }
+      }
+      if (!usedSessionSearch) {      let page
       try {
         page = await ctx.sessionQuery.searchSessions({
           query: q, limit,
@@ -1534,6 +1575,7 @@ export function apply(ctx) {
           })
         }
       }
+      }
     }
     if (runtime !== 'dsh') {
       const needle = norm(q)
@@ -1573,8 +1615,11 @@ export function apply(ctx) {
       status: 'completed', query: q,
       results: results.slice(0, limit),
       next_cursor: nextCursor,
-      search_mode: usedFallback ? 'scan' : 'index',
-      note: usedFallback
+      search_mode: usedSessionSearch ? 'session_search' : (usedFallback ? 'scan' : 'index'),
+      ...(searchHasMore === null ? {} : { has_more: searchHasMore, complete: searchComplete }),
+      note: usedSessionSearch
+        ? 'DSH 结果来自官方 sessionSearch（snippet + match_field；无 cursor 分页，更多结果可调大 limit）；Claude 结果为 title/aliases metadata + 转写正文的最近匹配（逐会话扫描，无官方全文搜索 API）。'
+        : usedFallback
         ? '当前部署的 session-query 全文索引未启用（openAt:never）；DSH 结果改为逐会话扫描 user/assistant 消息并取最近匹配，next_cursor 不适用。Claude 结果为 title/aliases metadata + 转写正文的最近匹配（逐会话扫描，无官方全文搜索 API）。'
         : 'DSH 结果为全文搜索（snippet）；Claude 结果为 title/aliases metadata + 转写正文的最近匹配（逐会话扫描，无官方全文搜索 API）。',
     }
@@ -1664,10 +1709,11 @@ export function apply(ctx) {
       status: 'completed', your_access: auth.linked ? 'linked' : auth.level, linked: Boolean(auth.linked),
       workspaces: workspaces.map(workspace => {
         const list = byWorkspace.get(String(workspace.id)) || []
+        const dir = workspaceMainDirectory(workspace)
         return {
           id: String(workspace.id),
-          title: workspace.title || (workspace.path ? basename(workspace.path) : ''),
-          path: workspace.path || '',
+          title: workspace.title || (dir ? basename(dir) : ''),
+          path: dir,
           updated_at: workspace.updatedAt ?? null,
           session_count: list.length,
           live_count: list.filter(record => record.live).length,
@@ -1757,9 +1803,10 @@ export function apply(ctx) {
     }
     const resolved = await resolveWorkspaceForCreate(workspaceArg, agent)
     if (!resolved.ok) return resolved
+    const dir = workspaceMainDirectory(resolved.workspace)
     return {
-      ok: true, cwd: resolved.workspace.path,
-      workspaceTitle: resolved.workspace.title || basename(resolved.workspace.path),
+      ok: true, cwd: dir,
+      workspaceTitle: resolved.workspace.title || basename(dir),
       workspaceId: String(resolved.workspace.id),
     }
   }
@@ -1886,7 +1933,8 @@ export function apply(ctx) {
         reason: '请求的 DSH 执行权限「' + requestedPermission + '」高于用户在插件设置「管理会话创建的会话的默认权限」中允许的上限（' + policy.label + '，对应 ' + policy.dsh + '）。没有创建会话。请降低 permission，或让用户在设置的会话管理里调整这个默认权限。' }
     }
 
-    const requested = { runtime: 'dsh', workspace: workspace.path, permission: requestedPermission, permission_source: permissionSource }
+    const workspaceDir = workspaceMainDirectory(workspace)
+    const requested = { runtime: 'dsh', workspace: workspaceDir, permission: requestedPermission, permission_source: permissionSource }
     for (const field of ['title', 'mode', 'model', 'provider', 'reasoning_effort', 'access']) {
       if (args[field] !== undefined) requested[field] = args[field]
     }
@@ -1910,7 +1958,7 @@ export function apply(ctx) {
     if (!createdAgent) {
       return { status: 'failed', reason: '会话已创建，但还没有活 Agent，无法继续应用设置。', session_id: targetId, requested }
     }
-    const actual = { runtime: 'dsh', workspace: workspace.path, workspace_id: String(workspace.id) }
+    const actual = { runtime: 'dsh', workspace: workspaceDir, workspace_id: String(workspace.id) }
     try {
       ctx.permissionPresets.setPreset({ sessionId: rawId, preset: requestedPermission })
       const actualPermission = ctx.permissionPresets.current(createdAgent.session)
@@ -1971,8 +2019,8 @@ export function apply(ctx) {
     if (args.message !== undefined) {
       const record = {
         rawId, id: targetId, title: actual.title || '', runtime: 'dsh',
-        workspace: workspace.title || basename(workspace.path), workspaceId: String(workspace.id),
-        workspacePath: workspace.path, live: true, running: false, archived: false,
+        workspace: workspace.title || basename(workspaceDir), workspaceId: String(workspace.id),
+        workspacePath: workspaceDir, live: true, running: false, archived: false,
       }
       const outcome = auth.remote
         ? await deliverRequest({ agent: null, target: record, message: args.message, expectReply: args.expect_reply !== false,
