@@ -6,7 +6,7 @@
 1. 从运行安装读版本（`DSH_INSTALL_DIR/package.json` 的 `@deepseek-ai/dsh`，或 dsh-doc 的 locate-docs 方法）。不要用 profile 里的副本。
 2. 读 `$DSH_INSTALL_DIR/docs/upgrade-guide/README.md`：一节 `vT` 是**升级前版本**；从旧版逐节读到当前版本前。先只抽 `guide.zh.md` 里与下面「用到的 API」相关的条目。
 3. 对照下面 API 清单和 `src/dsh-compat.js`，判断是 stale 声明还是 changed surface；能用旧/新双路就读能力探测，不能就改 compat 并加测试。
-4. `npm test`（Node 80）、`npm run test:claude`（15）、`npm run build`。
+4. `npm test`（Node 82）、`npm run test:claude`（15）、`npm run build`。
 5. 重新加载插件并做关键烟测：`list_workspaces.path` 非空、`search` 的 `search_mode`、`send_file`、微信收/回；再看日志有没有 compat warning。
 6. 只有在当前 minor 线验证过才保留 `engines.dsh` 范围；升级验证后先改 `engines` 再继续。被 `engines` 明确拒绝（incompatible-version）比静默加载后半坏更安全。
 
@@ -14,7 +14,11 @@
 - **workspace environment v3**（alpha.1）：`Workspace.path`/`status()` 移除；目录取自 `ctx.workspaceRegistry.environments.mainDirectory(workspace.defaultEnvironmentId)`。`src/dsh-compat.js#workspaceMainDirectoryOf` 负责新/旧字段兜底；getMainRecords 不再按 cwd 推断成员（信任 `workspace.sessionIds`）。
 - **sessionSearch**（alpha.2）：新会话全文搜索由 `ctx.sessionSearch` 提供。`session_manage search` 在无 cursor 时用 `ctx.get('sessionSearch').search({query,limit,fields})`（带 `match_field`、`has_more`、`complete`），失败/禁用/带 cursor 保留原 `sessionQuery.searchSessions` 路径；旧索引仍会走 `openAt:never` 的扫描 fallback。`fields` 可选 title/prompt/response/thinking/tool-call/tool-result（官方查询是大小写折叠后的子串匹配，不是语义向量，AI 自然语言要提炼 1–2 个关键词）。`session_manage switch` 可省略 `to`，改传 `query`（+`fields`/`runtime`/`limit`）：先内容搜索、排除当前目标，唯一命中才切，多命中 `needs_user` + `candidates`，0 命中 `unreachable` 并提示；切成功后结果带 `matched_by:'content'`/`content_query`/`match_field`/`match_snippet`。
 - **未命中的其他 breaking 项**：`agentLoop.create`、`ctx.timer`/`std:timer`、`agentCarrier`、`agent/request-error→finish`、`session/search` remote、`workspace/follow`、`client-commands`/`input-trigger`、workspace files 坐标等，在本仓库源码/测试里无引用（全仓 grep 已确认）。
-- 测试：Node 80（+dsh-compat 新旧 workspace 2 条、sessionSearch 快路径 1 条、switch(query) 内容切换 1 条、search fallback 等），Claude 15。
+- 测试：Node 82（+dsh-compat 新旧 workspace 2 条、sessionSearch 快路径 1 条、switch(query) 内容切换 1 条、cleanDesktopText 1 条、switch(delete_self) 1 条、search fallback 等），Claude 15。
+- **桌面端同步清理**：`cleanDesktopText()`（导出，可单测）去掉 `system-reminder`、`command-name`/`command-message`/`command-args`/`local-command-*` 等模型专用标记后再推微信；Claude transcript human 消息与 DSH 电脑端消息/回复都走它。真机样本：`<system-reminder>…</system-reminder>\n\n\n很好` → 只推「很好」。
+- **默认创建位置**：微信首条提示（DSH `deliverRequest` 与 `wechatClaudePeerText`）写「用户没说去哪时就在当前会话所在位置/工作区；Claude Desktop 用原生 `mcp__ccd_session__start_session`，不要用 `claude --bg` 或 `helper/rpc.js` 的 `admin.create` 冒充」；Claude 插件 `manageDescription` 同步。`helper/rpc.js` 在 `CLAUDE_CODE_ENTRYPOINT` 含 desktop 时直接拒绝 `admin.create`（返回 `use_native_desktop_tool`，已实测源码版/构建版都拒绝）。
+- **切换并删除自己**：`switch` 新增可选 `delete_self:true`（DSH `allowedByAction` + schema、Claude `manageSchema` 都已加）；DSH `manageSwitch` 写 `pendingDelete:{id:旧会话}`，`finalizeWechatLinkAfterTurn` 删除 pending 的旧会话、**保留新连接**（`cleared:false`）；`delete_self` 不带标记时行为不变。DSH 与 Claude 走同一 DSH 实现。真机：DSH 侧只用单测验证（避免删当前会话）；Claude 侧实测开关在 `helper/rpc.js`。
+- **Claude 插件装载**：`claude plugin update` 显示本地市场直接读仓库 `packages/claude-session-manager`；改动在下一次 Claude 会话启动或 `/reload-plugins` 生效。旧的 `~/.claude/plugins/cache/.../0.1.0` 是 12-24 的遗留副本（不含随行权/守卫），不要以它为准；已用 `grep -c authzLinked` 等核对源码版。C 会话自述「没有 session_manage 工具」正是它是在新代码之前启动的会话。
 
 ## 插件用到的 DSH surface（升级时先看这些）
 - `ctx.workspaceRegistry`: `list()`（`id/title/sessionIds/defaultEnvironmentId/updatedAt/archivedSessionIds`）、`environments.mainDirectory(id)`、`create(path)`、`detachSession`、`archiveSession`/`unarchiveSession`、`resolveByPath`。**不要再直接读 `workspace.path`（0.4 起不存在）**。

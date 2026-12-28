@@ -834,6 +834,12 @@ async function relayManage(payload) {
   return { status: "accepted", pending: true, call_id: callId, note: "\u7BA1\u7406\u8BF7\u6C42\u5DF2\u4EA4\u7ED9 DSH\uFF0C\u4F46 55 \u79D2\u5185\u6CA1\u6709\u6536\u5230\u7ED3\u679C\uFF1B\u64CD\u4F5C\u53EF\u80FD\u4ECD\u4F1A\u6267\u884C\uFF0C\u4E0D\u8981\u76F4\u63A5\u91CD\u53D1\u3002\u5148\u67E5 status \u786E\u8BA4\u3002" };
 }
 async function dispatch(method, a) {
+  if (method === "admin.create" && /desktop/i.test(String(process.env.CLAUDE_CODE_ENTRYPOINT || ""))) {
+    return { value: {
+      status: "use_native_desktop_tool",
+      reason: "\u4F60\u5728 Claude Desktop \u91CC\uFF1Bhelper/rpc.js \u7684 admin.create \u53EA\u4F1A\u5EFA claude --bg \u540E\u53F0\u4E3B\u4F1A\u8BDD\uFF0C\u4E0D\u662F\u684C\u9762\u7AEF\u4F1A\u8BDD\u3002\u8FD9\u91CC\u6CA1\u6709\u521B\u5EFA\u4EFB\u4F55\u4F1A\u8BDD\u3002\u8BF7\u7528\u672C\u4F1A\u8BDD\u81EA\u5E26\u7684\u539F\u751F mcp__ccd_session__start_session \u65B0\u5EFA\u684C\u9762\u7AEF\u4F1A\u8BDD\uFF08\u7528\u6237\u6CA1\u8BF4\u4F4D\u7F6E\u65F6\u5C31\u5F00\u5728\u5F53\u524D\u684C\u9762\u7AEF/\u5F53\u524D\u5DE5\u4F5C\u533A\uFF09\u3002"
+    } };
+  }
   if (method === "relay.manage") return { value: await relayManage(a) };
   if (method === "peer.send") return { value: await sendPeerMessage({ sessionId: a.sessionId, message: a.message }) };
   if (method === "peer.transcriptCursor") return { value: await claudeTranscriptCursor(a.sessionId) };

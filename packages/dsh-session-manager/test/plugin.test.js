@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { mkdir, mkdtemp, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
-import { apply, settleStoppedRequests } from '../src/index.js'
+import { apply, settleStoppedRequests, cleanDesktopText } from '../src/index.js'
 import { Ledger } from '../../core/src/ledger.js'
 import { publishPresence, enqueue, listEnvelopes, readPresence } from '../../core/src/mailbox.js'
 import { ACCESS_TITLE_MARKS, stripAccessTitleMark } from '../../core/src/access-marks.js'
@@ -34,6 +34,13 @@ test('dsh-compat：optionalSessionSearch 支持 ctx.get 或直挂，缺失返回
   assert.equal(optionalSessionSearch({ sessionSearch: svc }), svc)
   assert.equal(optionalSessionSearch({}), null)
   assert.equal(optionalSessionSearch({ get() { throw new Error('no service') } }), null)
+})
+
+test('cleanDesktopText：桌面端同步到微信时去掉 system-reminder 等模型专用标记，保留正文', () => {
+  assert.equal(cleanDesktopText('<system-reminder>\nsecret model note\n</system-reminder>\n\n\n很好'), '很好')
+  assert.equal(cleanDesktopText('<command-name>/model</command-name>\n<local-command-stdout>changed</local-command-stdout>\n正常正文'), '正常正文')
+  assert.equal(cleanDesktopText('<system-reminder>只有标记</system-reminder>'), '')
+  assert.equal(cleanDesktopText(''), '')
 })
 
 const specs = {
@@ -1179,6 +1186,43 @@ test('session_manage search：优先 ctx.sessionSearch 新服务（snippet/match
   assert.deepEqual(captured.query.fields, ['response'])
 })
 
+test('switch(delete_self:true)：切走后本轮回复后删除旧会话，保留新连接；不带标记不删', async t => {
+  const h = await harness()
+  t.after(() => h.cleanup())
+  await h.ledger.grantByUser('dsh:a', 'manage')
+  await h.ledger.setLink('wechat', { version: 1, target: wechatLinkTarget('dsh:a', '甲主会话', '/work/a', '工作区甲', 'ws-a') })
+  await until(() => Boolean(h.tool(h.a, 'session_manage')), '随行权出现')
+  let disposed = false
+  h.agentLoop.ownership.liveAgents.add(async () => { h.agents.delete('a'); h.sessions.delete('a'); disposed = true })
+  for (const handler of h.handlers.get('agent/created') || []) handler({ agent: h.a })
+  const out = await h.invoke(h.a, 'session_manage', { action: 'switch', to: 'dsh:b', delete_self: true })
+  assert.equal(out.status, 'completed')
+  assert.equal(out.changed, true)
+  assert.equal(out.to, 'dsh:b')
+  assert.equal(out.delete_self_scheduled, true)
+  let link = await h.ledger.getLink('wechat')
+  assert.equal(link.target.id, 'dsh:b')
+  assert.equal(link.pendingDelete.id, 'dsh:a')
+  const fin = await h.provided.sessionManagerWechatLink.finalizeTurn()
+  assert.equal(fin.status, 'completed')
+  assert.equal(fin.deleted, true)
+  assert.equal(fin.cleared, false, '新连接不应被清掉')
+  assert.equal(disposed, true)
+  link = await h.ledger.getLink('wechat')
+  assert.equal(link.target.id, 'dsh:b')
+  assert.equal(link.pendingDelete || null, null)
+  assert.ok(!h.agents.has('a'))
+  // 不带 delete_self 时只切不删
+  const plain = await h.invoke(h.b, 'session_manage', { action: 'switch', to: 'dsh:b' })
+  assert.equal(plain.status, 'completed')
+  link = await h.ledger.getLink('wechat')
+  assert.equal(link.target.id, 'dsh:b')
+  assert.equal(link.pendingDelete || null, null)
+  // 目标就是自己时拒绝切换并删除自己
+  const self = await h.invoke(h.b, 'session_manage', { action: 'switch', to: 'dsh:b', delete_self: true })
+  assert.equal(self.status, 'failed')
+})
+
 const wechatLinkTarget = (id, title, cwd, workspace, workspaceId) => ({
   id, runtime: 'dsh', rawId: id.slice(4), title, cwd,
   workspace: workspace || '', workspaceId: workspaceId || '', workspacePath: cwd || '',
@@ -1279,6 +1323,9 @@ test('微信首条消息：没有 target 时自动新建 DSH 未分组会话（$
     assert.match(relayText, /【微信引用】/)
     assert.match(relayText, /Markdown 引用块/)
     assert.match(relayText, /正常回复不用特意引用/)
+    assert.match(relayText, /mcp__ccd_session__start_session/)
+    assert.match(relayText, /用户没说去哪时/)
+    assert.match(relayText, /不要用 claude --bg 或 helper\/rpc.js 的 admin.create/)
     const set = await service.setSessLevel('contact')
     assert.equal(set.status, 'completed')
     assert.equal(set.effective_level, 'contact')
@@ -1499,13 +1546,14 @@ test('电脑端同步：Claude transcript 的 human 用户消息与最终回复�
   // 第一拍 watcher 只记下当前文件末尾作为基线；随后追加的才是新消息。
   await sleep(1400)
   const lines = [
-    { type: 'user', origin: { kind: 'human' }, isSidechain: false, message: { role: 'user', content: [{ type: 'text', text: '电脑上对 Claude 说的话' }] } },
+    { type: 'user', origin: { kind: 'human' }, isSidechain: false, message: { role: 'user', content: [{ type: 'text', text: '<system-reminder>\nREMINDER_SHOULD_NOT_SYNC\n</system-reminder>\n\n\n电脑上对 Claude 说的话' }] } },
     { type: 'assistant', message: { role: 'assistant', stop_reason: 'end_turn', content: [{ type: 'text', text: 'Claude 在电脑上的回复' }] } },
   ]
   await writeFile(file, lines.map(line => JSON.stringify(line)).join('\n') + '\n', { flag: 'a' })
   await until(() => pushes.length === 2, 'Claude 电脑端消息与回复都推送', 6000)
   assert.match(pushes[0], /【电脑端消息】/)
   assert.match(pushes[0], /电脑上对 Claude 说的话/)
+  assert.doesNotMatch(pushes[0], /REMINDER_SHOULD_NOT_SYNC|system-reminder/, '模型专用的 system-reminder 不应同步到微信')
   assert.match(pushes[1], /【电脑端回复】/)
   assert.match(pushes[1], /Claude 在电脑上的回复/)
 

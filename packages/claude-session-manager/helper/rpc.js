@@ -91,6 +91,17 @@ async function relayManage(payload) {
 }
 
 async function dispatch(method, a) {
+  // A Claude Desktop session must create desktop sessions through its native
+  // mcp__ccd_session__start_session. admin.create only starts a `claude --bg`
+  // background session, so refuse it here even if a model reaches the helper
+  // through Bash (the session_manage guard cannot cover a session where our
+  // MCP server is not loaded).
+  if (method === 'admin.create' && /desktop/i.test(String(process.env.CLAUDE_CODE_ENTRYPOINT || ''))) {
+    return { value: {
+      status: 'use_native_desktop_tool',
+      reason: '你在 Claude Desktop 里；helper/rpc.js 的 admin.create 只会建 claude --bg 后台主会话，不是桌面端会话。这里没有创建任何会话。请用本会话自带的原生 mcp__ccd_session__start_session 新建桌面端会话（用户没说位置时就开在当前桌面端/当前工作区）。',
+    } }
+  }
   if (method === 'relay.manage') return { value: await relayManage(a) }
   if (method === 'peer.send') return { value: await sendPeerMessage({ sessionId: a.sessionId, message: a.message }) }
   if (method === 'peer.transcriptCursor') return { value: await claudeTranscriptCursor(a.sessionId) }
