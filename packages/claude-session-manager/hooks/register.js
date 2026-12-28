@@ -946,6 +946,7 @@ function register(on) {
         const levels = await ledger.levels();
         return { status: "completed", grants: await ledger.listGrants({}), effective_levels: Object.fromEntries(levels) };
       }
+      if (action === "status" && (e.to === void 0 || e.to === null || e.to === "")) return await manageOnDsh(e, auth);
       const target = await resolveTarget(e);
       if (!target.ok) return target.out;
       const rec = target.record;

@@ -841,6 +841,9 @@ export function register(on) {
         const levels = await ledger.levels()
         return { status: 'completed', grants: await ledger.listGrants({}), effective_levels: Object.fromEntries(levels) }
       }
+      // status without `to` means the current WeChat target; DSH's manageStatus
+      // implements that, so forward instead of demanding `to` here.
+      if (action === 'status' && (e.to === undefined || e.to === null || e.to === '')) return await manageOnDsh(e, auth)
       const target = await resolveTarget(e)
       if (!target.ok) return target.out
       const rec = target.record
