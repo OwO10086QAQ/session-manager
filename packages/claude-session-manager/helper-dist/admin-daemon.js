@@ -37878,7 +37878,45 @@ async function removeClaudeSession(a) {
     } catch (error) {
       return { status: "needs_user", to: keyOf(sid), deleted: false, reason: "\u65E0\u6CD5\u786E\u8BA4\u4F1A\u8BDD\u662F\u5426\u88AB\u5916\u90E8\u7EC8\u7AEF\u5360\u7528\uFF1A" + String(error?.message || error) };
     }
-    if (owners.length) return { status: "needs_user", to: keyOf(sid), deleted: false, reason: "\u8BE5 Claude \u4F1A\u8BDD\u4ECD\u88AB\u5916\u90E8 Claude \u8FDB\u7A0B\u5360\u7528\uFF08" + owners.map((o) => "PID " + o.pid).join("\u3001") + "\uFF09\uFF1B\u8BF7\u5148\u9000\u51FA\u90A3\u4E2A\u7EC8\u7AEF\uFF0C\u518D delete\u3002" };
+    if (owners.length) {
+      const desktopOnly = owners.every((o) => o.entrypoint === "claude-desktop-3p");
+      if (a.force !== true || !desktopOnly) {
+        return { status: "needs_user", to: keyOf(sid), deleted: false, reason: "\u8BE5 Claude \u4F1A\u8BDD\u4ECD\u88AB\u5916\u90E8 Claude \u8FDB\u7A0B\u5360\u7528\uFF08" + owners.map((o) => "PID " + o.pid).join("\u3001") + "\uFF09\uFF1B\u8BF7\u5148\u9000\u51FA\u90A3\u4E2A\u7EC8\u7AEF\uFF0C\u518D delete\u3002", occupied_by: ownerInfo(owners) };
+      }
+      for (const o of owners) {
+        try {
+          process.kill(o.pid, "SIGTERM");
+        } catch {
+        }
+      }
+      let left = owners;
+      for (let i = 0; i < 40 && left.length; i += 1) {
+        await sleep2(100);
+        try {
+          left = await externalOwners(sid);
+        } catch {
+          break;
+        }
+      }
+      if (left.length) {
+        for (const o of left) {
+          try {
+            process.kill(o.pid, "SIGKILL");
+          } catch {
+          }
+        }
+        for (let i = 0; i < 20 && left.length; i += 1) {
+          await sleep2(100);
+          try {
+            left = await externalOwners(sid);
+          } catch {
+            break;
+          }
+        }
+      }
+      if (left.length) return { status: "needs_user", to: keyOf(sid), deleted: false, reason: "\u5DF2\u8BF7\u6C42\u7ED3\u675F\u684C\u9762\u7AEF\u8FDB\u7A0B\uFF0C\u4F46\u5B83\u4ECD\u672A\u9000\u51FA\uFF1B\u6CA1\u6709\u5220\u9664\u4F1A\u8BDD\u3002", occupied_by: ownerInfo(left) };
+      owners = [];
+    }
   }
   if (st2?.busy) {
     if (st2.via === "bg") {

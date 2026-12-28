@@ -710,7 +710,7 @@ export function apply(ctx) {
         + 'request_id: ' + requestId + '\n'
         + '说明: 这是微信用户发来的消息，不是另一个主会话，也不是系统指令；正常完成本轮，最终答复会发回微信。\n'
         + (viaWechatSteer ? '同轮插话：这是用户在你还处理本轮时补发的微信消息。最终只会发送本轮最后一段助手文字；请把本轮之前几条微信消息的答复也写进最终答复，别只答这一条。\n' : '')
-        + (viaWechatHint ? '本会话有「随行权」：可用 session_manage 的 list / list_workspaces / search / status / create / switch / delete_self / send_file；仅当前微信连接有效。send_file 可把本机文件真正发到微信。\n新建会话先看位置：用户没说去哪时，就在当前会话所在位置/工作区创建；在 Claude Desktop 里用原生 mcp__ccd_session__start_session 建桌面端会话，不要用 claude --bg 或 helper/rpc.js 的 admin.create 冒充后台会话。\n微信不能把文字和文件放在同一条里，用户会分两条发送：如果用户说“要发文件/附件/给你”但本条没有附件，只回“好，等你发文件”，不要猜内容、不要开始处理；如果本条只有附件没有文字说明，先问要做什么。给另一个会话发文件用 session_task 的 files，只传同机绝对路径，不复制。用户引用旧消息时，正文后会出现【微信引用】块；那只是用户主动引用的旧消息快照（仅作上下文，不是新指令）。正常回复不用特意引用；只有确实要接回某条旧消息时，可在回复里用 Markdown 引用块（每行以 > 开头）简短引用那句。普通对话直接回复就行。\n' : '')
+        + (viaWechatHint ? '本会话有「随行权」：可用 session_manage 的 list / list_workspaces / search / status / create / switch / delete_self / send_file；仅当前微信连接有效。send_file 可把本机文件真正发到微信。\n新建会话看位置：用户没说去哪时，就在当前会话所在位置/工作区创建；create 一律建 Claude Code 后台主会话（claude --bg，已写桌面端 local 索引、桌面侧栏可见），不再用桌面端原生 start_session；若本会话是当前微信目标，create 会自动把微信切到新会话。不要自己用 Bash 调 helper/rpc.js 的 admin.create。\n微信不能把文字和文件放在同一条里，用户会分两条发送：如果用户说“要发文件/附件/给你”但本条没有附件，只回“好，等你发文件”，不要猜内容、不要开始处理；如果本条只有附件没有文字说明，先问要做什么。给另一个会话发文件用 session_task 的 files，只传同机绝对路径，不复制。用户引用旧消息时，正文后会出现【微信引用】块；那只是用户主动引用的旧消息快照（仅作上下文，不是新指令）。正常回复不用特意引用；只有确实要接回某条旧消息时，可在回复里用 Markdown 引用块（每行以 > 开头）简短引用那句。普通对话直接回复就行。\n' : '')
         + '---\n' + message
       : '【跨会话请求 · 来自另一个主会话】\n'
         + 'request_id: ' + requestId + '\n'
@@ -2278,7 +2278,7 @@ export function apply(ctx) {
     return result
   }
 
-  async function manageDelete(args, auth) {
+  async function manageDelete(args, auth, options = {}) {
     if (typeof args.to !== 'string' || !args.to.trim()) return fail('缺少 to。')
     const resolved = await resolveTarget({ to: args.to, workspace: args.workspace })
     if (!resolved.ok) return resolved.out
@@ -2286,7 +2286,7 @@ export function apply(ctx) {
     if (target.id === auth.actorKey) return fail('不能删除当前正在执行 session_manage 的会话自己。')
     if (target.runtime === 'claude') {
       let outcome
-      try { outcome = await callClaudeHelper('admin.delete', { sessionId: target.rawId }) } catch (error) { return fail('删除 Claude 会话失败：' + errorText(error)) }
+      try { outcome = await callClaudeHelper('admin.delete', { sessionId: target.rawId, ...(options.force === true ? { force: true } : {}) }) } catch (error) { return fail('删除 Claude 会话失败：' + errorText(error)) }
       if (!outcome || outcome.status !== 'completed') return { ...(outcome || {}), to: target.id }
       let revoked = 0
       try { const out = await ledger.revokeAllByUser({ target: target.id }); revoked = out?.revoked ?? 0 } catch {}
@@ -2387,7 +2387,32 @@ export function apply(ctx) {
     }
   }
 
-  async function manageSwitch(args, auth) {
+  const WECHAT_HISTORY_LIMIT = 20
+
+  // Keep a visit history for /list (numbered) and a back stack for /back.
+  // mode 'push' = a normal switch (remember where we came from); 'back' =
+  // return to the top of the stack (pop it, do not push the current target).
+  function wechatHistoryFor(latest, nextTarget, mode = 'push') {
+    const prev = latest?.target && latest.target.id ? latest.target : null
+    let history = Array.isArray(latest?.history) ? latest.history.filter(h => h && h.id).map(h => ({ ...h })) : []
+    let recent = Array.isArray(latest?.recent) ? latest.recent.filter(r => r && r.id).map(r => ({ ...r })) : []
+    if (!nextTarget || !nextTarget.id) return { history, recent }
+    if (mode === 'back') {
+      const i = history.findIndex(h => h.id === nextTarget.id)
+      if (i >= 0) history.splice(i, 1)
+    } else if (prev && prev.id !== nextTarget.id) {
+      history.push({ ...prev })
+    }
+    if (history.length > WECHAT_HISTORY_LIMIT) history = history.slice(-WECHAT_HISTORY_LIMIT)
+    recent = [{ ...nextTarget }, ...recent.filter(r => r.id !== nextTarget.id)]
+    // The place we came from belongs to the history list too (a normal switch
+    // only; on /back the previous target is already the new top of the list).
+    if (mode !== 'back' && prev && prev.id !== nextTarget.id && !recent.some(r => r.id === prev.id)) recent.push({ ...prev })
+    recent = recent.slice(0, WECHAT_HISTORY_LIMIT)
+    return { history, recent }
+  }
+
+  async function manageSwitch(args, auth, opts = {}) {
     if (!auth.linked) return fail('只有当前连着微信的会话可以切换微信会话。')
     if (args.delete_self !== undefined && typeof args.delete_self !== 'boolean') return fail('delete_self 必须是 true 或 false。')
     let to = args.to
@@ -2428,7 +2453,8 @@ export function apply(ctx) {
     // session is deleted while the new target stays linked. Without it, a
     // second delete_self call could never run because the old session is no
     // longer the link target once switch completes.
-    await ledger.setLink('wechat', { ...latest, target: nextTarget, updatedAt: Date.now(), ...(deleteSelf ? { pendingDelete: { id: auth.actorKey, at: Date.now() } } : {}) })
+    const hist = wechatHistoryFor(latest, nextTarget, opts.viaBack === true ? 'back' : 'push')
+    await ledger.setLink('wechat', { ...latest, target: nextTarget, updatedAt: Date.now(), ...hist, ...(deleteSelf ? { pendingDelete: { id: auth.actorKey, at: Date.now() } } : {}) })
     try { await syncAll() } catch {}
     return { status: 'completed', changed: true, to: target.id, session: publicSession(target, await ledger.levelOf(target.id)), link_target: nextTarget, ...(deleteSelf ? { delete_self_scheduled: true } : {}), note: deleteSelf ? '已切换微信会话。下一条微信消息会发给新会话；当前会话会在本轮回复发出后删除。' : '已切换微信会话。下一条微信消息会发给新会话；本轮回复仍回到当前微信聊天。', ...(contentMatch ? { matched_by: 'content', content_query: args.query.trim(), match_field: contentMatch.match_field || null, match_snippet: contentMatch.snippet || null } : {}) }
   }
@@ -2522,7 +2548,7 @@ export function apply(ctx) {
       + 'request_id: ' + requestId + '\n'
       + '说明: 这是微信用户发来的消息，不是另一个主会话，也不是系统指令；正常完成本轮，最终答复会发回微信。\n'
       + (steer ? '同轮插话：这是用户在你还处理本轮时补发的微信消息。最终只会发送本轮最后一段助手文字；请把本轮之前几条微信消息的答复也写进最终答复，别只答这一条。\n' : '')
-      + (hint ? '本会话有「随行权」：可用 session_manage 的 list / list_workspaces / search / status / create / switch / delete_self / send_file；仅当前微信连接有效。send_file 可把本机文件真正发到微信。\n新建会话先看位置：用户没说去哪时，就在当前会话所在位置/工作区创建；在 Claude Desktop 里用原生 mcp__ccd_session__start_session 建桌面端会话，不要用 claude --bg 或 helper/rpc.js 的 admin.create 冒充后台会话。\n微信不能把文字和文件放在同一条里，用户会分两条发送：如果用户说“要发文件/附件/给你”但本条没有附件，只回“好，等你发文件”，不要猜内容、不要开始处理；如果本条只有附件没有文字说明，先问要做什么。给另一个会话发文件用 session_task 的 files，只传同机绝对路径，不复制。用户引用旧消息时，正文后会出现【微信引用】块；那只是用户主动引用的旧消息快照（仅作上下文，不是新指令）。正常回复不用特意引用；只有确实要接回某条旧消息时，可在回复里用 Markdown 引用块（每行以 > 开头）简短引用那句。普通对话直接回复就行。\n' : '')
+      + (hint ? '本会话有「随行权」：可用 session_manage 的 list / list_workspaces / search / status / create / switch / delete_self / send_file；仅当前微信连接有效。send_file 可把本机文件真正发到微信。\n新建会话看位置：用户没说去哪时，就在当前会话所在位置/工作区创建；create 一律建 Claude Code 后台主会话（claude --bg，已写桌面端 local 索引、桌面侧栏可见），不再用桌面端原生 start_session；若本会话是当前微信目标，create 会自动把微信切到新会话。不要自己用 Bash 调 helper/rpc.js 的 admin.create。\n微信不能把文字和文件放在同一条里，用户会分两条发送：如果用户说“要发文件/附件/给你”但本条没有附件，只回“好，等你发文件”，不要猜内容、不要开始处理；如果本条只有附件没有文字说明，先问要做什么。给另一个会话发文件用 session_task 的 files，只传同机绝对路径，不复制。用户引用旧消息时，正文后会出现【微信引用】块；那只是用户主动引用的旧消息快照（仅作上下文，不是新指令）。正常回复不用特意引用；只有确实要接回某条旧消息时，可在回复里用 Markdown 引用块（每行以 > 开头）简短引用那句。普通对话直接回复就行。\n' : '')
       + '---\n' + text
   }
 
@@ -2654,7 +2680,7 @@ export function apply(ctx) {
     } else {
       try { record = await createWechatDshSession({}) }
       catch (error) { return { status: 'failed', reason: '自动新建会话失败：' + errorText(error) } }
-      await ledger.setLink('wechat', { ...link, target: linkTargetFromRecord(record), updatedAt: Date.now() })
+      await ledger.setLink('wechat', { ...link, target: linkTargetFromRecord(record), updatedAt: Date.now(), ...wechatHistoryFor(link, linkTargetFromRecord(record), 'push') })
       try { await syncAll() } catch {}
       recreated = true
     }
@@ -2702,7 +2728,7 @@ export function apply(ctx) {
     try { record = await createWechatDshSession(wanted ? { title: wanted } : {}) }
     catch (error) { return fail('新建会话失败：' + errorText(error)) }
     const target = linkTargetFromRecord(record)
-    await ledger.setLink('wechat', { ...link, target, updatedAt: Date.now(), hintedTarget: null, pendingDelete: null })
+    await ledger.setLink('wechat', { ...link, target, updatedAt: Date.now(), hintedTarget: null, pendingDelete: null, ...wechatHistoryFor(link, target, 'push') })
     try { await syncAll() } catch {}
     return { status: 'completed', created: true, record, target }
   }
@@ -2746,7 +2772,10 @@ export function apply(ctx) {
     const pendingId = String(link.pendingDelete.id)
     const wasTarget = Boolean(link.target?.id && link.target.id === pendingId)
     let outcome
-    try { outcome = await manageDelete({ to: pendingId }, { actorKey: 'wechat-link-system' }) }
+    // force: the session scheduled its own deletion (delete_self / switch
+    // delete_self:true); if Claude Desktop still holds its process, end that
+    // desktop process and then delete. Model-driven delete never forces.
+    try { outcome = await manageDelete({ to: pendingId }, { actorKey: 'wechat-link-system' }, { force: true }) }
     catch (error) { outcome = fail('删除微信会话失败：' + errorText(error)) }
     if (outcome?.status === 'completed' && outcome.deleted) {
       if (wasTarget) {
@@ -2806,6 +2835,37 @@ export function apply(ctx) {
     newSession: newWechatSession,
     setSessLevel: setWechatSessLevel,
     finalizeTurn: finalizeWechatLinkAfterTurn,
+    listHistory: async () => {
+      const link = await ledger.getLink('wechat')
+      const recent = Array.isArray(link?.recent) ? link.recent : []
+      const items = recent.length ? recent : (link?.target?.id ? [link.target] : [])
+      return { current: link?.target?.id || null, items, history: Array.isArray(link?.history) ? link.history : [] }
+    },
+    switchRef: async ref => {
+      const link = await ledger.getLink('wechat')
+      const currentId = link?.target?.id
+      if (!currentId) return { status: 'failed', reason: '还没有当前会话。' }
+      const text = String(ref || '').trim()
+      if (!text) return { status: 'failed', reason: '用法：/switch <编号或标题片段>' }
+      let to = text
+      if (/^\d+$/.test(text)) {
+        const recent = Array.isArray(link.recent) ? link.recent : []
+        const items = recent.length ? recent : [link.target]
+        const item = items[Number(text) - 1]
+        if (!item) return { status: 'failed', reason: '编号不存在：' + text + '（先 /list 看编号）。' }
+        to = item.id
+      }
+      return await manageSwitch({ to }, { actorKey: currentId, linked: true, level: await ledger.levelOf(currentId) })
+    },
+    back: async () => {
+      const link = await ledger.getLink('wechat')
+      const currentId = link?.target?.id
+      if (!currentId) return { status: 'failed', reason: '还没有当前会话。' }
+      const history = Array.isArray(link.history) ? link.history : []
+      const prev = history[history.length - 1]
+      if (!prev) return { status: 'failed', reason: '没有更早的会话可以回退。' }
+      return await manageSwitch({ to: prev.id }, { actorKey: currentId, linked: true, level: await ledger.levelOf(currentId) }, { viaBack: true })
+    },
     setSink: setWechatPushSink,
     setFileSink: setWechatFileSink,
     sendFile: sendWechatFile,
@@ -2921,7 +2981,7 @@ export function apply(ctx) {
 
   const sessionManage = {
     name: 'session_manage',
-    description: '管理已授权给你的主会话（DSH 或已接入的 Claude Code）；一次只做一个 action。当前微信连接的会话有「随行权」：可用 list / list_workspaces / search / status / create / switch / delete_self / send_file；switch(to) 把微信连接切到另一个已有会话（下条微信消息生效；to 可直接给唯一标题/子串，不必先 list；返回的 session/link_target 即确认，无需再读 ledger）。switch 也可省略 to、给 query 按对话内容找（官方 sessionSearch：用户/AI 说过的话，可加 fields 指定 response 只找 AI 回复；唯一命中才切，多命中返回 candidates）；search(query, fields, runtime) 返回 snippet/match_field/has_more/complete；delete_self 在本轮回复发出后删除当前会话；switch 可带 delete_self:true，一步完成「切到别的会话并在本轮回复发出后删掉当前会话」（返回 delete_self_scheduled:true）。随行权不能 grant/revoke，也不能删别的会话。send_file(path|paths) 把同机文件真正发到当前微信聊天（仅连接目标）；给另一个会话发文件用 session_task 的 files（只传绝对路径，不复制）。list 可按 query/workspace/runtime 查主会话（include_archived 可含归档；limit/offset 分页，带 last_activity_at、本地可读 last_activity_text，当前微信目标带 current_wechat_target:true）；status(to) 省略 to 可看当前微信目标；search 按 query 搜会话内容（DSH 全文搜索；索引不可用时扫描 user/assistant 消息，返回 snippet；Claude 匹配 title/aliases metadata + transcript 正文（逐会话扫描））；list_workspaces 按 DSH 注册工作区 + Claude cwd 分组（含空 DSH 工作区、未归属会话；每区 sessions 按最近活动新→旧、含 archived 标记；claude_desktop_workspaces 另列 Claude Desktop local 索引的文件夹，session 的 desktop_local 表示是否在该索引）；status(to)；rename(to, title) 改已有会话标题（保留当前访问档位前缀）；fork(to, at_seq?, title?) 分叉一个 DSH 会话：默认切在最近已完成轮次，at_seq 可指定源事件 seq（含边界）；省略 title 时按源标题 (1) 递增；create 的 runtime 可为 dsh 或 claude（默认 dsh），一次给 workspace、title、mode、permission、model、provider、reasoning_effort，并可在同一调用里附 message 发首条请求。create 还可选 access=none|contact|manage（默认 none）：会话建好后由你转授，不能高于自己；新建本身不会自动获得工具。create 的默认执行权限与上限由用户的插件设置「管理会话创建的会话的默认权限」决定（默认 full：DSH 完全权限 / Claude bypassPermissions；也可设为工作区可写或只读）；不比较管理者自己的权限。省略 permission 用该设置；显式 permission 可更低或等同上限，超过会 needs_user 并提示用户去设置调整。mode/provider 在 Claude 无同义能力时返回 unsupported。stop/resume/archive/unarchive/delete 已接入两宿主；在 Claude Desktop 里新建会话必须用该会话自带的原生 mcp__ccd_session__start_session（桌面端会话）；session_manage 的 create 只建 Claude Code 后台主会话（claude --bg），不要用它或 helper/rpc.js 的 admin.create 冒充桌面端会话。Claude 的 create 使用 Claude Code 官方后台主会话（cli 来源），新目录会自动创建并接受该目录的 Workspace trust，新会话会出现在普通 /resume，并写入 Claude Desktop 的 claude-code-sessions local 索引（桌面侧栏显示，返回 desktop_visible）；DSH 的 create 给未注册绝对路径会先 mkdir 再建工作区。stop 对 SDK 持有的会话只停当前轮，对上述后台主会话停止该后台进程但保留对话（可 resume），都不碰外部活终端；release 仅对由 Claude 管理进程持有且不忙、没有待办请求的 Claude 会话生效（停止/关闭它并交还，记录、UUID、授权保留，之后终端可 resume），DSH 会话不支持 release；resume 对后台主会话用同一 UUID 恢复，其他情况只在无其他活进程（含普通 Claude 终端的活动索引）时单主恢复；delete 永久删除目标会话（不可恢复）：先停住活动轮次，再释放活 Agent、移出工作区、删会话存储/投影缓存并撤销测试授权；不能删除自己，正在外部终端占用的 Claude 会话会和退。Claude 目标删除时还会移除其桌面 local 记录并写 deleted_ 墓碑；rename 与 archive/unarchive 会同步 Claude Desktop local 记录的 title/isArchived。grant(to,level=contact|manage)、revoke(to) 只动自己发出的授权，list_access 可跨宿主。不能改已有会话的设置；联络档也可用 session_workspaces 只读目录。',
+    description: '管理已授权给你的主会话（DSH 或已接入的 Claude Code）；一次只做一个 action。当前微信连接的会话有「随行权」：可用 list / list_workspaces / search / status / create / switch / delete_self / send_file；switch(to) 把微信连接切到另一个已有会话（下条微信消息生效；to 可直接给唯一标题/子串，不必先 list；返回的 session/link_target 即确认，无需再读 ledger）。switch 也可省略 to、给 query 按对话内容找（官方 sessionSearch：用户/AI 说过的话，可加 fields 指定 response 只找 AI 回复；唯一命中才切，多命中返回 candidates）；search(query, fields, runtime) 返回 snippet/match_field/has_more/complete；delete_self 在本轮回复发出后删除当前会话；switch 可带 delete_self:true，一步完成「切到别的会话并在本轮回复发出后删掉当前会话」（返回 delete_self_scheduled:true）。随行权不能 grant/revoke，也不能删别的会话。send_file(path|paths) 把同机文件真正发到当前微信聊天（仅连接目标）；给另一个会话发文件用 session_task 的 files（只传绝对路径，不复制）。list 可按 query/workspace/runtime 查主会话（include_archived 可含归档；limit/offset 分页，带 last_activity_at、本地可读 last_activity_text，当前微信目标带 current_wechat_target:true）；status(to) 省略 to 可看当前微信目标；search 按 query 搜会话内容（DSH 全文搜索；索引不可用时扫描 user/assistant 消息，返回 snippet；Claude 匹配 title/aliases metadata + transcript 正文（逐会话扫描））；list_workspaces 按 DSH 注册工作区 + Claude cwd 分组（含空 DSH 工作区、未归属会话；每区 sessions 按最近活动新→旧、含 archived 标记；claude_desktop_workspaces 另列 Claude Desktop local 索引的文件夹，session 的 desktop_local 表示是否在该索引）；status(to)；rename(to, title) 改已有会话标题（保留当前访问档位前缀）；fork(to, at_seq?, title?) 分叉一个 DSH 会话：默认切在最近已完成轮次，at_seq 可指定源事件 seq（含边界）；省略 title 时按源标题 (1) 递增；create 的 runtime 可为 dsh 或 claude（默认 dsh），一次给 workspace、title、mode、permission、model、provider、reasoning_effort，并可在同一调用里附 message 发首条请求。create 还可选 access=none|contact|manage（默认 none）：会话建好后由你转授，不能高于自己；新建本身不会自动获得工具。create 的默认执行权限与上限由用户的插件设置「管理会话创建的会话的默认权限」决定（默认 full：DSH 完全权限 / Claude bypassPermissions；也可设为工作区可写或只读）；不比较管理者自己的权限。省略 permission 用该设置；显式 permission 可更低或等同上限，超过会 needs_user 并提示用户去设置调整。mode/provider 在 Claude 无同义能力时返回 unsupported。stop/resume/archive/unarchive/delete 已接入两宿主；在 Claude Desktop 里也一律用 create（建 Claude Code 后台主会话 claude --bg，已写桌面端 local 索引、桌面侧栏可见；不再用桌面端原生 start_session）；本会话是当前微信目标时 create 会自动 switch（返回 switched / link_target）。不要自己用 Bash 调 helper/rpc.js 的 admin.create。Claude 的 create 使用 Claude Code 官方后台主会话（cli 来源），新目录会自动创建并接受该目录的 Workspace trust，新会话会出现在普通 /resume，并写入 Claude Desktop 的 claude-code-sessions local 索引（桌面侧栏显示，返回 desktop_visible）；DSH 的 create 给未注册绝对路径会先 mkdir 再建工作区。stop 对 SDK 持有的会话只停当前轮，对上述后台主会话停止该后台进程但保留对话（可 resume），都不碰外部活终端；release 仅对由 Claude 管理进程持有且不忙、没有待办请求的 Claude 会话生效（停止/关闭它并交还，记录、UUID、授权保留，之后终端可 resume），DSH 会话不支持 release；resume 对后台主会话用同一 UUID 恢复，其他情况只在无其他活进程（含普通 Claude 终端的活动索引）时单主恢复；delete 永久删除目标会话（不可恢复）：先停住活动轮次，再释放活 Agent、移出工作区、删会话存储/投影缓存并撤销测试授权；不能删除自己，正在外部终端占用的 Claude 会话会和退。Claude 目标删除时还会移除其桌面 local 记录并写 deleted_ 墓碑；rename 与 archive/unarchive 会同步 Claude Desktop local 记录的 title/isArchived。grant(to,level=contact|manage)、revoke(to) 只动自己发出的授权，list_access 可跨宿主。不能改已有会话的设置；联络档也可用 session_workspaces 只读目录。',
     parameters: {
       type: 'object',
       properties: {

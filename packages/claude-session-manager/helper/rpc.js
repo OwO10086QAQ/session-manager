@@ -97,9 +97,16 @@ async function dispatch(method, a) {
   // through Bash (the session_manage guard cannot cover a session where our
   // MCP server is not loaded).
   if (method === 'admin.create' && /desktop/i.test(String(process.env.CLAUDE_CODE_ENTRYPOINT || ''))) {
+    // Only the plugin itself may fall back to a background session, and only on
+    // a WeChat/cross-session relayed turn (it passes __desktopCrossSession).
+    // A model reaching this helper through Bash never has that flag.
+    if (a && a.__desktopCrossSession === true) {
+      const { __desktopCrossSession, ...rest } = a
+      return { value: await adminCall(method, rest) }
+    }
     return { value: {
       status: 'use_native_desktop_tool',
-      reason: '你在 Claude Desktop 里；helper/rpc.js 的 admin.create 只会建 claude --bg 后台主会话，不是桌面端会话。这里没有创建任何会话。请用本会话自带的原生 mcp__ccd_session__start_session 新建桌面端会话（用户没说位置时就开在当前桌面端/当前工作区）。',
+      reason: '你在 Claude Desktop 里；helper/rpc.js 的 admin.create 只能由 session_manage 的 create 调用（它会建 claude --bg 后台主会话并写入桌面端索引）。这里没有创建任何会话。请用 session_manage 的 action=create。',
     } }
   }
   if (method === 'relay.manage') return { value: await relayManage(a) }

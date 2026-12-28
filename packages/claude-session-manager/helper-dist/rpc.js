@@ -835,9 +835,13 @@ async function relayManage(payload) {
 }
 async function dispatch(method, a) {
   if (method === "admin.create" && /desktop/i.test(String(process.env.CLAUDE_CODE_ENTRYPOINT || ""))) {
+    if (a && a.__desktopCrossSession === true) {
+      const { __desktopCrossSession, ...rest } = a;
+      return { value: await adminCall(method, rest) };
+    }
     return { value: {
       status: "use_native_desktop_tool",
-      reason: "\u4F60\u5728 Claude Desktop \u91CC\uFF1Bhelper/rpc.js \u7684 admin.create \u53EA\u4F1A\u5EFA claude --bg \u540E\u53F0\u4E3B\u4F1A\u8BDD\uFF0C\u4E0D\u662F\u684C\u9762\u7AEF\u4F1A\u8BDD\u3002\u8FD9\u91CC\u6CA1\u6709\u521B\u5EFA\u4EFB\u4F55\u4F1A\u8BDD\u3002\u8BF7\u7528\u672C\u4F1A\u8BDD\u81EA\u5E26\u7684\u539F\u751F mcp__ccd_session__start_session \u65B0\u5EFA\u684C\u9762\u7AEF\u4F1A\u8BDD\uFF08\u7528\u6237\u6CA1\u8BF4\u4F4D\u7F6E\u65F6\u5C31\u5F00\u5728\u5F53\u524D\u684C\u9762\u7AEF/\u5F53\u524D\u5DE5\u4F5C\u533A\uFF09\u3002"
+      reason: "\u4F60\u5728 Claude Desktop \u91CC\uFF1Bhelper/rpc.js \u7684 admin.create \u53EA\u80FD\u7531 session_manage \u7684 create \u8C03\u7528\uFF08\u5B83\u4F1A\u5EFA claude --bg \u540E\u53F0\u4E3B\u4F1A\u8BDD\u5E76\u5199\u5165\u684C\u9762\u7AEF\u7D22\u5F15\uFF09\u3002\u8FD9\u91CC\u6CA1\u6709\u521B\u5EFA\u4EFB\u4F55\u4F1A\u8BDD\u3002\u8BF7\u7528 session_manage \u7684 action=create\u3002"
     } };
   }
   if (method === "relay.manage") return { value: await relayManage(a) };

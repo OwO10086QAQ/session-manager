@@ -517,7 +517,32 @@ async function removeClaudeSession(a) {
   if (!st && !bgRow) {
     let owners = []
     try { owners = await externalOwners(sid) } catch (error) { return { status: 'needs_user', to: keyOf(sid), deleted: false, reason: '无法确认会话是否被外部终端占用：' + String(error?.message || error) } }
-    if (owners.length) return { status: 'needs_user', to: keyOf(sid), deleted: false, reason: '该 Claude 会话仍被外部 Claude 进程占用（' + owners.map(o => 'PID ' + o.pid).join('、') + '）；请先退出那个终端，再 delete。' }
+    if (owners.length) {
+      // Only the self-delete cleanup (delete_self / switch(delete_self:true))
+      // passes force:true, and only Claude Desktop occupants may be ended.
+      // A terminal/other owner is never killed; model-driven delete also never
+      // passes force. After the desktop process exits its session is unowned and
+      // the normal delete below applies (transcript + desktop tombstone).
+      const desktopOnly = owners.every(o => o.entrypoint === 'claude-desktop-3p')
+      if (a.force !== true || !desktopOnly) {
+        return { status: 'needs_user', to: keyOf(sid), deleted: false, reason: '该 Claude 会话仍被外部 Claude 进程占用（' + owners.map(o => 'PID ' + o.pid).join('、') + '）；请先退出那个终端，再 delete。', occupied_by: ownerInfo(owners) }
+      }
+      for (const o of owners) { try { process.kill(o.pid, 'SIGTERM') } catch {} }
+      let left = owners
+      for (let i = 0; i < 40 && left.length; i += 1) {
+        await sleep(100)
+        try { left = await externalOwners(sid) } catch { break }
+      }
+      if (left.length) {
+        for (const o of left) { try { process.kill(o.pid, 'SIGKILL') } catch {} }
+        for (let i = 0; i < 20 && left.length; i += 1) {
+          await sleep(100)
+          try { left = await externalOwners(sid) } catch { break }
+        }
+      }
+      if (left.length) return { status: 'needs_user', to: keyOf(sid), deleted: false, reason: '已请求结束桌面端进程，但它仍未退出；没有删除会话。', occupied_by: ownerInfo(left) }
+      owners = []
+    }
   }
   if (st?.busy) {
     if (st.via === 'bg') {

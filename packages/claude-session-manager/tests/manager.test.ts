@@ -166,14 +166,19 @@ function helperRun(backend) {
   }
 }
 
-async function startHost($, on, { backend, current = { id: 'c1' }, cwd = '/work/c1', setup } = {}) {
-  on('process.run', helperRun(backend))
+async function startHost($, on, { backend, current = { id: 'c1' }, cwd = '/work/c1', setup, messages = [], entrypoint = '' } = {}) {
+  const runHelper = helperRun(backend)
+  on('process.run', ($, e) => {
+    // manageCreateClaude probes CLAUDE_CODE_ENTRYPOINT with `node -e` (no stdin).
+    if (!e.init?.stdin) return { value: { exitCode: 0, stdout: entrypoint, stderr: '' } }
+    return runHelper($, e)
+  })
   on('ui.invalidate', () => ({ value: undefined }))
   on('session.id', () => ({ value: current.id }))
   on('session.cwd', () => ({ value: cwd }))
   on('session.start', () => ({ cwd }))
   on('tool.register', () => ({ value: undefined }))
-  on('session.messages', () => ({ value: [] }))
+  on('session.messages', () => ({ value: messages }))
   on('turn.start', ($, e) => ({ turnId: e.turnId }))
   on('turn.complete', () => ({ text: '' }))
   on('session.receive', ($, e) => ({ text: e.text }))
@@ -208,6 +213,42 @@ test('恢复前已获管理授权：首次重新评估立即提供两个工具�
   await startHost($, on, { backend })
   expect(await $.tool.offer({ tool: TASK_FULL, for: 'list' })).toEqual({ isOffered: true, breakPromptCache: true })
   expect(await $.tool.offer({ tool: MANAGE_FULL, for: 'list' })).toEqual({ isOffered: true, breakPromptCache: true })
+})
+
+test('desktop 微信回合：create 一律走 admin.create（桌面索引，不再 start_session）并在当前会话是微信目标时自动 switch', async ($, on) => {
+  const backend = makeBackend()
+  backend.grantUser('claude:c1', 'manage')
+  backend.setWechatLink({ target: { id: 'claude:c1' } })
+  const clock = await startHost($, on, {
+    backend, entrypoint: 'claude-desktop-3p',
+    messages: [{ role: 'user', text: '【微信消息 · 来自微信用户】\nrequest_id: r\n---\n新建一个会话切过去' }],
+  })
+  const out = JSON.parse((await $.tool.call({ tool: MANAGE_FULL, action: 'create', title: '新会话测试' })).result)
+  expect(out.status).toBe('completed')
+  expect(Boolean(out.session_id)).toBe(true)
+  expect(out.via).toBe('background_desktop_indexed')
+  expect(out.switched).toBe(true)
+  const create = backend.adminCalls.find(c => c.method === 'admin.create')
+  expect(Boolean(create)).toBe(true)
+  expect(create.args.__desktopCrossSession).toBe(true)
+  expect(backend.relayCalls.some(c => c.args?.action === 'switch' && c.args?.to === out.session_id)).toBe(true)
+  await clock.advance(1200)
+})
+
+test('desktop 用户本人打字回合：create 同样走 admin.create 后台会话（不再返回 use_native_desktop_tool 指引）', async ($, on) => {
+  const backend = makeBackend()
+  backend.grantUser('claude:c1', 'manage')
+  backend.setWechatLink({ target: { id: 'claude:c1' } })
+  const clock = await startHost($, on, { backend, entrypoint: 'claude-desktop-3p', messages: [{ role: 'user', text: '在这里新建一个会话吧' }] })
+  const out = JSON.parse((await $.tool.call({ tool: MANAGE_FULL, action: 'create', title: '桌面新会话' })).result)
+  expect(out.status).toBe('completed')
+  expect(Boolean(out.session_id)).toBe(true)
+  expect(out.switched).toBe(true)
+  const create = backend.adminCalls.find(c => c.method === 'admin.create')
+  expect(Boolean(create)).toBe(true)
+  expect(create.args.__desktopCrossSession).toBe(true)
+  expect(out.suggested_start_session).toBeUndefined()
+  await clock.advance(1200)
 })
 
 test('session_task 经 Claude 官方 send 投递给同宿主目标，结束时用 prompt.submit 送一次回执', async ($, on) => {

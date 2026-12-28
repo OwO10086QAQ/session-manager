@@ -5,6 +5,7 @@
 // a minimal host shim. Outside Claude Desktop it stays passive: CLI sessions
 // keep the mods tools, so exposing them here too would only duplicate names.
 import { spawn, execFileSync } from 'node:child_process'
+import { readFile } from 'node:fs/promises'
 import { resolve, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { register } from '../src/register.js'
@@ -91,6 +92,34 @@ function processRun(argv, init = {}) {
   })
 }
 
+function transcriptMessageText(event) {
+  const content = event?.message?.content
+  if (typeof content === 'string') return content
+  if (!Array.isArray(content)) return ''
+  return content.filter(b => b && b.type === 'text' && typeof b.text === 'string').map(b => b.text).join('\n')
+}
+
+async function recentTranscriptMessages(last) {
+  try {
+    const cursor = await helperRpc('peer.transcriptCursor', { sessionId: sid })
+    if (!cursor?.file) return []
+    const raw = await readFile(cursor.file, 'utf8')
+    const rows = []
+    for (const line of raw.split('\n')) {
+      if (!line.trim()) continue
+      let event
+      try { event = JSON.parse(line) } catch { continue }
+      if (event.isSidechain === true) continue
+      if (event.type !== 'user' && event.type !== 'assistant') continue
+      const text = transcriptMessageText(event)
+      if (!text) continue
+      rows.push({ role: event.type === 'user' ? 'user' : 'assistant', text })
+    }
+    const n = Math.max(1, Number(last) || 30)
+    return rows.slice(-n)
+  } catch { return [] }
+}
+
 const toolDefs = new Map()
 const handlers = []
 function on(event, opts, fn) {
@@ -103,7 +132,9 @@ const $ = {
   session: {
     id: async () => sid,
     cwd: async () => cwd || process.cwd(),
-    messages: async () => [],
+    // register() uses host.messages({last:N}) to tell whether this turn was
+    // relayed by WeChat/another session (for the desktop create fallback).
+    messages: async args => recentTranscriptMessages(args?.last),
     send: async args => {
       try {
         const to = args?.to?.sessionId
