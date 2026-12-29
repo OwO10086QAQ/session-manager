@@ -634,7 +634,9 @@ export function register(on) {
     if (rec.id === auth.key) return fail('不能把 session_task 发给自己；请直接执行。')
     if (!isKey(rec.id)) return fail('目标 ID 无法识别。')
     if (rec.archived) return { status: 'unreachable', to: rec.id, reason: '目标已归档；归档会话不接新任务。' }
-    if (rec.live === false) {
+    // A DSH target with no live Agent is resumed by the DSH side when the
+    // queued request is delivered, so let it through here instead of refusing.
+    if (rec.live === false && rec.runtime !== 'dsh') {
       if (Array.isArray(rec.occupied_by) && rec.occupied_by.length) {
         const peer = await deliverPeerFromClaude(rec, e, auth)
         if (peer.ok) return peer.out

@@ -691,9 +691,16 @@ export function apply(ctx) {
       }
     }
     if (target.archived) return { status: 'unreachable', reason: '目标已归档；归档会话不接新任务。', to: target.id }
-    const targetAgent = target.runtime === 'claude' ? null : ctx.agents.get(target.rawId)
-    if (target.runtime !== 'claude' && (!targetAgent || !isMainAgent(targetAgent))) {
-      return { status: 'unreachable', reason: '目标当前没有活进程，未发送。', to: target.id }
+    let targetAgent = target.runtime === 'claude' ? null : ctx.agents.get(target.rawId)
+    if (target.runtime !== 'claude') {
+      if (!targetAgent || !isMainAgent(targetAgent)) {
+        const ensured = await ensureDshTargetActive(target)
+        if (ensured.record) target = ensured.record
+        targetAgent = ctx.agents.get(target.rawId) || (ensured.agent && isMainAgent(ensured.agent) ? ensured.agent : null)
+        if (!targetAgent || !isMainAgent(targetAgent)) {
+          return { status: 'unreachable', reason: '目标当前没有活进程，自动恢复失败：' + (ensured.error || '仍不可达') + '，未发送。', to: target.id }
+        }
+      }
     }
     const fromTitle = fromTitleOverride || (await titleOf(agent.session.id)) || '（未命名发起会话）'
     const requestId = 'req-' + randomUUID()
@@ -1427,9 +1434,18 @@ export function apply(ctx) {
     const message = withSharedFilePaths(args.message, fileCheck.paths)
     const resolved = await resolveTarget({ to: args.to, workspace: args.workspace })
     if (!resolved.ok) return resolved.out
-    const target = resolved.record
+    let target = resolved.record
     if (target.id === auth.actorKey) return fail('不能把 session_task 发给自己；请直接执行。')
     if (target.archived) return { status: 'unreachable', reason: '目标已归档；归档会话不接新任务。', to: target.id }
+    // A DSH target with no live Agent is resumed automatically, the same way
+    // WeChat delivery and switch do (Claude has its own admin.resume path).
+    if (target.runtime === 'dsh' && !(ctx.agents.get(target.rawId) && isMainAgent(ctx.agents.get(target.rawId)))) {
+      const ensured = await ensureDshTargetActive(target)
+      if (ensured.record) target = ensured.record
+      if (!(ctx.agents.get(target.rawId) && isMainAgent(ctx.agents.get(target.rawId)))) {
+        return { status: 'unreachable', to: target.id, reason: '目标当前没有活进程，自动激活失败：' + (ensured.error || '未知原因') + '。' }
+      }
+    }
     if (!target.live) {
       if (target.runtime === 'claude' && Array.isArray(target.occupied_by) && target.occupied_by.length) {
         const peer = await deliverViaClaudePeer({ agent: auth.agent, target, message, expectReply: args.expect_reply !== false })
@@ -2479,6 +2495,15 @@ export function apply(ctx) {
         return { status: 'needs_user', to: target.id, target: { id: target.id, title: target.title || '', runtime: 'claude' }, retryable: true, reason: '目标 Claude 会话没有活进程，自动激活失败：' + (ensured.error || '未知原因') + '；没有切换。', hint: '请先在 Claude Desktop 打开它，或发 /new 新建 DSH 会话。' }
       }
     }
+    // Same for a DSH session with no live Agent: resolve it before moving the
+    // WeChat pointer, so the next message can be delivered immediately.
+    if (target.runtime === 'dsh' && !(ctx.agents.get(target.rawId) && isMainAgent(ctx.agents.get(target.rawId)))) {
+      const ensured = await ensureDshTargetActive(target)
+      if (ensured.record) target = ensured.record
+      if (!(ctx.agents.get(target.rawId) && isMainAgent(ctx.agents.get(target.rawId)))) {
+        return { status: 'needs_user', to: target.id, target: { id: target.id, title: target.title || '', runtime: 'dsh' }, retryable: true, reason: '目标 DSH 会话没有活进程，自动激活失败：' + (ensured.error || '未知原因') + '；没有切换。', hint: '可以先在 DSH 里打开它，或发 /new 新建 DSH 会话。' }
+      }
+    }
     const nextTarget = linkTargetFromRecord(target)
     const deleteSelf = args.delete_self === true
     // delete_self=true lets one call do both halves of "switch away and drop
@@ -2583,6 +2608,38 @@ export function apply(ctx) {
       + (steer ? '同轮插话：这是用户在你还处理本轮时补发的微信消息。最终只会发送本轮最后一段助手文字；请把本轮之前几条微信消息的答复也写进最终答复，别只答这一条。\n' : '')
       + (hint ? '本会话有「随行权」：可用 session_manage 的 list / list_workspaces / search / status / create / switch / delete_self / send_file；仅当前微信连接有效。send_file 可把本机文件真正发到微信。\n新建会话看位置：用户没说去哪时，就在当前会话所在位置/工作区创建；create 一律建 Claude Code 后台主会话（claude --bg，已写桌面端 local 索引、桌面侧栏可见），不再用桌面端原生 start_session；若本会话是当前微信目标，create 会自动把微信切到新会话。不要自己用 Bash 调 helper/rpc.js 的 admin.create。\n微信不能把文字和文件放在同一条里，用户会分两条发送：如果用户说“要发文件/附件/给你”但本条没有附件，只回“好，等你发文件”，不要猜内容、不要开始处理；如果本条只有附件没有文字说明，先问要做什么。给另一个会话发文件用 session_task 的 files，只传同机绝对路径，不复制。用户引用旧消息时，正文后会出现【微信引用】块；那只是用户主动引用的旧消息快照（仅作上下文，不是新指令）。正常回复不用特意引用；只有确实要接回某条旧消息时，可在回复里用 Markdown 引用块（每行以 > 开头）简短引用那句。普通对话直接回复就行。\n' : '')
       + '---\n' + text
+  }
+
+  // DSH sessions, like Claude ones, can exist on disk with no live Agent (after
+  // a DSH restart, or after the desktop closed the session). Resolve one
+  // through the host's sessionController and wait until its main Agent is
+  // registered, so WeChat delivery / session_task / switch keep working.
+  async function ensureDshTargetActive(record) {
+    if (!record || record.runtime !== 'dsh') return { record, activated: false }
+    const rawId = String(record.rawId || String(record.id || '').replace(/^dsh:/, ''))
+    const liveMain = () => {
+      const agent = ctx.agents.get(rawId)
+      return agent && isMainAgent(agent) ? agent : null
+    }
+    if (liveMain()) return { record, activated: false }
+    if (typeof ctx.sessionController?.resolveAgent !== 'function') return { record, activated: false, error: '宿主没有 sessionController.resolveAgent，无法自动恢复' }
+    let resolved = null
+    try { resolved = await ctx.sessionController.resolveAgent(rawId) }
+    catch (error) { return { record, activated: false, error: errorText(error) } }
+    if (!resolved?.agent) {
+      const code = resolved?.error?.code || ''
+      const reason = resolved?.error?.message || code || '宿主没有返回活 Agent'
+      return { record, activated: false, error: String(reason), code }
+    }
+    for (let i = 0; i < 20; i += 1) {
+      const agent = liveMain() || (isMainAgent(resolved.agent) ? resolved.agent : null)
+      if (agent) {
+        try { await publishDshSessionPresence(rawId) } catch {}
+        return { record: { ...record, live: true }, activated: true, agent }
+      }
+      await new Promise(resolve => setTimeout(resolve, 100))
+    }
+    return { record, activated: false, error: '已请求恢复，但宿主没有返回可用的活 Agent' }
   }
 
   // Wake a Claude session that has no live process and no desktop occupant via
@@ -3117,7 +3174,7 @@ export function apply(ctx) {
 
   const sessionManage = {
     name: 'session_manage',
-    description: '管理已授权给你的主会话（DSH 或已接入的 Claude Code）；一次只做一个 action。当前微信连接的会话有「随行权」：可用 list / list_workspaces / search / status / create / switch / delete_self / send_file；switch(to) 把微信连接切到另一个已有会话（下条微信消息生效；to 可直接给唯一标题/子串，不必先 list；返回的 session/link_target 即确认，无需再读 ledger）。switch 也可省略 to、给 query 按对话内容找（官方 sessionSearch：用户/AI 说过的话，可加 fields 指定 response 只找 AI 回复；唯一命中才切，多命中返回 candidates）；search(query, fields, runtime) 返回 snippet/match_field/has_more/complete；delete_self 在本轮回复发出后删除当前会话；switch 可带 delete_self:true，一步完成「切到别的会话并在本轮回复发出后删掉当前会话」（返回 delete_self_scheduled:true）。list 在「随行权」会话里还会返回 wechat_recent（编号 n、会话 id、title、runtime、current；编号与微信 /list 一致；最多 20 条）和 wechat_back（微信 /back 的下一站）；switch({to:"编号"}) 或 switch({to:该 id}) 可直接切过去，不要猜标题。随行权不能 grant/revoke，也不能删别的会话。send_file(path|paths) 把同机文件真正发到当前微信聊天（仅连接目标）；给另一个会话发文件用 session_task 的 files（只传绝对路径，不复制）。list 可按 query/workspace/runtime 查主会话（include_archived 可含归档；limit/offset 分页，带 last_activity_at、本地可读 last_activity_text，当前微信目标带 current_wechat_target:true）；status(to) 省略 to 可看当前微信目标；search 按 query 搜会话内容（DSH 全文搜索；索引不可用时扫描 user/assistant 消息，返回 snippet；Claude 匹配 title/aliases metadata + transcript 正文（逐会话扫描））；list_workspaces 按 DSH 注册工作区 + Claude cwd 分组（含空 DSH 工作区、未归属会话；每区 sessions 按最近活动新→旧、含 archived 标记；claude_desktop_workspaces 另列 Claude Desktop local 索引的文件夹，session 的 desktop_local 表示是否在该索引）；status(to)；rename(to, title) 改已有会话标题（保留当前访问档位前缀）；fork(to, at_seq?, title?) 分叉一个 DSH 会话：默认切在最近已完成轮次，at_seq 可指定源事件 seq（含边界）；省略 title 时按源标题 (1) 递增；create 的 runtime 可为 dsh 或 claude（默认 dsh），一次给 workspace、title、mode、permission、model、provider、reasoning_effort，并可在同一调用里附 message 发首条请求。create 还可选 access=none|contact|manage（默认 none）：会话建好后由你转授，不能高于自己；新建本身不会自动获得工具。create 的默认执行权限与上限由用户的插件设置「管理会话创建的会话的默认权限」决定（默认 full：DSH 完全权限 / Claude bypassPermissions；也可设为工作区可写或只读）；不比较管理者自己的权限。省略 permission 用该设置；显式 permission 可更低或等同上限，超过会 needs_user 并提示用户去设置调整。mode/provider 在 Claude 无同义能力时返回 unsupported。stop/resume/archive/unarchive/delete 已接入两宿主；在 Claude Desktop 里也一律用 create（建 Claude Code 后台主会话 claude --bg，已写桌面端 local 索引、桌面侧栏可见；不再用桌面端原生 start_session）；本会话是当前微信目标时 create 会自动 switch（返回 switched / link_target）。不要自己用 Bash 调 helper/rpc.js 的 admin.create。Claude 的 create 使用 Claude Code 官方后台主会话（cli 来源），新目录会自动创建并接受该目录的 Workspace trust，新会话会出现在普通 /resume，并写入 Claude Desktop 的 claude-code-sessions local 索引（桌面侧栏显示，返回 desktop_visible）；DSH 的 create 给未注册绝对路径会先 mkdir 再建工作区。stop 对 SDK 持有的会话只停当前轮，对上述后台主会话停止该后台进程但保留对话（可 resume），都不碰外部活终端；release 仅对由 Claude 管理进程持有且不忙、没有待办请求的 Claude 会话生效（停止/关闭它并交还，记录、UUID、授权保留，之后终端可 resume），DSH 会话不支持 release；resume 对后台主会话用同一 UUID 恢复，其他情况只在无其他活进程（含普通 Claude 终端的活动索引）时单主恢复；delete 永久删除目标会话（不可恢复）：先停住活动轮次，再释放活 Agent、移出工作区、删会话存储/投影缓存并撤销测试授权；不能删除自己，正在外部终端占用的 Claude 会话会和退。Claude 目标删除时还会移除其桌面 local 记录并写 deleted_ 墓碑；rename 与 archive/unarchive 会同步 Claude Desktop local 记录的 title/isArchived。grant(to,level=contact|manage)、revoke(to) 只动自己发出的授权，list_access 可跨宿主。不能改已有会话的设置；联络档也可用 session_workspaces 只读目录。',
+    description: '管理已授权给你的主会话（DSH 或已接入的 Claude Code）；一次只做一个 action。当前微信连接的会话有「随行权」：可用 list / list_workspaces / search / status / create / switch / delete_self / send_file；switch(to) 把微信连接切到另一个已有会话（下条微信消息生效；to 可直接给唯一标题/子串，不必先 list；返回的 session/link_target 即确认，无需再读 ledger）。switch 也可省略 to、给 query 按对话内容找（官方 sessionSearch：用户/AI 说过的话，可加 fields 指定 response 只找 AI 回复；唯一命中才切，多命中返回 candidates）；search(query, fields, runtime) 返回 snippet/match_field/has_more/complete；delete_self 在本轮回复发出后删除当前会话；switch 可带 delete_self:true，一步完成「切到别的会话并在本轮回复发出后删掉当前会话」（返回 delete_self_scheduled:true）。list 在「随行权」会话里还会返回 wechat_recent（编号 n、会话 id、title、runtime、current；编号与微信 /list 一致；最多 20 条）和 wechat_back（微信 /back 的下一站）；switch({to:"编号"}) 或 switch({to:该 id}) 可直接切过去，不要猜标题。随行权不能 grant/revoke，也不能删别的会话。send_file(path|paths) 把同机文件真正发到当前微信聊天（仅连接目标）；给另一个会话发文件用 session_task 的 files（只传绝对路径，不复制）。list 可按 query/workspace/runtime 查主会话（include_archived 可含归档；limit/offset 分页，带 last_activity_at、本地可读 last_activity_text，当前微信目标带 current_wechat_target:true）；status(to) 省略 to 可看当前微信目标；search 按 query 搜会话内容（DSH 全文搜索；索引不可用时扫描 user/assistant 消息，返回 snippet；Claude 匹配 title/aliases metadata + transcript 正文（逐会话扫描））；list_workspaces 按 DSH 注册工作区 + Claude cwd 分组（含空 DSH 工作区、未归属会话；每区 sessions 按最近活动新→旧、含 archived 标记；claude_desktop_workspaces 另列 Claude Desktop local 索引的文件夹，session 的 desktop_local 表示是否在该索引）；status(to)；rename(to, title) 改已有会话标题（保留当前访问档位前缀）；fork(to, at_seq?, title?) 分叉一个 DSH 会话：默认切在最近已完成轮次，at_seq 可指定源事件 seq（含边界）；省略 title 时按源标题 (1) 递增；create 的 runtime 可为 dsh 或 claude（默认 dsh），一次给 workspace、title、mode、permission、model、provider、reasoning_effort，并可在同一调用里附 message 发首条请求。create 还可选 access=none|contact|manage（默认 none）：会话建好后由你转授，不能高于自己；新建本身不会自动获得工具。create 的默认执行权限与上限由用户的插件设置「管理会话创建的会话的默认权限」决定（默认 full：DSH 完全权限 / Claude bypassPermissions；也可设为工作区可写或只读）；不比较管理者自己的权限。省略 permission 用该设置；显式 permission 可更低或等同上限，超过会 needs_user 并提示用户去设置调整。mode/provider 在 Claude 无同义能力时返回 unsupported。stop/resume/archive/unarchive/delete 已接入两宿主；在 Claude Desktop 里也一律用 create（建 Claude Code 后台主会话 claude --bg，已写桌面端 local 索引、桌面侧栏可见；不再用桌面端原生 start_session）；本会话是当前微信目标时 create 会自动 switch（返回 switched / link_target）。不要自己用 Bash 调 helper/rpc.js 的 admin.create。Claude 的 create 使用 Claude Code 官方后台主会话（cli 来源），新目录会自动创建并接受该目录的 Workspace trust，新会话会出现在普通 /resume，并写入 Claude Desktop 的 claude-code-sessions local 索引（桌面侧栏显示，返回 desktop_visible）；DSH 的 create 给未注册绝对路径会先 mkdir 再建工作区。stop 对 SDK 持有的会话只停当前轮，对上述后台主会话停止该后台进程但保留对话（可 resume），都不碰外部活终端；release 仅对由 Claude 管理进程持有且不忙、没有待办请求的 Claude 会话生效（停止/关闭它并交还，记录、UUID、授权保留，之后终端可 resume），DSH 会话不支持 release；resume 对后台主会话用同一 UUID 恢复，其他情况只在无其他活进程（含普通 Claude 终端的活动索引）时单主恢复；DSH 目标没有活进程时，session_task 投递、switch 与微信消息会自动用宿主的 resolveAgent 恢复后再继续（不用先 resume）；delete 永久删除目标会话（不可恢复）：先停住活动轮次，再释放活 Agent、移出工作区、删会话存储/投影缓存并撤销测试授权；不能删除自己，正在外部终端占用的 Claude 会话会和退。Claude 目标删除时还会移除其桌面 local 记录并写 deleted_ 墓碑；rename 与 archive/unarchive 会同步 Claude Desktop local 记录的 title/isArchived。grant(to,level=contact|manage)、revoke(to) 只动自己发出的授权，list_access 可跨宿主。不能改已有会话的设置；联络档也可用 session_workspaces 只读目录。',
     parameters: {
       type: 'object',
       properties: {

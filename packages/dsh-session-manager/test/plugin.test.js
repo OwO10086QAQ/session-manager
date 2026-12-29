@@ -1230,6 +1230,40 @@ test('switch(delete_self:true)：切走后本轮回复后删除旧会话，保�
   assert.equal(afterFail.pendingDelete || null, null, '删除失败不能留下永不清理的 pendingDelete')
 })
 
+test('DSH 目标没有活进程：微信投递、switch 与 session_task 都会自动恢复（resolveAgent）后再投递/切换', async t => {
+  const h = await harness({ waitMs: 30 })
+  t.after(() => h.cleanup())
+  await h.ledger.grantByUser('dsh:a', 'manage')
+  const service = h.provided.sessionManagerWechatLink
+  await h.ledger.setLink('wechat', { version: 1, target: wechatLinkTarget('dsh:a', '甲主会话', '/work/a', '工作区甲', 'ws-a') })
+  h.agents.delete('b')
+  let resumed = 0
+  const originalResolve = h.sessionController.resolveAgent
+  h.sessionController.resolveAgent = async id => { resumed += 1; return originalResolve(id) }
+  // switch 到没有活进程的 DSH 目标会先恢复，再切指针
+  const sw = await h.invoke(h.a, 'session_manage', { action: 'switch', to: 'dsh:b' })
+  assert.equal(sw.status, 'completed')
+  assert.equal(h.agents.has('b'), true)
+  assert.equal(resumed, 1)
+  // 微信投递到没有活进程的 DSH 目标：先恢复，再投递（不再“未发送”）
+  h.agents.delete('b')
+  const pending = service.deliverText('叫醒它')
+  await until(() => h.agents.has('b'), 'DSH 目标通过 resolveAgent 自动恢复')
+  const agent = h.agents.get('b')
+  await until(() => agent.steered.length > 0, '消息投给恢复后的 Agent')
+  await h.completeTurn(agent, 1, '醒了', agent.steered[0])
+  const outcome = await pending
+  assert.equal(outcome.status, 'completed')
+  assert.equal(outcome.reply, '醒了')
+  assert.equal(resumed, 2)
+  // session_task 到没有活进程的 DSH 目标同样自动恢复（不再提示先 resume）
+  h.agents.delete('b')
+  const task = await h.invoke(h.a, 'session_task', { to: 'dsh:b', message: '任务', expect_reply: false })
+  assert.equal(task.status, 'delivered')
+  assert.equal(h.agents.has('b'), true)
+  assert.equal(resumed, 3)
+})
+
 test('switch：目标 Claude 会话没有活进程（未在桌面打开、也不是后台会话）时拒绝切换且连接不变', async t => {
   const h = await harness()
   t.after(() => h.cleanup())

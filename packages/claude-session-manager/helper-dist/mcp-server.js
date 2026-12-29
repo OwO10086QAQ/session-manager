@@ -707,7 +707,7 @@ function register(on2) {
     if (rec.id === auth.key) return fail("\u4E0D\u80FD\u628A session_task \u53D1\u7ED9\u81EA\u5DF1\uFF1B\u8BF7\u76F4\u63A5\u6267\u884C\u3002");
     if (!isKey(rec.id)) return fail("\u76EE\u6807 ID \u65E0\u6CD5\u8BC6\u522B\u3002");
     if (rec.archived) return { status: "unreachable", to: rec.id, reason: "\u76EE\u6807\u5DF2\u5F52\u6863\uFF1B\u5F52\u6863\u4F1A\u8BDD\u4E0D\u63A5\u65B0\u4EFB\u52A1\u3002" };
-    if (rec.live === false) {
+    if (rec.live === false && rec.runtime !== "dsh") {
       if (Array.isArray(rec.occupied_by) && rec.occupied_by.length) {
         const peer = await deliverPeerFromClaude(rec, e, auth);
         if (peer.ok) return peer.out;

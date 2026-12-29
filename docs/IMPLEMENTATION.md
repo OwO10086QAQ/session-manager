@@ -361,3 +361,12 @@
 - **`/delete <编号|标题片段>`**：DSH `wechatLinkService.deleteRef`（数字→recent；标题→resolveTarget；当前目标拒绝；调 `manageDelete` 非 force；成功后从 recent/history 移除）；wechat-link `handleDeleteCmd` + 分发 + `/help` 文案。
 - **修「找不到 Claude 的 transcript」**：`deliverWechatToClaude` 不再在投递前因 `claudeTranscriptCursor()` 为空失败；先投递（live 走 deliverRequest、桌面占用走 peer.send），再轮询 transcript 文件最多 20s（80×250ms），从 offset 0 读（新文件），仍无才失败。
 - **测试**：Node 87（+微信历史测试内 list/编号 switch 断言、`/delete` 解析拒绝 1 条）/ Claude mods 17（list 测试 + `wechat_recent`/`wechat_back` 断言）；`npm run build` 成功。
+
+## 2026-12-30：DSH 目标无活进程也能自动激活（与 Claude 相同的体验）
+
+- **现象**：微信目标是 DSH 会话但该会话没有活 Agent（DSH 重启/桌面关闭后）时，`deliverRequest` 直接返回「目标当前没有活进程，未发送。」；`switch` 到这种 DSH 会话也不可用。
+- **`ensureDshTargetActive(record)`**（`dsh-session-manager/src/index.js`）：`ctx.agents.get(rawId)` 无主 Agent 时调用宿主 `ctx.sessionController.resolveAgent(rawId)`，最多等 2s（20×100ms）确认主 Agent 注册并 `publishDshSessionPresence`；失败返回 `{error, code}`（busy/writer-held/not-found 等）。
+- **接入点**：`deliverRequest`（DSH 目标无活 Agent 时先恢复再 steer；微信投递 `deliverWechatInbound`/`steerWechatInbound` 经它自动享有）、`taskHandler`（session_task 提前检查前先恢复，不再提示先 resume）、`manageSwitch`（切 DSH 目标前先恢复，失败返回 needs_user「目标 DSH 会话没有活进程，自动激活失败…没有切换」）。
+- **Claude 侧**：`session_task` 到 DSH 目标（`rec.live === false` 且 runtime dsh）不再提前拒绝，入队由 DSH 侧自动恢复。
+- **文案**：工具描述补充 DSH 自动恢复说明；错误改为“自动恢复失败…”并带宿主原因。
+- **测试**：Node 88（新增 1 条：DSH 目标无活 Agent 时微信投递/switch/session_task 自动 resolveAgent 并恢复；resolveAgent 计数 3）；Claude mods 17 全过；`npm run build` 成功。
