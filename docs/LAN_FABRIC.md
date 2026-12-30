@@ -76,6 +76,17 @@
 
 ## 5. 工具用法
 
+### 5.0 设置页界面（傻瓜式）
+
+DSH **设置 → 会话管理** 最下面新增「跨设备（局域网）」区块：
+
+1. 显示本机名称与设备 ID。
+2. 点 **生成配对码** → 显示 6 位大号数字（5 分钟有效、一次性）。
+3. 在另一台设备的同一区块里输入这 6 位码（自动发现失败时可填对方 `IP:端口`）→ 点 **配对**。
+4. 配对成功出现在「已配对设备」列表：在线/离线、名称、ID、地址；每行一个 **解除配对** 按钮。
+
+后端路由：`GET /session-manager/devices`（本机信息 + 已配对列表 + 待配对状态，不含私钥）与 `POST /session-manager/devices`（`op: generate_code | pair {code, address?} | unpair {to}`），与授权接口一样只允许本机回环/宿主连接访问。
+
 ### 5.1 设备管理（session_manage）
 
 ```text
@@ -137,5 +148,5 @@ session_task { device:'Windows 工作站', to:'dsh:会话ID或标题', message:'
 
 ## 9. 测试与后续
 
-- 测试：`packages/core/test/fabric.test.js`（配对码、错误码拒绝、双向加密 RPC、未知方法、信任持久化、解除配对）、`packages/dsh-session-manager/test/plugin.test.js` 的「局域网跨设备」1 条（用假对端设备验证 DSH 的 pair/devices/list device/task device/反向 manage/switch 拒绝/微信不跨设备）、`packages/claude-session-manager/tests/manager.test.ts` 的「跨设备」1 条（Claude 侧 device 经 relay.manage/relay.task 转发）。Node 90 / Claude 18。
+- 测试：`packages/core/test/fabric.test.js`（配对码、错误码拒绝、双向加密 RPC、未知方法、信任持久化、解除配对）、`packages/dsh-session-manager/test/plugin.test.js` 的「局域网跨设备」1 条（用假对端设备验证 DSH 的 pair/devices/list device/task device/反向 manage/switch 拒绝/微信不跨设备）与「跨设备设置接口」1 条（fabric 禁用/启用、生成码、非法码、未知 op、非本机 401）、`packages/claude-session-manager/tests/manager.test.ts` 的「跨设备」1 条（Claude 侧 device 经 relay.manage/relay.task 转发）。Node 91 / Claude 18。
 - 后续（阶段 2）：Claude helper 的 admin-daemon 启动同一 fabric 服务端（让仅装 Claude Code 的设备也能被配对/管理）；跨设备长任务回执（`accepted` 后由远端主动回执）；设备重命名；多设备信任列表 UI；可选 mDNS。

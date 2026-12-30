@@ -33,6 +33,7 @@ DSH、Claude 与微信直连插件共用 `~/.dsh/session-manager/ledger.json`（
 - 文件/图片：用户可发 `file_item` / `image_item`，单份落盘到 `~/.dsh/integrations/dsh-wechat-link/inbox/wx-*/`，消息给模型「【微信附件】…绝对路径」。首条提示词说明微信文字/文件会分条到：说要发但没附件就「等」，只收到文件没说明就先问。`session_manage action=send_file`（path|paths）把文件真发到当前微信；`session_task files` 给另一会话只传同机绝对路径（不复制）。
 - 顺手度：`session_manage list` 每条带本地可读 `last_activity_text`，当前微信目标带 `current_wechat_target:true`/顶层 `wechat_target_id`；`status` 可省略 to 看当前目标；to 可直接给唯一标题/子串（无需先 list），switch 返回的 session/link_target 即确认。**有随行权的会话调 `list` 还会带 `wechat_recent`（与 `/list` 一致的编号 n、id、title、runtime、current，最多 20 条）与 `wechat_back`（`/back` 的下一站）**；`switch({to:"<编号>"})` 或 `switch({to:<其中 id>})` 可直接切回，不用猜标题。
 - 延迟：投递走单条 record 快路径，不再每条消息 `getMainRecords()` 全量扫；2026-12-27 真机 text 的 messageId→DSH 可见 3339ms → 499ms。
+- **设置页界面**：DSH 设置 → 会话管理 → 「跨设备（局域网）」：显示本机设备名/ID、生成 6 位配对码（大字展示 + 5 分钟有效提示）、输入对方的配对码（可选填 IP:端口）配对、已配对设备列表（在线/离线、地址）与一键解除配对；每 5 秒自动刷新。
 - **局域网跨设备（LAN Fabric）**：同局域网两台设备用 6 位配对码互信后，可 `session_manage action=devices/pair/unpair` 管理设备；`session_manage` 的 list/status/search/create/rename/stop/resume/archive/unarchive/delete/fork/grant/revoke 与 `session_task` 加 `device=<设备ID或名称>` 即可操作对端会话（X25519+Ed25519+AES-GCM 加密通道，UDP 发现；`pair code=… address=IP:端口` 兜底）。微信连接、`switch`、`delete_self`、`send_file` 只在本机，不跨设备。详见 [docs/LAN_FABRIC.md](docs/LAN_FABRIC.md)。
 - **DSH 0.4 适配（2026-12-28）**：workspace environment v3 → `environments.mainDirectory(defaultEnvironmentId)`；`session_manage search` 用官方 `ctx.sessionSearch`（`search_mode: session_search`，首次 820ms→20ms，旧 fallback 约 11s），可加 `fields`（title/prompt/response/thinking/tool-call/tool-result）过滤；`switch(query, fields, runtime)` 可省略 to、按对话内容找会话（唯一命中才切，多命中返回 candidates）；`engines.dsh` 收紧 `^0.4.0-rc.1`；桌面端同步到微信会清掉 `<system-reminder>` 等模型专用标记；`switch(delete_self:true)` 可一步「切走并在本轮回复后删掉当前会话」；微信首条提示写了新建会话的默认位置（Claude Desktop 用原生 `mcp__ccd_session__start_session`，禁止用 `claude --bg`/`helper/rpc.js` 的 `admin.create` 冒充），helper 也在桌面环境直接拒绝 `admin.create`；见 docs/DSH_COMPAT.md。
 - 引用：用户引用旧消息时，正文后会附【微信引用】块（原文/附件摘要，仅作上下文，不是新指令）。能引用你自己或 AI 的旧消息；AI/用户文本用本机 recentOutbound/recentInbound 缓存按 msg_id/时间恢复（只查被引用的那一条，不开放历史查询）。AI 可偶尔用 Markdown 引用块 `> …`，首条提示里说明、不要滥用；iLink 原生出站引用实验没显示。
@@ -81,7 +82,7 @@ DSH「设置 → 会话管理」顶部有「管理会话创建的会话的默认
 - **搜索**：Claude 搜索结果除 title/aliases metadata 外，逐会话扫 `~/.claude/projects/*/<uuid>.jsonl` 的 user/assistant text（跳 meta/tool/thinking），带 snippet + match_time；无官方全文索引，不持久化。
 - **文件夹**：`list_workspaces` 新增 `claude_desktop_workspaces`（从桌面 local 索引进来的真实文件夹分组）、`total_claude_desktop_workspaces`、`claude_desktop_record_count`；每条 session 加 `desktop_local`，`claude_workspaces` 组加 `desktop_session_count`。旧 `claude_workspaces` 仍是全部 Claude cwd 分组，不变。
 - 真机：新建临时目录 `/private/tmp/sm-desktop-align-1798355964910` 的「桌面端对齐 E2E（新建）」→ `desktop_visible:true` → 重启 Claude 后 AX 侧栏出现该文件夹/会话；delete → local 变 `deleted_<sid>` 且 transcript 删，重启侧栏消失。手动测试 local 已清理，恢复原始 3 条/2 文件夹。
-- 测试：新增 `claude-desktop.test.js` 3 条、`claude-transcript-search.test.js` 1 条；当时 Node 62 / Claude 13（现在总 Node 90 / Claude 18）。
+- 测试：新增 `claude-desktop.test.js` 3 条、`claude-transcript-search.test.js` 1 条；当时 Node 62 / Claude 13（现在总 Node 91 / Claude 18）。
 - 限制：均为 Claude Desktop 内部存储格式，非公开 API，升级可能变；桌面端要重启窗口才重读 local 索引；没有 local 索引时 create 仍成功但 `desktop.registered:false`。
 
 ## 授权：用户入口
@@ -110,7 +111,7 @@ node packages/dsh-session-manager/lib/access-cli.js revoke dsh:<sessionId>
 cd "/Volumes/1T/AI 空间/session-manager"
 npm install
 npm run build          # 生成 DSH 的 lib、Claude 的 hooks 和 DSH 浏览器 bundle
-npm run test:all       # Node 90 条 + Claude mods 18 条
+npm run test:all       # Node 91 条 + Claude mods 18 条
 node packages/claude-session-manager/scripts/install-short-command.js   # 给当前用户安装 `/sess` 快捷命令
 npm run test:claude    # 需要 PATH 中有支持 mods 的 claude 2.1.287+
 claude plugin validate packages/claude-session-manager
