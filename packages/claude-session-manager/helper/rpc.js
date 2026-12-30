@@ -1,9 +1,9 @@
-import { promises as fs } from 'node:fs'
+import { promises as fs, existsSync } from 'node:fs'
 import net from 'node:net'
 import path from 'node:path'
 import { spawn } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
-import { randomUUID } from 'node:crypto'
+import { randomUUID, createHash } from 'node:crypto'
 import { Ledger, defaultLedgerPath } from '../../core/src/ledger.js'
 import { sendPeerMessage, claudeTranscriptCursor, pollClaudePeerReply } from './peer-message.js'
 import { publishPresence, removePresence, readPresence, enqueue, listEnvelopes, claim } from '../../core/src/mailbox.js'
@@ -14,7 +14,17 @@ import { publishPresence, removePresence, readPresence, enqueue, listEnvelopes, 
 let input = ''
 for await (const chunk of process.stdin) input += chunk
 
-function adminSocketPath() { return path.join(path.dirname(defaultLedgerPath(process.env)), 'claude-admin.sock') }
+function adminSocketPath() {
+  const dir = path.dirname(defaultLedgerPath(process.env))
+  // Windows cannot listen on a file-backed AF_UNIX path here (EACCES); Node
+  // supports named pipes instead. The pipe name includes a hash of the ledger
+  // dir so separate profiles/users do not collide.
+  if (process.platform === 'win32') {
+    const hash = createHash('sha1').update(dir.toLowerCase()).digest('hex').slice(0, 12)
+    return '\\\\.\\pipe\\dsh-sm-claude-admin-' + hash
+  }
+  return path.join(dir, 'claude-admin.sock')
+}
 function connectAdmin(socketPath, timeoutMs) {
   return new Promise((resolve, reject) => {
     const socket = net.createConnection(socketPath)
@@ -30,7 +40,11 @@ async function adminCall(method, args) {
   try { socket = await connectAdmin(socketPath, 1200) }
   catch (error) {
     if (error.code === 'ENOENT' || error.code === 'ECONNREFUSED') { try { await fs.unlink(socketPath) } catch {} }
-    const daemon = fileURLToPath(new URL('./admin-daemon.js', import.meta.url))
+    const localDaemon = fileURLToPath(new URL('./admin-daemon.js', import.meta.url))
+    // Prefer the bundled daemon when this is the source helper (Windows/dev
+    // checkouts may not have node_modules for @anthropic-ai/claude-agent-sdk).
+    const bundledDaemon = fileURLToPath(new URL('../helper-dist/admin-daemon.js', import.meta.url))
+    const daemon = localDaemon.includes('helper-dist') ? localDaemon : (existsSync(bundledDaemon) ? bundledDaemon : localDaemon)
     const child = spawn(process.execPath, [daemon], { detached: true, stdio: 'ignore', env: process.env, cwd: path.dirname(daemon) })
     child.unref()
     let last = error

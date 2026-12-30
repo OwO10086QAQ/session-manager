@@ -459,7 +459,7 @@ export function register(on) {
       watch.seen = Boolean(out.seen)
       if (out.done) {
         peerWatches.delete(watch.requestId)
-        await ledger.updateRequest(watch.requestId, { status: 'completed', finishedAt: Date.now() })
+        await ledger.updateRequest(watch.requestId, { status: 'completed', finishedAt: Date.now(), reply: out.reply || '' })
         await forwardReceipts([{ request: { id: watch.requestId }, status: 'completed', reply: out.reply || '' }])
       } else if (Date.now() >= watch.deadline) {
         peerWatches.delete(watch.requestId)
@@ -560,7 +560,11 @@ export function register(on) {
       else if (e.reason === 'aborted') { status = 'stopped'; reason = '目标当前轮被停止' }
       else if (e.reason === 'refusal') { status = 'failed'; reason = '目标拒绝了这个请求' }
       else { status = 'failed'; reason = '目标执行出错' }
-      const updated = await ledger.updateRequest(request.id, { status, finishedAt: Date.now(), reason }, { ifStatusIn: ['queued', 'anchored', 'accepted'] })
+      // Keep the final reply on the request too: cross-device callers cannot
+      // receive the normal receipt envelope (their origin is `device:…`), so
+      // the device handler waits on this record and returns the reply itself.
+      const reply = status === 'completed' ? String(e.answer ?? '') : undefined
+      const updated = await ledger.updateRequest(request.id, { status, finishedAt: Date.now(), reason, ...(reply !== undefined ? { reply } : {}) }, { ifStatusIn: ['queued', 'anchored', 'accepted'] })
       if (!updated.changed) continue
       const final = updated.request || request
       if (final.expectReply !== false) {

@@ -5,7 +5,7 @@ import os from 'node:os'
 import fs from 'node:fs/promises'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { randomUUID } from 'node:crypto'
+import { randomUUID, createHash } from 'node:crypto'
 import { Ledger, defaultLedgerPath } from '../../core/src/ledger.js'
 import { readPresence, removePresence } from '../../core/src/mailbox.js'
 import { activeSessionOwners, activeSessionIndex } from './session-activity.js'
@@ -17,7 +17,10 @@ import { registerDesktopSession, updateDesktopSession, tombstoneDesktopSessions 
 // only SDK-owned live sessions in memory. Ledger/transcript stay on disk.
 const ROOT = fileURLToPath(new URL('../', import.meta.url))
 const DIR = path.dirname(defaultLedgerPath(process.env))
-const SOCK = path.join(DIR, 'claude-admin.sock')
+// Windows needs a named pipe (AF_UNIX on a file path returns EACCES).
+const SOCK = process.platform === 'win32'
+  ? '\\\\.\\pipe\\dsh-sm-claude-admin-' + createHash('sha1').update(DIR.toLowerCase()).digest('hex').slice(0, 12)
+  : path.join(DIR, 'claude-admin.sock')
 const BG_STATE_FILE = path.join(DIR, 'claude-background-sessions.json')
 const bgKnown = new Set()
 const MODES = new Set(['default', 'acceptEdits', 'bypassPermissions', 'plan', 'dontAsk', 'auto'])

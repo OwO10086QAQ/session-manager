@@ -36463,6 +36463,7 @@ import os4 from "node:os";
 import fs6 from "node:fs/promises";
 import path3 from "node:path";
 import { fileURLToPath } from "node:url";
+import { randomUUID as randomUUID2, createHash } from "node:crypto";
 
 // packages/core/src/ledger.js
 import { promises as fs2 } from "node:fs";
@@ -37269,7 +37270,7 @@ async function tombstoneDesktopSessions(sessionId, { env = process.env, now = Da
 // packages/claude-session-manager/helper/admin-daemon.js
 var ROOT = fileURLToPath(new URL("../", import.meta.url));
 var DIR = path3.dirname(defaultLedgerPath(process.env));
-var SOCK = path3.join(DIR, "claude-admin.sock");
+var SOCK = process.platform === "win32" ? "\\\\.\\pipe\\dsh-sm-claude-admin-" + createHash("sha1").update(DIR.toLowerCase()).digest("hex").slice(0, 12) : path3.join(DIR, "claude-admin.sock");
 var BG_STATE_FILE = path3.join(DIR, "claude-background-sessions.json");
 var bgKnown = /* @__PURE__ */ new Set();
 var MODES = /* @__PURE__ */ new Set(["default", "acceptEdits", "bypassPermissions", "plan", "dontAsk", "auto"]);

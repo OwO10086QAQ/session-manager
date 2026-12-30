@@ -505,7 +505,7 @@ function register(on2) {
       watch.seen = Boolean(out.seen);
       if (out.done) {
         peerWatches.delete(watch.requestId);
-        await ledger.updateRequest(watch.requestId, { status: "completed", finishedAt: Date.now() });
+        await ledger.updateRequest(watch.requestId, { status: "completed", finishedAt: Date.now(), reply: out.reply || "" });
         await forwardReceipts([{ request: { id: watch.requestId }, status: "completed", reply: out.reply || "" }]);
       } else if (Date.now() >= watch.deadline) {
         peerWatches.delete(watch.requestId);
@@ -622,7 +622,8 @@ function register(on2) {
         status = "failed";
         reason = "\u76EE\u6807\u6267\u884C\u51FA\u9519";
       }
-      const updated = await ledger.updateRequest(request.id, { status, finishedAt: Date.now(), reason }, { ifStatusIn: ["queued", "anchored", "accepted"] });
+      const reply = status === "completed" ? String(e.answer ?? "") : void 0;
+      const updated = await ledger.updateRequest(request.id, { status, finishedAt: Date.now(), reason, ...reply !== void 0 ? { reply } : {} }, { ifStatusIn: ["queued", "anchored", "accepted"] });
       if (!updated.changed) continue;
       const final = updated.request || request;
       if (final.expectReply !== false) {

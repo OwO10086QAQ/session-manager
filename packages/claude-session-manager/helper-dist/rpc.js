@@ -1,10 +1,10 @@
 // packages/claude-session-manager/helper/rpc.js
-import { promises as fs4 } from "node:fs";
+import { promises as fs4, existsSync } from "node:fs";
 import net2 from "node:net";
 import path3 from "node:path";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { randomUUID as randomUUID3 } from "node:crypto";
+import { randomUUID as randomUUID3, createHash as createHash2 } from "node:crypto";
 
 // packages/core/src/ledger.js
 import { promises as fs } from "node:fs";
@@ -746,7 +746,12 @@ async function claim(runtime, path4) {
 var input = "";
 for await (const chunk of process.stdin) input += chunk;
 function adminSocketPath() {
-  return path3.join(path3.dirname(defaultLedgerPath(process.env)), "claude-admin.sock");
+  const dir = path3.dirname(defaultLedgerPath(process.env));
+  if (process.platform === "win32") {
+    const hash = createHash2("sha1").update(dir.toLowerCase()).digest("hex").slice(0, 12);
+    return "\\\\.\\pipe\\dsh-sm-claude-admin-" + hash;
+  }
+  return path3.join(dir, "claude-admin.sock");
 }
 function connectAdmin(socketPath, timeoutMs) {
   return new Promise((resolve, reject) => {
@@ -787,7 +792,9 @@ async function adminCall(method, args) {
       } catch {
       }
     }
-    const daemon = fileURLToPath(new URL("./admin-daemon.js", import.meta.url));
+    const localDaemon = fileURLToPath(new URL("./admin-daemon.js", import.meta.url));
+    const bundledDaemon = fileURLToPath(new URL("../helper-dist/admin-daemon.js", import.meta.url));
+    const daemon = localDaemon.includes("helper-dist") ? localDaemon : existsSync(bundledDaemon) ? bundledDaemon : localDaemon;
     const child = spawn(process.execPath, [daemon], { detached: true, stdio: "ignore", env: process.env, cwd: path3.dirname(daemon) });
     child.unref();
     let last = error;

@@ -28,7 +28,9 @@ const TASK_NAMES = ['session_task', 'session_workspaces']
 const MANAGE_NAMES = ['session_task', 'session_manage', 'session_workspaces']
 const MAX_REPLY = 12000
 const DEFAULT_WAIT_MS = 120000
-const CLAUDE_HELPER = fileURLToPath(new URL('../../claude-session-manager/helper/rpc.js', import.meta.url))
+// Prefer the bundled helper: it includes the Claude SDK dependency and works on
+// Windows checkouts without node_modules (source helper spawns the bundled daemon too).
+const CLAUDE_HELPER = fileURLToPath(new URL('../../claude-session-manager/helper-dist/rpc.js', import.meta.url))
 const CLAUDE_PERMISSION_MODES = ['default', 'acceptEdits', 'bypassPermissions', 'plan', 'dontAsk', 'auto']
 const CREATE_ACCESS_LEVELS = ['none', 'contact', 'manage']
 const ACCESS_RANK = { none: 0, contact: 1, manage: 2 }
@@ -1217,11 +1219,15 @@ export function apply(ctx) {
     if (level !== 'manage' && !(action === 'list_workspaces' && level === 'contact') && !linked) {
       return { status: 'failed', reason: '发起会话已没有有效的「管理」授权；未执行这个跨宿主管理请求。' }
     }
-    if (action === 'create') {
+    // With a paired-device target (`device`), the remote device's plugin runs the
+    // action itself and may create/manage both DSH and Claude sessions. The
+    // host-only restrictions below apply only to local DSH actions.
+    const targetingDevice = env.args.device !== undefined
+    if (action === 'create' && !targetingDevice) {
       const wanted = env.args.runtime === undefined ? 'dsh' : String(env.args.runtime).toLowerCase()
       if (wanted !== 'dsh') return { status: 'unsupported', reason: 'Claude 管理者请 DSH 宿主创建的 runtime 必须是 dsh；没有执行。' }
     }
-    if (['stop', 'release', 'resume', 'archive', 'unarchive'].includes(action)) {
+    if (!targetingDevice && ['stop', 'release', 'resume', 'archive', 'unarchive'].includes(action)) {
       const probe = await resolveTarget({ to: env.args.to, workspace: env.args.workspace })
       if (!probe.ok) return probe.out
       if (probe.record.runtime !== 'dsh') return { status: 'unsupported', to: probe.record.id, reason: '这个跨宿主请求只能让 DSH 管理 DSH 会话；Claude 会话仍由 Claude 管理插件操作。' }
@@ -1287,6 +1293,15 @@ export function apply(ctx) {
         continue
       }
       if (!env || (env.kind !== 'request' && env.kind !== 'receipt')) continue
+      // A receipt addressed to a paired-device origin (device:…) has no local
+      // session; the cross-device call already received the reply from the
+      // ledger request record, so drop the envelope instead of leaving it in
+      // the spool forever.
+      if (env.kind === 'receipt' && String(env.toId || '').startsWith('device:')) {
+        const hold = await claim('dsh', item.path)
+        if (hold) { try { await hold.discard() } catch {} }
+        continue
+      }
       if (env.kind === 'request' && !String(env.toId || '').startsWith('dsh:')) continue
       if (env.kind === 'receipt' && !String(env.toId || '').startsWith('dsh:')) continue
       const hold = await claim('dsh', item.path)
@@ -2055,7 +2070,7 @@ export function apply(ctx) {
     if (wantedRuntime !== 'dsh' && wantedRuntime !== 'claude') {
       return { status: 'unsupported', reason: 'runtime 只能是 dsh 或 claude，没有创建会话。' }
     }
-    if (auth.remote && wantedRuntime !== 'dsh') {
+    if (auth.remote && !auth.remote.deviceTrusted && wantedRuntime !== 'dsh') {
       return { status: 'unsupported', reason: 'Claude 管理者请 DSH 宿主创建的 runtime 必须是 dsh；没有创建会话。' }
     }
     for (const field of ['title', 'mode', 'permission', 'model', 'provider', 'reasoning_effort', 'message', 'workspace']) {
@@ -3281,7 +3296,25 @@ export function apply(ctx) {
     if (!isPlainObject(a) || typeof a.to !== 'string' || typeof a.message !== 'string') return fail('远程任务缺少有效的 to/message。')
     const fromId = 'device:' + fromDevice.id + ':' + String(params.sessionId || 'unknown')
     const fromTitle = String(params.title || fromDevice.name || '远程设备会话')
-    return await taskHandler(a, { remote: { fromId, fromTitle, deviceTrusted: true, device: { id: fromDevice.id, name: fromDevice.name } } })
+    const out = await taskHandler(a, { remote: { fromId, fromTitle, deviceTrusted: true, device: { id: fromDevice.id, name: fromDevice.name } } })
+    // Claude targets deliver asynchronously (mailbox + receipt) and return
+    // `accepted`. A cross-device caller cannot receive that receipt, so wait on
+    // the shared request record (reply is stored when Claude finishes) and
+    // return the final reply synchronously.
+    if (out && out.status === 'accepted' && out.request_id) {
+      const deadline = Date.now() + 110000
+      while (Date.now() < deadline) {
+        await new Promise(resolve => setTimeout(resolve, 400))
+        let request = null
+        try { request = await ledger.getRequest(out.request_id) } catch {}
+        if (!request) break
+        if (request.status === 'completed') return { status: 'completed', request_id: out.request_id, to: request.to || out.to || a.to, reply: request.reply ?? '' }
+        if (request.status === 'failed' || request.status === 'stopped') return { status: request.status === 'failed' ? 'failed' : 'unreachable', request_id: out.request_id, to: request.to || out.to || a.to, reason: request.reason || ('目标' + request.status) }
+        if (!['queued', 'anchored', 'accepted', 'delivered'].includes(request.status)) break
+      }
+      return out
+    }
+    return out
   }
 
   async function manageHandler(args, exec) {

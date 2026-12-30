@@ -2393,7 +2393,7 @@ var TASK_NAMES = ["session_task", "session_workspaces"];
 var MANAGE_NAMES = ["session_task", "session_manage", "session_workspaces"];
 var MAX_REPLY = 12e3;
 var DEFAULT_WAIT_MS = 12e4;
-var CLAUDE_HELPER = fileURLToPath(new URL("../../claude-session-manager/helper/rpc.js", import.meta.url));
+var CLAUDE_HELPER = fileURLToPath(new URL("../../claude-session-manager/helper-dist/rpc.js", import.meta.url));
 var CLAUDE_PERMISSION_MODES = ["default", "acceptEdits", "bypassPermissions", "plan", "dontAsk", "auto"];
 var CREATE_ACCESS_LEVELS = ["none", "contact", "manage"];
 var ACCESS_RANK = { none: 0, contact: 1, manage: 2 };
@@ -3537,11 +3537,12 @@ function apply(ctx) {
     if (level !== "manage" && !(action === "list_workspaces" && level === "contact") && !linked) {
       return { status: "failed", reason: "\u53D1\u8D77\u4F1A\u8BDD\u5DF2\u6CA1\u6709\u6709\u6548\u7684\u300C\u7BA1\u7406\u300D\u6388\u6743\uFF1B\u672A\u6267\u884C\u8FD9\u4E2A\u8DE8\u5BBF\u4E3B\u7BA1\u7406\u8BF7\u6C42\u3002" };
     }
-    if (action === "create") {
+    const targetingDevice = env.args.device !== void 0;
+    if (action === "create" && !targetingDevice) {
       const wanted = env.args.runtime === void 0 ? "dsh" : String(env.args.runtime).toLowerCase();
       if (wanted !== "dsh") return { status: "unsupported", reason: "Claude \u7BA1\u7406\u8005\u8BF7 DSH \u5BBF\u4E3B\u521B\u5EFA\u7684 runtime \u5FC5\u987B\u662F dsh\uFF1B\u6CA1\u6709\u6267\u884C\u3002" };
     }
-    if (["stop", "release", "resume", "archive", "unarchive"].includes(action)) {
+    if (!targetingDevice && ["stop", "release", "resume", "archive", "unarchive"].includes(action)) {
       const probe = await resolveTarget({ to: env.args.to, workspace: env.args.workspace });
       if (!probe.ok) return probe.out;
       if (probe.record.runtime !== "dsh") return { status: "unsupported", to: probe.record.id, reason: "\u8FD9\u4E2A\u8DE8\u5BBF\u4E3B\u8BF7\u6C42\u53EA\u80FD\u8BA9 DSH \u7BA1\u7406 DSH \u4F1A\u8BDD\uFF1BClaude \u4F1A\u8BDD\u4ECD\u7531 Claude \u7BA1\u7406\u63D2\u4EF6\u64CD\u4F5C\u3002" };
@@ -3623,6 +3624,16 @@ function apply(ctx) {
         continue;
       }
       if (!env || env.kind !== "request" && env.kind !== "receipt") continue;
+      if (env.kind === "receipt" && String(env.toId || "").startsWith("device:")) {
+        const hold2 = await claim("dsh", item.path);
+        if (hold2) {
+          try {
+            await hold2.discard();
+          } catch {
+          }
+        }
+        continue;
+      }
       if (env.kind === "request" && !String(env.toId || "").startsWith("dsh:")) continue;
       if (env.kind === "receipt" && !String(env.toId || "").startsWith("dsh:")) continue;
       const hold = await claim("dsh", item.path);
@@ -4489,7 +4500,7 @@ function apply(ctx) {
     if (wantedRuntime !== "dsh" && wantedRuntime !== "claude") {
       return { status: "unsupported", reason: "runtime \u53EA\u80FD\u662F dsh \u6216 claude\uFF0C\u6CA1\u6709\u521B\u5EFA\u4F1A\u8BDD\u3002" };
     }
-    if (auth.remote && wantedRuntime !== "dsh") {
+    if (auth.remote && !auth.remote.deviceTrusted && wantedRuntime !== "dsh") {
       return { status: "unsupported", reason: "Claude \u7BA1\u7406\u8005\u8BF7 DSH \u5BBF\u4E3B\u521B\u5EFA\u7684 runtime \u5FC5\u987B\u662F dsh\uFF1B\u6CA1\u6709\u521B\u5EFA\u4F1A\u8BDD\u3002" };
     }
     for (const field of ["title", "mode", "permission", "model", "provider", "reasoning_effort", "message", "workspace"]) {
@@ -5860,7 +5871,24 @@ function apply(ctx) {
     if (!isPlainObject2(a) || typeof a.to !== "string" || typeof a.message !== "string") return fail("\u8FDC\u7A0B\u4EFB\u52A1\u7F3A\u5C11\u6709\u6548\u7684 to/message\u3002");
     const fromId = "device:" + fromDevice.id + ":" + String(params.sessionId || "unknown");
     const fromTitle = String(params.title || fromDevice.name || "\u8FDC\u7A0B\u8BBE\u5907\u4F1A\u8BDD");
-    return await taskHandler(a, { remote: { fromId, fromTitle, deviceTrusted: true, device: { id: fromDevice.id, name: fromDevice.name } } });
+    const out = await taskHandler(a, { remote: { fromId, fromTitle, deviceTrusted: true, device: { id: fromDevice.id, name: fromDevice.name } } });
+    if (out && out.status === "accepted" && out.request_id) {
+      const deadline = Date.now() + 11e4;
+      while (Date.now() < deadline) {
+        await new Promise((resolve2) => setTimeout(resolve2, 400));
+        let request = null;
+        try {
+          request = await ledger.getRequest(out.request_id);
+        } catch {
+        }
+        if (!request) break;
+        if (request.status === "completed") return { status: "completed", request_id: out.request_id, to: request.to || out.to || a.to, reply: request.reply ?? "" };
+        if (request.status === "failed" || request.status === "stopped") return { status: request.status === "failed" ? "failed" : "unreachable", request_id: out.request_id, to: request.to || out.to || a.to, reason: request.reason || "\u76EE\u6807" + request.status };
+        if (!["queued", "anchored", "accepted", "delivered"].includes(request.status)) break;
+      }
+      return out;
+    }
+    return out;
   }
   async function manageHandler(args, exec) {
     if (!isPlainObject2(args)) return fail("\u53C2\u6570\u5FC5\u987B\u662F\u5BF9\u8C61\u3002");
