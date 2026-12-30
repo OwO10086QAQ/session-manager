@@ -402,3 +402,11 @@
 - **修复 1**：微信目标（随行权）会话调用 `session_manage list device=…` 被误拒（之前把“微信不跨设备”套到了会话级）。改为仅禁止 `switch`/`delete_self`/`send_file` 跨设备；微信连接指针仍永不指向远端，微信目标会话可正常用 `device` 调远端列表/发任务。DSH 与 Claude 两侧同步修改、测试/文档更新。
 - **修复 2**：跨设备 `grant` / `create access=…` 失败（`only an effective manage session can grant`，账本只认本地会话档位）。新增 `ledger.grantByDevice` / `revokeByDevice`（granter 记为 `{kind:'user', deviceId}`，effectiveLevels 天然生效；`presentGrant` 的 source 带 deviceId）；DSH `manageCreate`/`manageCreateClaude`/`manageGrant`/`manageRevoke` 按 `auth.remote.deviceTrusted` 分流。**注意：撤销/授予在远端设备执行，Windows 需更新到含此提交的新版后 grant 才生效**。
 - 测试：Node 94（新增 `grantByDevice` 账本测试 1 条）/ Claude 18；构建成功。
+
+## 2026-12-30 晚（第二轮，Windows 更新到 f321160 后）：授权与反向链路 E2E
+
+- 跨设备 `create access=contact` → completed，新会话 access=contact；`grant manage` → access=manage（grant.source = `{kind:'user', deviceId:'dev-0c022ca437c2'}`，记录来源 `device:dev-0c022ca437c2:dsh:<session>`）；`revoke` → revoked 1，access=none；再次 `grant manage` 成功。
+- 反向管理：Windows 测试会话（manage 档）调用 `session_manage list device=dev-0c022ca437c2` → 回报 Mac 会话数 62。
+- 反向任务：Windows 会话调用 `session_task device=dev-0c022ca437c2 to=Mac测试会话` → Mac 会话回复「反向OK」，Windows 回报 `status=completed reply=反向OK`。
+- 反向文件：Windows 会话用 Bash 建 `reverse-file-test.txt`（内容 reverse-file-OK-1230）→ `session_task files=[…] device=Mac` → Mac 测试会话读回 `reverse-file-OK-1230`；本机检查 `/tmp/sm-mac-reverse-ws/session-manager-inbox/reverse-file-test.txt` 存在（23 字节，Windows echo 带 UTF-8 BOM）。
+- 清理：两端测试会话已删除（Windows list 恢复 7 个会话；删除时 revoked_grants=1），Mac 临时目录删除。
