@@ -897,6 +897,10 @@ async function createFabric({ env = process.env, handlers = {} } = {}) {
     return new Promise((resolve2) => {
       const offers = /* @__PURE__ */ new Map();
       const sock = createSocket({ type: "udp4", reuseAddr: true });
+      try {
+        sock.setBroadcast(true);
+      } catch {
+      }
       let done = false;
       const finish = () => {
         if (done) return;
@@ -1040,6 +1044,10 @@ async function createFabric({ env = process.env, handlers = {} } = {}) {
     httpPort = httpServer.address().port;
     const discoveryPort = portFromEnv(env.DSH_SESSION_MANAGER_FABRIC_DISCOVERY_PORT, DEFAULT_DISCOVERY_PORT);
     udpSocket = createSocket({ type: "udp4", reuseAddr: true });
+    try {
+      udpSocket.setBroadcast(true);
+    } catch {
+    }
     await new Promise((resolve2) => {
       udpSocket.once("error", () => resolve2());
       udpSocket.bind(discoveryPort, () => {
