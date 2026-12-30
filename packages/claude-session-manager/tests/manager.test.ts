@@ -125,6 +125,7 @@ function makeBackend() {
         case 'peer.transcriptCursor': return api.peerCursor
         case 'peer.poll': return api.peerPoll
         case 'relay.manage': relayCalls.push(a); return { status: 'completed', routed: true, ...(a.args?.to ? { to: a.args.to } : {}) }
+        case 'relay.task': relayCalls.push(a); return { status: 'completed', routed: true, reply: '远程设备答复' }
         case 'admin.create': {
           adminCalls.push({ method, args: a })
           const rawId = 'new' + (++adminSeq)
@@ -672,4 +673,19 @@ test('tick 从 ledger 的 accepted+peerWatch 恢复 watcher（重载后无需重
   expect(backend.getRequest('req-restore').status).toBe('completed')
   expect(backend.mailbox.claude.some(e => e.envelope.kind === 'receipt' && e.envelope.text.includes('恢复回复'))).toBe(true)
   expect(backend.peerCalls.length).toBe(0)
+})
+
+test('跨设备：Claude 会话的 session_manage 与 session_task 带 device 经本地 DSH 转发', async ($, on) => {
+  const backend = makeBackend()
+  const current = { id: 'c1' }
+  await startHost($, on, { backend, current })
+  backend.grantUser('claude:c1', 'manage')
+  const list = JSON.parse((await $.tool.call({ tool: MANAGE_FULL, action: 'list', device: 'Windows 主机' })).result)
+  expect(list.status).toBe('completed')
+  expect(list.routed).toBe(true)
+  expect(backend.relayCalls.at(-1)?.args).toMatchObject({ action: 'list', device: 'Windows 主机' })
+  const task = JSON.parse((await $.tool.call({ tool: TASK_FULL, to: 'dsh:x', message: '帮我编译', device: 'Windows 主机' })).result)
+  expect(task.status).toBe('completed')
+  expect(task.reply).toBe('远程设备答复')
+  expect(backend.relayCalls.at(-1)).toMatchObject({ fromId: 'claude:c1', args: { device: 'Windows 主机', to: 'dsh:x' } })
 })

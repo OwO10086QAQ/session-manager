@@ -370,3 +370,12 @@
 - **Claude 侧**：`session_task` 到 DSH 目标（`rec.live === false` 且 runtime dsh）不再提前拒绝，入队由 DSH 侧自动恢复。
 - **文案**：工具描述补充 DSH 自动恢复说明；错误改为“自动恢复失败…”并带宿主原因。
 - **测试**：Node 88（新增 1 条：DSH 目标无活 Agent 时微信投递/switch/session_task 自动 resolveAgent 并恢复；resolveAgent 计数 3）；Claude mods 17 全过；`npm run build` 成功。
+
+## 2026-12-30：局域网跨设备（LAN Fabric）实现
+
+- **核心模块 `packages/core/src/fabric.js`**：设备身份（`fabric/identity.json`，Ed25519+X25519，deviceId=Ed 公钥 SHA-256 前缀）；信任表（`fabric/trusted.json`）；6 位配对码（5 分钟/一次性，HMAC challenge-proof，防明文配对码）；UDP 45870 `discover/offer/announce` 发现；HTTP 45869 `POST /fabric/pair`、`POST /fabric/rpc`、`GET /fabric/info`；封套 `{v,from,body,sig}`：X25519 ECDH → HKDF → AES-256-GCM + Ed25519 签名 + 5 分钟时间窗/重放去重。
+- **DSH 侧**：`apply` 启动 fabric（`DSH_SESSION_MANAGER_DISABLE_FABRIC` 可关闭、`..._FABRIC_PORT/DISCOVERY_PORT` 可改、`DSH_SESSION_MANAGER_DEVICE_NAME` 改名）；`session_manage` 新 actions `devices`/`pair`/`unpair`、各 action 接受 `device` 字段并转发远端；`session_task` 接受 `device` 并转发；远端 manage/task 处理器以 `device:<对端deviceId>:<sessionId>` 作为 actor、设备级 `level=manage`（`authorized` 新增 `deviceTrusted` 分支），`deliverRequest` 支持 `deviceTrusted/actorKeyOverride/fromTitleOverride`；`switch/delete_self/send_file`、微信随行权、`pair/unpair` 跨设备被拒绝；禁止链式设备转发。
+- **Claude 侧**：`session_manage`/`session_task` schema 加 `device`（+manage 的 `code`/`address`/actions）；`session_manage device=…` 走 `relay.manage`；`session_task device=…` 走新增 `relay.task`（helper/rpc.js → 信箱 `device_task` → DSH `drainDshMailbox` 调 `taskHandler` → 回 `device_task_result`）；Claude 侧 `taskHandler` 到 DSH 目标无活进程已放行。
+- **微信**：`/list`、`/switch`、`/back`、`/delete` 与 link 的 target/recent/history 永远只本机；当前微信目标带 `device` 被拒绝。
+- **文档**：新增 `docs/LAN_FABRIC.md`（拓扑、状态文件、配对流程、加密协议、工具用法、配置、排错、后续阶段 2）；README/DSH_COMPAT 更新。
+- **测试**：Node 90（`packages/core/test/fabric.test.js` 1 条 + `plugin.test.js` 跨设备 1 条；全部 Node 通过）、Claude mods 18（新增跨设备转发 1 条）；`npm run build` 成功。已知限制：服务端目前是 DSH 插件（Claude-only 设备暂不能作为服务端，阶段 2）；跨设备长任务超时返回 accepted 且不自动回执。

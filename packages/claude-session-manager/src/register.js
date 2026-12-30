@@ -203,6 +203,7 @@ const taskSchema = {
     expect_reply: { type: 'boolean', description: '是否等待目标完成后的最终答复；默认 true。' },
     workspace: { type: 'string', description: '可选：用工作区名或目录缩小按标题匹配的范围。' },
     files: { type: 'array', items: { type: 'string' }, description: '可选：同机文件绝对路径数组（最多 20 个）。只把地址附给目标，不复制文件；目标可自行读取。' },
+    device: { type: 'string', description: '可选：另一台已配对局域网设备的名称或设备 ID；给了它，to 就是那台设备上的会话（先 session_manage action=devices 看设备，action=pair 配对）。' },
   },
   required: ['to', 'message'],
   additionalProperties: false,
@@ -211,7 +212,10 @@ const taskSchema = {
 const manageSchema = {
   type: 'object',
   properties: {
-    action: { type: 'string', enum: ['list', 'list_workspaces', 'search', 'status', 'create', 'rename', 'stop', 'release', 'resume', 'archive', 'unarchive', 'delete', 'switch', 'delete_self', 'send_file', 'grant', 'revoke', 'list_access'] },
+    action: { type: 'string', enum: ['list', 'list_workspaces', 'search', 'status', 'create', 'rename', 'stop', 'release', 'resume', 'archive', 'unarchive', 'delete', 'switch', 'delete_self', 'send_file', 'grant', 'revoke', 'list_access', 'devices', 'pair', 'unpair'] },
+    device: { type: 'string', description: '跨设备：另一台已配对设备的名称或设备 ID（list/status/search/list_workspaces/list_access/create/rename/stop/resume/archive/unarchive/delete/fork/grant/revoke 支持；switch/delete_self/send_file 与微信只在本机）。' },
+    code: { type: 'string', description: 'pair：另一台设备显示的 6 位配对码；不给则本机生成配对码等待对端输入。' },
+    address: { type: 'string', description: 'pair：可选，对端主机:端口（局域网 UDP 发现失败时用）。' },
     to: { type: 'string', description: '目标主会话的稳定 ID 或唯一标题（大多数 action 必填）。' },
     workspace: { type: 'string', description: '工作区名或目录：按标题匹配目标时限定；list 时筛选；create 时指定新会话所在位置。create DSH 时，给一个已存在但未注册的绝对目录路径会先新建并注册该 DSH 工作区。' },
     query: { type: 'string', description: 'list：按标题、ID 或工作区筛选的子串。' },
@@ -242,7 +246,7 @@ const manageSchema = {
 const workspacesDescription = '只读目录（联络档即可）：一次列出 DSH 注册工作区（含空工作区）与 Claude Code cwd 分组、Claude Desktop local 索引文件夹（claude_desktop_workspaces），及各区的全部主会话（标题、workspace_id、在线/运行/归档/access）。等价于 session_manage action=list_workspaces；不需要 manage。'
 const workspacesSchema = { type: 'object', properties: { brief: { type: 'boolean', description: '默认 true 只回精简会话字段；false 回完整字段。' } }, additionalProperties: false }
 
-const TASK_FIELDS = new Set(['to', 'message', 'expect_reply', 'workspace', 'files'])
+const TASK_FIELDS = new Set(['to', 'message', 'expect_reply', 'workspace', 'files', 'device'])
 const MANAGE_FIELDS = new Set(Object.keys(manageSchema.properties))
 const RESERVED = new Set(['tool', 'tool_use_id', 'consent'])
 
@@ -628,6 +632,18 @@ export function register(on) {
     const auth = await authz('contact')
     if (!auth) return fail('当前 Claude 会话没有「联络」或「管理」授权，未发送。')
     if (sharedFiles.length) e = { ...e, message: e.message + '\n\n【同机文件路径 · 未复制，可直接读取】\n' + sharedFiles.map(p => '- ' + p).join('\n') }
+    // Cross-device task: ask the local DSH host to route it through the device
+    // fabric (same request language); the remote device resolves its local session.
+    if (e.device !== undefined) {
+      if (typeof e.device !== 'string' || !e.device.trim()) return fail('device 必须是另一台设备的名字或设备 ID。')
+      let fromCwd = ''
+      try { fromCwd = await host.cwd() } catch {}
+      const fromTitle = await senderTitle(auth.sid, basename(fromCwd) || 'Claude 主会话')
+      try {
+        const out = await rpc('relay.task', { fromId: auth.key, fromTitle, fromCwd, args: withoutHostFields(e) })
+        return out
+      } catch (err) { return { status: 'failed', reason: '经 DSH 跨设备发送失败：' + errorText(err) } }
+    }
     const target = await resolveTarget(e)
     if (!target.ok) return target.out
     const rec = target.record
@@ -813,6 +829,13 @@ export function register(on) {
     let linkedToWechat = Boolean(auth.linked)
     if (!linkedToWechat) {
       try { const link = await ledger.getLink(); linkedToWechat = link?.target?.id === auth.key } catch {}
+    }
+    // Cross-device management: hand it to the local DSH host, whose device
+    // fabric routes to the paired device (WeChat-bound actions stay local).
+    if (e.device !== undefined) {
+      if (linkedToWechat) return fail('微信连接只管理本机会话，不跨设备。')
+      if (['switch', 'delete_self', 'send_file'].includes(action)) return fail('微信连接与文件发送只在本机，不能跨设备执行 ' + action + '。')
+      return await manageOnDsh(e, auth)
     }
     if (action === 'switch' || action === 'delete_self' || action === 'send_file') return await manageOnDsh(e, auth)
     if (action === 'list_workspaces' || action === 'rename' || action === 'search') return await manageOnDsh(e, auth)

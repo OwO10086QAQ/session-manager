@@ -90,6 +90,34 @@ async function relayManage(payload) {
   return { status: 'accepted', pending: true, call_id: callId, note: '管理请求已交给 DSH，但 55 秒内没有收到结果；操作可能仍会执行，不要直接重发。先查 status 确认。' }
 }
 
+async function relayTask(payload) {
+  const fromId = payload?.fromId
+  if (typeof fromId !== 'string' || !fromId.startsWith('claude:') || !payload.args || typeof payload.args !== 'object') {
+    return { status: 'failed', reason: '跨设备任务缺少有效的发起会话或参数。' }
+  }
+  const dshLive = await readPresence('dsh', { maxAgeMs: 90000 })
+  if (!dshLive.length) return { status: 'unreachable', reason: '当前没有活跃的 DSH 主会话能转发这个跨设备任务；没有发送。' }
+  const callId = 'dvt-' + randomUUID()
+  await enqueue('dsh', {
+    kind: 'device_task', callId, fromId, fromTitle: payload.fromTitle || '', fromCwd: payload.fromCwd || '',
+    args: payload.args, createdAt: Date.now(), expiresAt: Date.now() + 60000,
+  })
+  const deadline = Date.now() + 55000
+  while (Date.now() < deadline) {
+    let items = []
+    try { items = await listEnvelopes('claude') } catch {}
+    for (const item of items) {
+      const env = item.envelope
+      if (!env || env.kind !== 'device_task_result' || env.callId !== callId || env.toId !== fromId) continue
+      const hold = await claim('claude', item.path)
+      if (!hold) continue
+      try { await hold.discard() } catch {}
+      return env.result || { status: 'failed', reason: 'DSH 返回了空的跨设备任务结果。' }
+    }
+    await new Promise(resolve => setTimeout(resolve, 150))
+  }
+  return { status: 'accepted', pending: true, call_id: callId, note: '跨设备任务已交给 DSH，但 55 秒内没有收到结果；操作可能仍在进行，不要直接重发，先查对端状态。' }
+}
 async function dispatch(method, a) {
   // A Claude Desktop session must create desktop sessions through its native
   // mcp__ccd_session__start_session. admin.create only starts a `claude --bg`
@@ -110,6 +138,7 @@ async function dispatch(method, a) {
     } }
   }
   if (method === 'relay.manage') return { value: await relayManage(a) }
+  if (method === 'relay.task') return { value: await relayTask(a) }
   if (method === 'peer.send') return { value: await sendPeerMessage({ sessionId: a.sessionId, message: a.message }) }
   if (method === 'peer.transcriptCursor') return { value: await claudeTranscriptCursor(a.sessionId) }
   if (method === 'peer.poll') return { value: await pollClaudePeerReply(a) }

@@ -6,6 +6,7 @@ import { dirname, join } from 'node:path'
 import { apply, settleStoppedRequests, cleanDesktopText } from '../src/index.js'
 import { Ledger } from '../../core/src/ledger.js'
 import { publishPresence, enqueue, listEnvelopes, readPresence } from '../../core/src/mailbox.js'
+import { createFabric } from '../../core/src/fabric.js'
 import { ACCESS_TITLE_MARKS, stripAccessTitleMark } from '../../core/src/access-marks.js'
 import { workspaceMainDirectoryOf, optionalSessionSearch } from '../src/dsh-compat.js'
 
@@ -80,15 +81,25 @@ function makeAgent(h, id, { title = id, cwd = '/work/' + id, origin = 'standard'
   return agent
 }
 
-async function harness({ waitMs = 1200, callerPermission = 'workspace-write', defaultPermission = 'workspace-write' } = {}) {
+async function harness({ waitMs = 1200, callerPermission = 'workspace-write', defaultPermission = 'workspace-write', fabric = false } = {}) {
   const dir = await mkdtemp(join(tmpdir(), 'dsm-plugin-test-'))
   const ledgerPath = join(dir, 'ledger.json')
   const oldLedger = process.env.DSH_SESSION_MANAGER_LEDGER
   const oldWait = process.env.DSH_SESSION_MANAGER_WAIT_MS
   const oldDisableClaude = process.env.DSH_SESSION_MANAGER_DISABLE_CLAUDE
+  const oldDisableFabric = process.env.DSH_SESSION_MANAGER_DISABLE_FABRIC
+  const oldFabricPort = process.env.DSH_SESSION_MANAGER_FABRIC_PORT
+  const oldFabricUdp = process.env.DSH_SESSION_MANAGER_FABRIC_DISCOVERY_PORT
   process.env.DSH_SESSION_MANAGER_LEDGER = ledgerPath
   process.env.DSH_SESSION_MANAGER_WAIT_MS = String(waitMs)
   process.env.DSH_SESSION_MANAGER_DISABLE_CLAUDE = '1'
+  if (fabric) {
+    delete process.env.DSH_SESSION_MANAGER_DISABLE_FABRIC
+    process.env.DSH_SESSION_MANAGER_FABRIC_PORT = '0'
+    process.env.DSH_SESSION_MANAGER_FABRIC_DISCOVERY_PORT = '0'
+  } else {
+    process.env.DSH_SESSION_MANAGER_DISABLE_FABRIC = '1'
+  }
   const ledger = new Ledger({ path: ledgerPath })
   const h = {
     dir, ledger, ledgerPath, agents: new Map(), sessions: new Map(), titles: new Map(),
@@ -270,6 +281,12 @@ async function harness({ waitMs = 1200, callerPermission = 'workspace-write', de
     else process.env.DSH_SESSION_MANAGER_WAIT_MS = oldWait
     if (oldDisableClaude === undefined) delete process.env.DSH_SESSION_MANAGER_DISABLE_CLAUDE
     else process.env.DSH_SESSION_MANAGER_DISABLE_CLAUDE = oldDisableClaude
+    if (oldDisableFabric === undefined) delete process.env.DSH_SESSION_MANAGER_DISABLE_FABRIC
+    else process.env.DSH_SESSION_MANAGER_DISABLE_FABRIC = oldDisableFabric
+    if (oldFabricPort === undefined) delete process.env.DSH_SESSION_MANAGER_FABRIC_PORT
+    else process.env.DSH_SESSION_MANAGER_FABRIC_PORT = oldFabricPort
+    if (oldFabricUdp === undefined) delete process.env.DSH_SESSION_MANAGER_FABRIC_DISCOVERY_PORT
+    else process.env.DSH_SESSION_MANAGER_FABRIC_DISCOVERY_PORT = oldFabricUdp
     await rm(dir, { recursive: true, force: true })
   }
   await sleep(30)
@@ -1262,6 +1279,59 @@ test('DSH 目标没有活进程：微信投递、switch 与 session_task 都会�
   assert.equal(task.status, 'delivered')
   assert.equal(h.agents.has('b'), true)
   assert.equal(resumed, 3)
+})
+
+test('局域网跨设备：配对后 list/session_task 经加密设备通道路由到对端；对端也能管理本机；微信不跨设备', async t => {
+  const h = await harness({ waitMs: 60, fabric: true })
+  t.after(() => h.cleanup())
+  await h.ledger.grantByUser('dsh:a', 'manage')
+  await until(() => !!h.tool(h.a, 'session_manage'), '管理工具')
+  const dev = await h.invoke(h.a, 'session_manage', { action: 'devices' })
+  assert.equal(dev.status, 'completed')
+  assert.ok(dev.this_device.httpPort > 0, '本机设备服务已启动并分配端口')
+  // 对端设备：用 core fabric 起一个假设备（处理器记录调用并返回固定结果）
+  const dirB = await mkdtemp(join(tmpdir(), 'dsm-fabric-b-'))
+  const envB = { ...process.env, DSH_SESSION_MANAGER_LEDGER: join(dirB, 'ledger.json'), DSH_SESSION_MANAGER_FABRIC_PORT: '0', DSH_SESSION_MANAGER_FABRIC_DISCOVERY_PORT: '0', DSH_SESSION_MANAGER_DEVICE_NAME: 'Windows 主机' }
+  delete envB.DSH_SESSION_MANAGER_DISABLE_FABRIC
+  const calls = []
+  const fb = await createFabric({ env: envB, handlers: {
+    manage: async (params, from) => { calls.push({ kind: 'manage', params, from }); return { status: 'completed', sessions: [{ id: 'dsh:x', title: '远程 Windows 会话' }], total: 1, remote_device: from.name } },
+    task: async (params, from) => { calls.push({ kind: 'task', params, from }); return { status: 'completed', reply: '来自 Windows 的答复', to: params.args.to } },
+  } })
+  await fb.start()
+  t.after(async () => { await fb.stop(); await rm(dirB, { recursive: true, force: true }) })
+  // 对端生成配对码，本机用 code+address 配对
+  const code = fb.createPairingCode().code
+  const paired = await h.invoke(h.a, 'session_manage', { action: 'pair', code, address: '127.0.0.1:' + fb.port })
+  assert.equal(paired.status, 'completed')
+  assert.equal(paired.device.name, 'Windows 主机')
+  const devices = await h.invoke(h.a, 'session_manage', { action: 'devices' })
+  assert.ok(devices.devices.some(d => d.id === fb.deviceId), '已配对设备出现在 devices')
+  // list 带 device → 经加密通道由对端处理
+  const list = await h.invoke(h.a, 'session_manage', { action: 'list', device: fb.deviceId })
+  assert.equal(list.status, 'completed')
+  assert.equal(list.sessions[0].title, '远程 Windows 会话')
+  assert.equal(calls[0].kind, 'manage')
+  assert.equal(calls[0].from.id, dev.this_device.deviceId, '对端看到的来源是本机设备')
+  // session_task 带 device → 经同一通道路由并返回对端答复
+  const task = await h.invoke(h.a, 'session_task', { device: fb.deviceId, to: 'dsh:x', message: '帮我编译一下' })
+  assert.equal(task.status, 'completed')
+  assert.equal(task.reply, '来自 Windows 的答复')
+  assert.equal(calls[1].kind, 'task')
+  assert.equal(calls[1].params.sessionId, 'dsh:a')
+  // 对端也能通过设备通道管理本机（双向）
+  const remoteList = await fb.request(dev.this_device.deviceId, 'manage', { args: { action: 'list' }, sessionId: 'b:1', title: 'Windows 会话' })
+  assert.equal(remoteList.status, 'completed')
+  assert.ok(Array.isArray(remoteList.sessions))
+  // switch 不能跨设备
+  const sw = await h.invoke(h.a, 'session_manage', { action: 'switch', device: fb.deviceId, to: 'x' })
+  assert.equal(sw.status, 'failed')
+  assert.match(sw.reason, /只在本机/)
+  // 当前微信目标（随行权）不能跨设备管理
+  await h.ledger.setLink('wechat', { version: 1, target: wechatLinkTarget('dsh:a', '甲主会话', '/work/a', '工作区甲', 'ws-a') })
+  const linked = await h.invoke(h.a, 'session_manage', { action: 'list', device: fb.deviceId })
+  assert.equal(linked.status, 'failed')
+  assert.match(linked.reason, /不跨设备/)
 })
 
 test('switch：目标 Claude 会话没有活进程（未在桌面打开、也不是后台会话）时拒绝切换且连接不变', async t => {

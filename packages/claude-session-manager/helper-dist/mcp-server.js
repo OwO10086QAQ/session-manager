@@ -215,7 +215,8 @@ var taskSchema = {
     message: { type: "string", description: "\u8981\u8BF7\u76EE\u6807\u505A\u7684\u5177\u4F53\u4E8B\u60C5\u6216\u8981\u544A\u77E5\u7684\u6D88\u606F\u3002" },
     expect_reply: { type: "boolean", description: "\u662F\u5426\u7B49\u5F85\u76EE\u6807\u5B8C\u6210\u540E\u7684\u6700\u7EC8\u7B54\u590D\uFF1B\u9ED8\u8BA4 true\u3002" },
     workspace: { type: "string", description: "\u53EF\u9009\uFF1A\u7528\u5DE5\u4F5C\u533A\u540D\u6216\u76EE\u5F55\u7F29\u5C0F\u6309\u6807\u9898\u5339\u914D\u7684\u8303\u56F4\u3002" },
-    files: { type: "array", items: { type: "string" }, description: "\u53EF\u9009\uFF1A\u540C\u673A\u6587\u4EF6\u7EDD\u5BF9\u8DEF\u5F84\u6570\u7EC4\uFF08\u6700\u591A 20 \u4E2A\uFF09\u3002\u53EA\u628A\u5730\u5740\u9644\u7ED9\u76EE\u6807\uFF0C\u4E0D\u590D\u5236\u6587\u4EF6\uFF1B\u76EE\u6807\u53EF\u81EA\u884C\u8BFB\u53D6\u3002" }
+    files: { type: "array", items: { type: "string" }, description: "\u53EF\u9009\uFF1A\u540C\u673A\u6587\u4EF6\u7EDD\u5BF9\u8DEF\u5F84\u6570\u7EC4\uFF08\u6700\u591A 20 \u4E2A\uFF09\u3002\u53EA\u628A\u5730\u5740\u9644\u7ED9\u76EE\u6807\uFF0C\u4E0D\u590D\u5236\u6587\u4EF6\uFF1B\u76EE\u6807\u53EF\u81EA\u884C\u8BFB\u53D6\u3002" },
+    device: { type: "string", description: "\u53EF\u9009\uFF1A\u53E6\u4E00\u53F0\u5DF2\u914D\u5BF9\u5C40\u57DF\u7F51\u8BBE\u5907\u7684\u540D\u79F0\u6216\u8BBE\u5907 ID\uFF1B\u7ED9\u4E86\u5B83\uFF0Cto \u5C31\u662F\u90A3\u53F0\u8BBE\u5907\u4E0A\u7684\u4F1A\u8BDD\uFF08\u5148 session_manage action=devices \u770B\u8BBE\u5907\uFF0Caction=pair \u914D\u5BF9\uFF09\u3002" }
   },
   required: ["to", "message"],
   additionalProperties: false
@@ -223,7 +224,10 @@ var taskSchema = {
 var manageSchema = {
   type: "object",
   properties: {
-    action: { type: "string", enum: ["list", "list_workspaces", "search", "status", "create", "rename", "stop", "release", "resume", "archive", "unarchive", "delete", "switch", "delete_self", "send_file", "grant", "revoke", "list_access"] },
+    action: { type: "string", enum: ["list", "list_workspaces", "search", "status", "create", "rename", "stop", "release", "resume", "archive", "unarchive", "delete", "switch", "delete_self", "send_file", "grant", "revoke", "list_access", "devices", "pair", "unpair"] },
+    device: { type: "string", description: "\u8DE8\u8BBE\u5907\uFF1A\u53E6\u4E00\u53F0\u5DF2\u914D\u5BF9\u8BBE\u5907\u7684\u540D\u79F0\u6216\u8BBE\u5907 ID\uFF08list/status/search/list_workspaces/list_access/create/rename/stop/resume/archive/unarchive/delete/fork/grant/revoke \u652F\u6301\uFF1Bswitch/delete_self/send_file \u4E0E\u5FAE\u4FE1\u53EA\u5728\u672C\u673A\uFF09\u3002" },
+    code: { type: "string", description: "pair\uFF1A\u53E6\u4E00\u53F0\u8BBE\u5907\u663E\u793A\u7684 6 \u4F4D\u914D\u5BF9\u7801\uFF1B\u4E0D\u7ED9\u5219\u672C\u673A\u751F\u6210\u914D\u5BF9\u7801\u7B49\u5F85\u5BF9\u7AEF\u8F93\u5165\u3002" },
+    address: { type: "string", description: "pair\uFF1A\u53EF\u9009\uFF0C\u5BF9\u7AEF\u4E3B\u673A:\u7AEF\u53E3\uFF08\u5C40\u57DF\u7F51 UDP \u53D1\u73B0\u5931\u8D25\u65F6\u7528\uFF09\u3002" },
     to: { type: "string", description: "\u76EE\u6807\u4E3B\u4F1A\u8BDD\u7684\u7A33\u5B9A ID \u6216\u552F\u4E00\u6807\u9898\uFF08\u5927\u591A\u6570 action \u5FC5\u586B\uFF09\u3002" },
     workspace: { type: "string", description: "\u5DE5\u4F5C\u533A\u540D\u6216\u76EE\u5F55\uFF1A\u6309\u6807\u9898\u5339\u914D\u76EE\u6807\u65F6\u9650\u5B9A\uFF1Blist \u65F6\u7B5B\u9009\uFF1Bcreate \u65F6\u6307\u5B9A\u65B0\u4F1A\u8BDD\u6240\u5728\u4F4D\u7F6E\u3002create DSH \u65F6\uFF0C\u7ED9\u4E00\u4E2A\u5DF2\u5B58\u5728\u4F46\u672A\u6CE8\u518C\u7684\u7EDD\u5BF9\u76EE\u5F55\u8DEF\u5F84\u4F1A\u5148\u65B0\u5EFA\u5E76\u6CE8\u518C\u8BE5 DSH \u5DE5\u4F5C\u533A\u3002" },
     query: { type: "string", description: "list\uFF1A\u6309\u6807\u9898\u3001ID \u6216\u5DE5\u4F5C\u533A\u7B5B\u9009\u7684\u5B50\u4E32\u3002" },
@@ -252,7 +256,7 @@ var manageSchema = {
 };
 var workspacesDescription = "\u53EA\u8BFB\u76EE\u5F55\uFF08\u8054\u7EDC\u6863\u5373\u53EF\uFF09\uFF1A\u4E00\u6B21\u5217\u51FA DSH \u6CE8\u518C\u5DE5\u4F5C\u533A\uFF08\u542B\u7A7A\u5DE5\u4F5C\u533A\uFF09\u4E0E Claude Code cwd \u5206\u7EC4\u3001Claude Desktop local \u7D22\u5F15\u6587\u4EF6\u5939\uFF08claude_desktop_workspaces\uFF09\uFF0C\u53CA\u5404\u533A\u7684\u5168\u90E8\u4E3B\u4F1A\u8BDD\uFF08\u6807\u9898\u3001workspace_id\u3001\u5728\u7EBF/\u8FD0\u884C/\u5F52\u6863/access\uFF09\u3002\u7B49\u4EF7\u4E8E session_manage action=list_workspaces\uFF1B\u4E0D\u9700\u8981 manage\u3002";
 var workspacesSchema = { type: "object", properties: { brief: { type: "boolean", description: "\u9ED8\u8BA4 true \u53EA\u56DE\u7CBE\u7B80\u4F1A\u8BDD\u5B57\u6BB5\uFF1Bfalse \u56DE\u5B8C\u6574\u5B57\u6BB5\u3002" } }, additionalProperties: false };
-var TASK_FIELDS = /* @__PURE__ */ new Set(["to", "message", "expect_reply", "workspace", "files"]);
+var TASK_FIELDS = /* @__PURE__ */ new Set(["to", "message", "expect_reply", "workspace", "files", "device"]);
 var MANAGE_FIELDS = new Set(Object.keys(manageSchema.properties));
 var RESERVED = /* @__PURE__ */ new Set(["tool", "tool_use_id", "consent"]);
 function onlyKnownFields(args, allowed) {
@@ -701,6 +705,21 @@ function register(on2) {
     const auth = await authz("contact");
     if (!auth) return fail("\u5F53\u524D Claude \u4F1A\u8BDD\u6CA1\u6709\u300C\u8054\u7EDC\u300D\u6216\u300C\u7BA1\u7406\u300D\u6388\u6743\uFF0C\u672A\u53D1\u9001\u3002");
     if (sharedFiles.length) e = { ...e, message: e.message + "\n\n\u3010\u540C\u673A\u6587\u4EF6\u8DEF\u5F84 \xB7 \u672A\u590D\u5236\uFF0C\u53EF\u76F4\u63A5\u8BFB\u53D6\u3011\n" + sharedFiles.map((p) => "- " + p).join("\n") };
+    if (e.device !== void 0) {
+      if (typeof e.device !== "string" || !e.device.trim()) return fail("device \u5FC5\u987B\u662F\u53E6\u4E00\u53F0\u8BBE\u5907\u7684\u540D\u5B57\u6216\u8BBE\u5907 ID\u3002");
+      let fromCwd = "";
+      try {
+        fromCwd = await host.cwd();
+      } catch {
+      }
+      const fromTitle2 = await senderTitle(auth.sid, basename(fromCwd) || "Claude \u4E3B\u4F1A\u8BDD");
+      try {
+        const out = await rpc("relay.task", { fromId: auth.key, fromTitle: fromTitle2, fromCwd, args: withoutHostFields(e) });
+        return out;
+      } catch (err) {
+        return { status: "failed", reason: "\u7ECF DSH \u8DE8\u8BBE\u5907\u53D1\u9001\u5931\u8D25\uFF1A" + errorText(err) };
+      }
+    }
     const target = await resolveTarget(e);
     if (!target.ok) return target.out;
     const rec = target.record;
@@ -916,6 +935,11 @@ function register(on2) {
         linkedToWechat = link?.target?.id === auth.key;
       } catch {
       }
+    }
+    if (e.device !== void 0) {
+      if (linkedToWechat) return fail("\u5FAE\u4FE1\u8FDE\u63A5\u53EA\u7BA1\u7406\u672C\u673A\u4F1A\u8BDD\uFF0C\u4E0D\u8DE8\u8BBE\u5907\u3002");
+      if (["switch", "delete_self", "send_file"].includes(action)) return fail("\u5FAE\u4FE1\u8FDE\u63A5\u4E0E\u6587\u4EF6\u53D1\u9001\u53EA\u5728\u672C\u673A\uFF0C\u4E0D\u80FD\u8DE8\u8BBE\u5907\u6267\u884C " + action + "\u3002");
+      return await manageOnDsh(e, auth);
     }
     if (action === "switch" || action === "delete_self" || action === "send_file") return await manageOnDsh(e, auth);
     if (action === "list_workspaces" || action === "rename" || action === "search") return await manageOnDsh(e, auth);

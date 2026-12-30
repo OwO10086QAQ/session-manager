@@ -5,6 +5,7 @@ import { mkdir, open, readdir, rm, stat } from 'node:fs/promises'
 import { fileURLToPath } from 'node:url'
 import { homedir } from 'node:os'
 import { Ledger, defaultLedgerPath, LINK_ACTIONS } from '../../core/src/ledger.js'
+import { createFabric } from '../../core/src/fabric.js'
 import { enqueue, listEnvelopes, claim, readPresence, publishPresence, removePresence } from '../../core/src/mailbox.js'
 import { attachAccessRoutes } from './access-api.js'
 import { stripAccessTitleMark, titleWithAccessMark } from '../../core/src/access-marks.js'
@@ -241,6 +242,31 @@ function publicRequest(request) {
 
 export function apply(ctx) {
   const ledger = new Ledger({ path: defaultLedgerPath(process.env) })
+  // LAN device fabric: a paired device may manage sessions on this machine and
+  // send tasks using the same language (manage actions + task requests).
+  // Opt-out via DSH_SESSION_MANAGER_DISABLE_FABRIC (tests / local-only users).
+  let fabric = null
+  let fabricStarting = null
+  if (!process.env.DSH_SESSION_MANAGER_DISABLE_FABRIC) {
+    fabricStarting = (async () => {
+      const created = await createFabric({
+        env: process.env,
+        handlers: {
+          manage: async (params, from) => await handleRemoteDeviceManage(params, from),
+          task: async (params, from) => await handleRemoteDeviceTask(params, from),
+        },
+      })
+      await created.start()
+      fabric = created
+      try { if (typeof ctx.provide === 'function') ctx.provide('sessionManagerFabric', created) } catch {}
+      return created
+    })().catch(error => { logWarn('session-manager: 启动局域网设备服务失败（设备相关功能不可用）', error); return null })
+  }
+  async function ensureFabric() {
+    if (fabric) return fabric
+    if (fabricStarting) { try { await fabricStarting } catch {} }
+    return fabric
+  }
   const visible = new WeakMap()
   const toolMap = new Map()
   const waiters = new Map()
@@ -682,9 +708,9 @@ export function apply(ctx) {
     })
   }
 
-  async function deliverRequest({ agent, target, message, expectReply, signal, actorKey: actorKeyOverride, fromTitle: fromTitleOverride, acceptImmediately = false, viaWechat = false, viaWechatHint = false, viaWechatSteer = false }) {
+  async function deliverRequest({ agent, target, message, expectReply, signal, actorKey: actorKeyOverride, fromTitle: fromTitleOverride, acceptImmediately = false, viaWechat = false, viaWechatHint = false, viaWechatSteer = false, deviceTrusted = false }) {
     const actorKey = actorKeyOverride || sessionKey(agent.session.id)
-    if (!viaWechat) {
+    if (!viaWechat && !deviceTrusted) {
       const currentLevel = await ledger.levelOf(actorKey)
       if (currentLevel !== 'contact' && currentLevel !== 'manage') {
         return fail('当前会话没有「联络」或「管理」授权，未发送。')
@@ -1202,6 +1228,31 @@ export function apply(ctx) {
         }
         continue
       }
+      if (env && env.kind === 'device_task') {
+        const hold = await claim('dsh', item.path)
+        if (!hold) continue
+        let result
+        try {
+          if (Number.isFinite(env.expiresAt) && Date.now() > env.expiresAt) result = { status: 'failed', reason: '跨设备任务已过期，未执行。' }
+          else if (typeof env.fromId !== 'string' || !env.fromId.startsWith('claude:')) result = { status: 'failed', reason: '跨设备任务缺少有效的发起会话。' }
+          else {
+            const level = await ledger.levelOf(env.fromId)
+            const linked = (await ledger.getLink('wechat'))?.target?.id === env.fromId
+            if (level !== 'contact' && level !== 'manage' && !linked) result = { status: 'failed', reason: '发起会话已没有有效的授权；未执行这个跨设备任务。' }
+            else result = await taskHandler(env.args, { remote: { fromId: env.fromId, fromTitle: env.fromTitle || '', fromCwd: env.fromCwd || '' } })
+          }
+        } catch (error) { result = fail('DSH 处理跨设备任务失败：' + errorText(error)) }
+        try {
+          if (typeof env.callId === 'string' && String(env.fromId || '').startsWith('claude:')) {
+            await enqueue('claude', { kind: 'device_task_result', callId: env.callId, toId: env.fromId, result }, process.env)
+          }
+          await hold.discard()
+        } catch (error) {
+          try { await hold.release() } catch {}
+          logWarn('session-manager: 回传跨设备任务结果失败 ' + String(env.callId || ''), error)
+        }
+        continue
+      }
       if (!env || (env.kind !== 'request' && env.kind !== 'receipt')) continue
       if (env.kind === 'request' && !String(env.toId || '').startsWith('dsh:')) continue
       if (env.kind === 'receipt' && !String(env.toId || '').startsWith('dsh:')) continue
@@ -1293,6 +1344,12 @@ export function apply(ctx) {
     const remote = !agent && exec?.remote?.fromId ? exec.remote : null
     if (!agent || !agent.session?.id) {
       if (!remote) return { error: fail('没有可识别的调用会话。') }
+      // A paired LAN device: device-level trust established by the pairing code.
+      // The remote actor key is remote:<deviceId>:<sessionId> (device:<id>:<...>
+      // for pair-internal routing); it is not a local WeChat-linked session.
+      if (remote.deviceTrusted === true && String(remote.fromId || '').startsWith('device:')) {
+        return { agent: null, actorKey: String(remote.fromId), level: 'manage', remote }
+      }
       if (!String(remote.fromId).startsWith('claude:')) return { error: fail('只有 Claude 或 DSH 的主会话可以使用会话管理。') }
     }
     if (agent && !isMainAgent(agent)) return { error: fail('只有主会话可以使用会话管理；子 Agent 不继承此授权。') }
@@ -1423,7 +1480,7 @@ export function apply(ctx) {
     const auth = await authorized(exec, 'contact')
     if (auth.error) return auth.error
     if (!isPlainObject(args)) return fail('参数必须是对象。')
-    const extra = extraFields(args, ['to', 'message', 'expect_reply', 'workspace', 'files'])
+    const extra = extraFields(args, ['to', 'message', 'expect_reply', 'workspace', 'files', 'device'])
     if (extra.length) return fail('不认识的字段：' + extra.join(', '))
     if (typeof args.to !== 'string' || !args.to.trim()) return fail('缺少 to：目标主会话的稳定 ID 或唯一标题。')
     if (typeof args.message !== 'string' || !args.message.trim()) return fail('缺少 message：要请目标做的具体事情或要告知的消息。')
@@ -1432,6 +1489,19 @@ export function apply(ctx) {
     const fileCheck = await validateSharedFilePaths(args.files)
     if (!fileCheck.ok) return fail(fileCheck.error)
     const message = withSharedFilePaths(args.message, fileCheck.paths)
+    // Cross-device request: route through the paired device fabric using the
+    // same request language; the remote plugin resolves its local session.
+    if (args.device !== undefined) {
+      if (typeof args.device !== 'string' || !args.device.trim()) return fail('device 必须是另一台设备的名字或设备 ID。')
+      if (auth.remote?.deviceTrusted) return fail('不支持链式跨设备转发。')
+      const service = await ensureFabric()
+      if (!service) return { status: 'unsupported', reason: '本机局域网设备服务没有启动（可能被禁用）；不能跨设备发送。' }
+      const rest = { ...args }
+      delete rest.device
+      let title = auth.remote?.fromTitle || ''
+      if (!title && auth.agent?.session?.id) { try { title = (await titleOf(auth.agent.session.id)) || '' } catch {} }
+      return await service.request(args.device, 'task', { args: rest, sessionId: auth.actorKey, title })
+    }
     const resolved = await resolveTarget({ to: args.to, workspace: args.workspace })
     if (!resolved.ok) return resolved.out
     let target = resolved.record
@@ -1457,7 +1527,7 @@ export function apply(ctx) {
     if (target.runtime !== 'claude' && (!ctx.agents.get(target.rawId) || !isMainAgent(ctx.agents.get(target.rawId)))) {
       return { status: 'unreachable', to: target.id, reason: '目标当前没有活进程。可以先用 session_manage 的 resume 恢复（保留授权），再发任务。' }
     }
-    return await deliverRequest({ agent: auth.agent, target, message, expectReply: args.expect_reply !== false, signal: exec.signal })
+    return await deliverRequest({ agent: auth.agent, target, message, expectReply: args.expect_reply !== false, signal: exec.signal, actorKey: auth.actorKey, fromTitle: auth.remote?.fromTitle, deviceTrusted: auth.remote?.deviceTrusted === true })
   }
 
   const activityCache = new Map()
@@ -1925,7 +1995,7 @@ export function apply(ctx) {
         title: created.session.title || args.title || '', cwd: cwdRes.cwd, runtime: 'claude',
         workspace: cwdRes.workspaceTitle, workspacePath: cwdRes.cwd, live: true, running: false, archived: false,
       }
-      const outcome = await deliverRequest({ agent: auth.agent, target, message: args.message, expectReply: args.expect_reply !== false, signal: exec.signal })
+      const outcome = await deliverRequest({ agent: auth.agent, target, message: args.message, expectReply: args.expect_reply !== false, signal: exec.signal, actorKey: auth.actorKey, fromTitle: auth.remote?.fromTitle, deviceTrusted: auth.remote?.deviceTrusted === true })
       await syncAll()
       return { ...meta, ...outcome }
     }
@@ -3091,11 +3161,59 @@ export function apply(ctx) {
     return await sendWechatFile(resolved)
   }
 
+  // --- LAN device fabric actions (devices / pair / unpair) and remote dispatch ---
+  async function manageDevices() {
+    const service = await ensureFabric()
+    if (!service) return { status: 'unsupported', reason: '本机局域网设备服务没有启动（可能被禁用）。' }
+    return { status: 'completed', this_device: service.publicIdentity(), devices: service.listDevices(), pairing: service.pairingInfo() }
+  }
+
+  async function managePair(args) {
+    const service = await ensureFabric()
+    if (!service) return { status: 'unsupported', reason: '本机局域网设备服务没有启动（可能被禁用）。' }
+    const code = args.code === undefined ? '' : String(args.code).trim()
+    if (!code) {
+      const created = service.createPairingCode()
+      return { status: 'completed', pairing: true, code: created.code, expires_in_sec: created.expires_in_sec, this_device: service.publicIdentity(), hint: '在另一台设备上运行 session_manage action=pair code=' + created.code + '（两台设备需在同一局域网）。配对码 5 分钟内有效，用后即失效；若局域网发现不到，再给 address=本机IP:' + service.publicIdentity().httpPort + '。' }
+    }
+    if (args.address !== undefined && typeof args.address !== 'string') return fail('address 格式应为 主机:端口。')
+    let out
+    try { out = await service.pairWithCode({ code, address: args.address }) } catch (error) { return fail('配对失败：' + errorText(error)) }
+    return out
+  }
+
+  async function manageUnpair(args) {
+    const service = await ensureFabric()
+    if (!service) return { status: 'unsupported', reason: '本机局域网设备服务没有启动（可能被禁用）。' }
+    if (typeof args.to !== 'string' || !args.to.trim()) return fail('unpair 需要 to：要解除配对的那台设备（ID 或名称）。')
+    return await service.unpair(args.to)
+  }
+
+  // A paired device calls these through the sealed RPC. The remote actor is
+  // trusted at device level (pairing = mutual trust); WeChat-bound actions stay local.
+  async function handleRemoteDeviceManage(params, fromDevice) {
+    const a = params?.args
+    if (!isPlainObject(a) || typeof a.action !== 'string') return fail('远程管理缺少有效的参数。')
+    if (['switch', 'delete_self', 'send_file'].includes(a.action)) return fail('微信连接与文件发送只在本机，不能跨设备执行 ' + a.action + '。')
+    if (a.action === 'pair' || a.action === 'unpair') return fail('配对/解除配对只能在本机操作。')
+    const fromId = 'device:' + fromDevice.id + ':' + String(params.sessionId || 'unknown')
+    const fromTitle = String(params.title || fromDevice.name || '远程设备会话')
+    return await manageHandler(a, { remote: { fromId, fromTitle, deviceTrusted: true, device: { id: fromDevice.id, name: fromDevice.name } } })
+  }
+
+  async function handleRemoteDeviceTask(params, fromDevice) {
+    const a = params?.args
+    if (!isPlainObject(a) || typeof a.to !== 'string' || typeof a.message !== 'string') return fail('远程任务缺少有效的 to/message。')
+    const fromId = 'device:' + fromDevice.id + ':' + String(params.sessionId || 'unknown')
+    const fromTitle = String(params.title || fromDevice.name || '远程设备会话')
+    return await taskHandler(a, { remote: { fromId, fromTitle, deviceTrusted: true, device: { id: fromDevice.id, name: fromDevice.name } } })
+  }
+
   async function manageHandler(args, exec) {
     if (!isPlainObject(args)) return fail('参数必须是对象。')
     if (typeof args.action !== 'string') return fail('缺少 action。')
     const action = args.action
-    const auth = await authorized(exec, action === 'list_workspaces' ? 'contact' : 'manage', { action })
+    const auth = await authorized(exec, action === 'list_workspaces' || action === 'devices' ? 'contact' : 'manage', { action })
     if (auth.error) return auth.error
     const allowedByAction = {
       list: ['action', 'query', 'workspace', 'runtime', 'include_archived', 'limit', 'offset'],
@@ -3117,12 +3235,33 @@ export function apply(ctx) {
       grant: ['action', 'to', 'level', 'workspace'],
       revoke: ['action', 'to', 'workspace'],
       list_access: ['action', 'to', 'workspace'],
+      devices: ['action'],
+      pair: ['action', 'code', 'address'],
+      unpair: ['action', 'to'],
     }
     if (!allowedByAction[action]) return fail('未知 action：' + action + '。可选：' + Object.keys(allowedByAction).join(', '))
-    const extra = extraFields(args, allowedByAction[action])
+    // `device` is accepted for every action; actions that are tied to this
+    // machine's WeChat link reject it below.
+    const extra = extraFields(args, [...allowedByAction[action], 'device'])
     if (extra.length) return fail('action ' + action + ' 不接受的字段：' + extra.join(', '))
     if (args.workspace !== undefined && typeof args.workspace !== 'string') return fail('workspace 必须是工作区名或路径字符串。')
+    if (args.device !== undefined) {
+      if (typeof args.device !== 'string' || !args.device.trim()) return fail('device 必须是另一台设备的名字或设备 ID。')
+      if (auth.linked) return fail('微信连接只管理本机会话，不跨设备。')
+      if (['switch', 'delete_self', 'send_file'].includes(action)) return fail('微信连接与文件发送只在本机，不能跨设备执行 ' + action + '。')
+      if (auth.remote?.deviceTrusted) return fail('不支持链式跨设备转发。')
+      const service = await ensureFabric()
+      if (!service) return { status: 'unsupported', reason: '本机局域网设备服务没有启动（可能被禁用）；不能跨设备管理。' }
+      let title = auth.remote?.fromTitle || ''
+      if (!title && auth.agent?.session?.id) { try { title = (await titleOf(auth.agent.session.id)) || '' } catch {} }
+      const rest = { ...args }
+      delete rest.device
+      return await service.request(args.device, 'manage', { args: rest, sessionId: auth.actorKey, title })
+    }
     switch (action) {
+      case 'devices': return await manageDevices()
+      case 'pair': return await managePair(args)
+      case 'unpair': return await manageUnpair(args)
       case 'list': return await manageList(args, auth)
       case 'status': return await manageStatus(args)
       case 'fork': return await manageFork(args)
@@ -3153,7 +3292,7 @@ export function apply(ctx) {
 
   const sessionTask = {
     name: 'session_task',
-    description: '向另一个主会话（DSH 或已接入的 Claude Code，可跨工作区）发一条具体请求或告知。files 可选：附上同机绝对路径数组（最多 20 个），只传地址不复制文件，让目标直接读。to 用稳定 ID 或唯一标题；结果模糊会返回 candidates 且不发送。expect_reply 默认 true：DSH 目标本轮结束可直接返回最终答复；超时或跨宿主时返回 accepted 和 request_id，不用轮询或重发，宿主会送一次可见回执。收到 accepted 后请先结束本轮，等宿主把回执作为下一条消息送来再继续，不要在同一回合 sleep 等。expect_reply=false 投递成功即 delivered。若目标是被 Claude Code 桌面端等外部进程占用、live:false 的 Claude 会话，会自动通过 Claude Code 原生 peer socket 投递：有可跟踪 transcript 时返回 status=accepted、via=claude-peer-socket、reply_receipt:auto（正常结束本轮等回执）；找不到 transcript 时返回 status=delivered、reply_receipt:none，此时回复只出现在目标会话里。',
+    description: '向另一个主会话（DSH 或已接入的 Claude Code，可跨工作区）发一条具体请求或告知。files 可选：附上同机绝对路径数组（最多 20 个），只传地址不复制文件，让目标直接读。to 用稳定 ID 或唯一标题；结果模糊会返回 candidates 且不发送。expect_reply 默认 true：DSH 目标本轮结束可直接返回最终答复；超时或跨宿主时返回 accepted 和 request_id，不用轮询或重发，宿主会送一次可见回执。收到 accepted 后请先结束本轮，等宿主把回执作为下一条消息送来再继续，不要在同一回合 sleep 等。expect_reply=false 投递成功即 delivered。若目标是被 Claude Code 桌面端等外部进程占用、live:false 的 Claude 会话，会自动通过 Claude Code 原生 peer socket 投递：有可跟踪 transcript 时返回 status=accepted、via=claude-peer-socket、reply_receipt:auto（正常结束本轮等回执）；找不到 transcript 时返回 status=delivered、reply_receipt:none，此时回复只出现在目标会话里。另一台已配对设备上的会话：加 device=设备名称或设备 ID（先用 session_manage action=devices 看设备；action=pair 配对），to 用那台设备上的会话 ID/标题；请求用同一套跨会话语言送到对端并同步等待结果（expect_reply=true 时等到对端本地超时/答复；对端超时返回 accepted，不要重发）。',
     parameters: {
       type: 'object',
       properties: {
@@ -3162,6 +3301,7 @@ export function apply(ctx) {
         expect_reply: { type: 'boolean', description: '是否等待目标的最终答复；默认 true。' },
         workspace: { type: 'string', description: '可选：用工作区名或路径缩小按标题匹配的范围。' },
         files: { type: 'array', items: { type: 'string' }, description: '可选：同机文件绝对路径数组（最多 20 个）。只把地址附给目标，不复制文件；目标可自行读取。' },
+        device: { type: 'string', description: '可选：另一台已配对设备的名称或设备 ID；给了它，to 就是那台设备上的会话。先 session_manage action=devices 看设备，action=pair 配对。' },
       },
       required: ['to', 'message'],
       additionalProperties: false,
@@ -3174,11 +3314,14 @@ export function apply(ctx) {
 
   const sessionManage = {
     name: 'session_manage',
-    description: '管理已授权给你的主会话（DSH 或已接入的 Claude Code）；一次只做一个 action。当前微信连接的会话有「随行权」：可用 list / list_workspaces / search / status / create / switch / delete_self / send_file；switch(to) 把微信连接切到另一个已有会话（下条微信消息生效；to 可直接给唯一标题/子串，不必先 list；返回的 session/link_target 即确认，无需再读 ledger）。switch 也可省略 to、给 query 按对话内容找（官方 sessionSearch：用户/AI 说过的话，可加 fields 指定 response 只找 AI 回复；唯一命中才切，多命中返回 candidates）；search(query, fields, runtime) 返回 snippet/match_field/has_more/complete；delete_self 在本轮回复发出后删除当前会话；switch 可带 delete_self:true，一步完成「切到别的会话并在本轮回复发出后删掉当前会话」（返回 delete_self_scheduled:true）。list 在「随行权」会话里还会返回 wechat_recent（编号 n、会话 id、title、runtime、current；编号与微信 /list 一致；最多 20 条）和 wechat_back（微信 /back 的下一站）；switch({to:"编号"}) 或 switch({to:该 id}) 可直接切过去，不要猜标题。随行权不能 grant/revoke，也不能删别的会话。send_file(path|paths) 把同机文件真正发到当前微信聊天（仅连接目标）；给另一个会话发文件用 session_task 的 files（只传绝对路径，不复制）。list 可按 query/workspace/runtime 查主会话（include_archived 可含归档；limit/offset 分页，带 last_activity_at、本地可读 last_activity_text，当前微信目标带 current_wechat_target:true）；status(to) 省略 to 可看当前微信目标；search 按 query 搜会话内容（DSH 全文搜索；索引不可用时扫描 user/assistant 消息，返回 snippet；Claude 匹配 title/aliases metadata + transcript 正文（逐会话扫描））；list_workspaces 按 DSH 注册工作区 + Claude cwd 分组（含空 DSH 工作区、未归属会话；每区 sessions 按最近活动新→旧、含 archived 标记；claude_desktop_workspaces 另列 Claude Desktop local 索引的文件夹，session 的 desktop_local 表示是否在该索引）；status(to)；rename(to, title) 改已有会话标题（保留当前访问档位前缀）；fork(to, at_seq?, title?) 分叉一个 DSH 会话：默认切在最近已完成轮次，at_seq 可指定源事件 seq（含边界）；省略 title 时按源标题 (1) 递增；create 的 runtime 可为 dsh 或 claude（默认 dsh），一次给 workspace、title、mode、permission、model、provider、reasoning_effort，并可在同一调用里附 message 发首条请求。create 还可选 access=none|contact|manage（默认 none）：会话建好后由你转授，不能高于自己；新建本身不会自动获得工具。create 的默认执行权限与上限由用户的插件设置「管理会话创建的会话的默认权限」决定（默认 full：DSH 完全权限 / Claude bypassPermissions；也可设为工作区可写或只读）；不比较管理者自己的权限。省略 permission 用该设置；显式 permission 可更低或等同上限，超过会 needs_user 并提示用户去设置调整。mode/provider 在 Claude 无同义能力时返回 unsupported。stop/resume/archive/unarchive/delete 已接入两宿主；在 Claude Desktop 里也一律用 create（建 Claude Code 后台主会话 claude --bg，已写桌面端 local 索引、桌面侧栏可见；不再用桌面端原生 start_session）；本会话是当前微信目标时 create 会自动 switch（返回 switched / link_target）。不要自己用 Bash 调 helper/rpc.js 的 admin.create。Claude 的 create 使用 Claude Code 官方后台主会话（cli 来源），新目录会自动创建并接受该目录的 Workspace trust，新会话会出现在普通 /resume，并写入 Claude Desktop 的 claude-code-sessions local 索引（桌面侧栏显示，返回 desktop_visible）；DSH 的 create 给未注册绝对路径会先 mkdir 再建工作区。stop 对 SDK 持有的会话只停当前轮，对上述后台主会话停止该后台进程但保留对话（可 resume），都不碰外部活终端；release 仅对由 Claude 管理进程持有且不忙、没有待办请求的 Claude 会话生效（停止/关闭它并交还，记录、UUID、授权保留，之后终端可 resume），DSH 会话不支持 release；resume 对后台主会话用同一 UUID 恢复，其他情况只在无其他活进程（含普通 Claude 终端的活动索引）时单主恢复；DSH 目标没有活进程时，session_task 投递、switch 与微信消息会自动用宿主的 resolveAgent 恢复后再继续（不用先 resume）；delete 永久删除目标会话（不可恢复）：先停住活动轮次，再释放活 Agent、移出工作区、删会话存储/投影缓存并撤销测试授权；不能删除自己，正在外部终端占用的 Claude 会话会和退。Claude 目标删除时还会移除其桌面 local 记录并写 deleted_ 墓碑；rename 与 archive/unarchive 会同步 Claude Desktop local 记录的 title/isArchived。grant(to,level=contact|manage)、revoke(to) 只动自己发出的授权，list_access 可跨宿主。不能改已有会话的设置；联络档也可用 session_workspaces 只读目录。',
+    description: '管理已授权给你的主会话（DSH 或已接入的 Claude Code）；一次只做一个 action。当前微信连接的会话有「随行权」：可用 list / list_workspaces / search / status / create / switch / delete_self / send_file；switch(to) 把微信连接切到另一个已有会话（下条微信消息生效；to 可直接给唯一标题/子串，不必先 list；返回的 session/link_target 即确认，无需再读 ledger）。switch 也可省略 to、给 query 按对话内容找（官方 sessionSearch：用户/AI 说过的话，可加 fields 指定 response 只找 AI 回复；唯一命中才切，多命中返回 candidates）；search(query, fields, runtime) 返回 snippet/match_field/has_more/complete；delete_self 在本轮回复发出后删除当前会话；switch 可带 delete_self:true，一步完成「切到别的会话并在本轮回复发出后删掉当前会话」（返回 delete_self_scheduled:true）。list 在「随行权」会话里还会返回 wechat_recent（编号 n、会话 id、title、runtime、current；编号与微信 /list 一致；最多 20 条）和 wechat_back（微信 /back 的下一站）；switch({to:"编号"}) 或 switch({to:该 id}) 可直接切过去，不要猜标题。设备与跨设备：action=devices 列出本机设备信息与已配对设备（id/name/platform/online，不含密钥）；action=pair 不给 code 会生成本机配对码（6 位数字，5 分钟有效，用一次），另一台设备用 action=pair code=<6位> 配对（同一局域网；发现不到可加 address=主机:端口）；action=unpair to=设备 解除配对。已配对设备互相可信：list/status/search/list_workspaces/list_access/create/rename/stop/resume/archive/unarchive/delete/fork/grant/revoke 可加 device=设备名称或ID 转给那台设备执行；session_task 加 device 同理。switch、delete_self、send_file 与微信连接只在本机，不能跨设备（微信不会跨设备连会话）。设备间用同一套请求语言与加密通道（X25519+Ed25519+AES-GCM）。随行权不能 grant/revoke，也不能删别的会话。send_file(path|paths) 把同机文件真正发到当前微信聊天（仅连接目标）；给另一个会话发文件用 session_task 的 files（只传绝对路径，不复制）。list 可按 query/workspace/runtime 查主会话（include_archived 可含归档；limit/offset 分页，带 last_activity_at、本地可读 last_activity_text，当前微信目标带 current_wechat_target:true）；status(to) 省略 to 可看当前微信目标；search 按 query 搜会话内容（DSH 全文搜索；索引不可用时扫描 user/assistant 消息，返回 snippet；Claude 匹配 title/aliases metadata + transcript 正文（逐会话扫描））；list_workspaces 按 DSH 注册工作区 + Claude cwd 分组（含空 DSH 工作区、未归属会话；每区 sessions 按最近活动新→旧、含 archived 标记；claude_desktop_workspaces 另列 Claude Desktop local 索引的文件夹，session 的 desktop_local 表示是否在该索引）；status(to)；rename(to, title) 改已有会话标题（保留当前访问档位前缀）；fork(to, at_seq?, title?) 分叉一个 DSH 会话：默认切在最近已完成轮次，at_seq 可指定源事件 seq（含边界）；省略 title 时按源标题 (1) 递增；create 的 runtime 可为 dsh 或 claude（默认 dsh），一次给 workspace、title、mode、permission、model、provider、reasoning_effort，并可在同一调用里附 message 发首条请求。create 还可选 access=none|contact|manage（默认 none）：会话建好后由你转授，不能高于自己；新建本身不会自动获得工具。create 的默认执行权限与上限由用户的插件设置「管理会话创建的会话的默认权限」决定（默认 full：DSH 完全权限 / Claude bypassPermissions；也可设为工作区可写或只读）；不比较管理者自己的权限。省略 permission 用该设置；显式 permission 可更低或等同上限，超过会 needs_user 并提示用户去设置调整。mode/provider 在 Claude 无同义能力时返回 unsupported。stop/resume/archive/unarchive/delete 已接入两宿主；在 Claude Desktop 里也一律用 create（建 Claude Code 后台主会话 claude --bg，已写桌面端 local 索引、桌面侧栏可见；不再用桌面端原生 start_session）；本会话是当前微信目标时 create 会自动 switch（返回 switched / link_target）。不要自己用 Bash 调 helper/rpc.js 的 admin.create。Claude 的 create 使用 Claude Code 官方后台主会话（cli 来源），新目录会自动创建并接受该目录的 Workspace trust，新会话会出现在普通 /resume，并写入 Claude Desktop 的 claude-code-sessions local 索引（桌面侧栏显示，返回 desktop_visible）；DSH 的 create 给未注册绝对路径会先 mkdir 再建工作区。stop 对 SDK 持有的会话只停当前轮，对上述后台主会话停止该后台进程但保留对话（可 resume），都不碰外部活终端；release 仅对由 Claude 管理进程持有且不忙、没有待办请求的 Claude 会话生效（停止/关闭它并交还，记录、UUID、授权保留，之后终端可 resume），DSH 会话不支持 release；resume 对后台主会话用同一 UUID 恢复，其他情况只在无其他活进程（含普通 Claude 终端的活动索引）时单主恢复；DSH 目标没有活进程时，session_task 投递、switch 与微信消息会自动用宿主的 resolveAgent 恢复后再继续（不用先 resume）；delete 永久删除目标会话（不可恢复）：先停住活动轮次，再释放活 Agent、移出工作区、删会话存储/投影缓存并撤销测试授权；不能删除自己，正在外部终端占用的 Claude 会话会和退。Claude 目标删除时还会移除其桌面 local 记录并写 deleted_ 墓碑；rename 与 archive/unarchive 会同步 Claude Desktop local 记录的 title/isArchived。grant(to,level=contact|manage)、revoke(to) 只动自己发出的授权，list_access 可跨宿主。不能改已有会话的设置；联络档也可用 session_workspaces 只读目录。',
     parameters: {
       type: 'object',
       properties: {
-        action: { type: 'string', enum: ['list', 'list_workspaces', 'search', 'status', 'create', 'fork', 'rename', 'stop', 'release', 'resume', 'archive', 'unarchive', 'delete', 'switch', 'delete_self', 'send_file', 'grant', 'revoke', 'list_access'] },
+        action: { type: 'string', enum: ['list', 'list_workspaces', 'search', 'status', 'create', 'fork', 'rename', 'stop', 'release', 'resume', 'archive', 'unarchive', 'delete', 'switch', 'delete_self', 'send_file', 'grant', 'revoke', 'list_access', 'devices', 'pair', 'unpair'] },
+        device: { type: 'string', description: '跨设备：另一台已配对设备的名称或设备 ID。list/status/search/list_workspaces/list_access/create/rename/stop/resume/archive/unarchive/delete/fork/grant/revoke 支持；switch/delete_self/send_file 只在本机。' },
+        code: { type: 'string', description: 'pair：另一台设备显示的 6 位配对码（不给自己设备的配对码）；不给 code 则本机生成配对码等待对端输入。' },
+        address: { type: 'string', description: 'pair：可选，对端设备的主机:端口（如 192.168.1.20:45869）；局域网 UDP 发现失败时用。' },
         to: { type: 'string', description: '目标主会话的稳定 ID 或唯一标题/标题子串（唯一匹配即可，直接传，不必先 list；status 省略 to=当前微信目标）。' },
         workspace: { type: 'string', description: '工作区名或路径：按标题匹配目标时作限定；list 时作筛选；create 时指定新会话所在工作区。create DSH 时，给一个已存在但未注册的绝对目录路径会先新建并注册该 DSH 工作区。' },
         query: { type: 'string', description: 'list：按标题、ID 或工作区筛选的子串；search：会话内容全文；switch（省略 to 时）：按内容搜唯一会话直接切。官方 sessionSearch 是大小写折叠的子串匹配，不是语义向量——自然语言请提炼 1–2 个关键词。' },
@@ -3285,6 +3428,7 @@ export function apply(ctx) {
       wechatTurnKeys.clear()
       for (const id of publishedDsh) { void removePresence('dsh', id, process.env).catch(() => {}) }
       publishedDsh.clear()
+      if (fabric) { try { void fabric.stop() } catch {} }
     }
   }, 'session-manager: watcher')
 }

@@ -833,6 +833,46 @@ async function relayManage(payload) {
   }
   return { status: "accepted", pending: true, call_id: callId, note: "\u7BA1\u7406\u8BF7\u6C42\u5DF2\u4EA4\u7ED9 DSH\uFF0C\u4F46 55 \u79D2\u5185\u6CA1\u6709\u6536\u5230\u7ED3\u679C\uFF1B\u64CD\u4F5C\u53EF\u80FD\u4ECD\u4F1A\u6267\u884C\uFF0C\u4E0D\u8981\u76F4\u63A5\u91CD\u53D1\u3002\u5148\u67E5 status \u786E\u8BA4\u3002" };
 }
+async function relayTask(payload) {
+  const fromId = payload?.fromId;
+  if (typeof fromId !== "string" || !fromId.startsWith("claude:") || !payload.args || typeof payload.args !== "object") {
+    return { status: "failed", reason: "\u8DE8\u8BBE\u5907\u4EFB\u52A1\u7F3A\u5C11\u6709\u6548\u7684\u53D1\u8D77\u4F1A\u8BDD\u6216\u53C2\u6570\u3002" };
+  }
+  const dshLive = await readPresence("dsh", { maxAgeMs: 9e4 });
+  if (!dshLive.length) return { status: "unreachable", reason: "\u5F53\u524D\u6CA1\u6709\u6D3B\u8DC3\u7684 DSH \u4E3B\u4F1A\u8BDD\u80FD\u8F6C\u53D1\u8FD9\u4E2A\u8DE8\u8BBE\u5907\u4EFB\u52A1\uFF1B\u6CA1\u6709\u53D1\u9001\u3002" };
+  const callId = "dvt-" + randomUUID3();
+  await enqueue("dsh", {
+    kind: "device_task",
+    callId,
+    fromId,
+    fromTitle: payload.fromTitle || "",
+    fromCwd: payload.fromCwd || "",
+    args: payload.args,
+    createdAt: Date.now(),
+    expiresAt: Date.now() + 6e4
+  });
+  const deadline = Date.now() + 55e3;
+  while (Date.now() < deadline) {
+    let items = [];
+    try {
+      items = await listEnvelopes("claude");
+    } catch {
+    }
+    for (const item of items) {
+      const env = item.envelope;
+      if (!env || env.kind !== "device_task_result" || env.callId !== callId || env.toId !== fromId) continue;
+      const hold = await claim("claude", item.path);
+      if (!hold) continue;
+      try {
+        await hold.discard();
+      } catch {
+      }
+      return env.result || { status: "failed", reason: "DSH \u8FD4\u56DE\u4E86\u7A7A\u7684\u8DE8\u8BBE\u5907\u4EFB\u52A1\u7ED3\u679C\u3002" };
+    }
+    await new Promise((resolve) => setTimeout(resolve, 150));
+  }
+  return { status: "accepted", pending: true, call_id: callId, note: "\u8DE8\u8BBE\u5907\u4EFB\u52A1\u5DF2\u4EA4\u7ED9 DSH\uFF0C\u4F46 55 \u79D2\u5185\u6CA1\u6709\u6536\u5230\u7ED3\u679C\uFF1B\u64CD\u4F5C\u53EF\u80FD\u4ECD\u5728\u8FDB\u884C\uFF0C\u4E0D\u8981\u76F4\u63A5\u91CD\u53D1\uFF0C\u5148\u67E5\u5BF9\u7AEF\u72B6\u6001\u3002" };
+}
 async function dispatch(method, a) {
   if (method === "admin.create" && /desktop/i.test(String(process.env.CLAUDE_CODE_ENTRYPOINT || ""))) {
     if (a && a.__desktopCrossSession === true) {
@@ -845,6 +885,7 @@ async function dispatch(method, a) {
     } };
   }
   if (method === "relay.manage") return { value: await relayManage(a) };
+  if (method === "relay.task") return { value: await relayTask(a) };
   if (method === "peer.send") return { value: await sendPeerMessage({ sessionId: a.sessionId, message: a.message }) };
   if (method === "peer.transcriptCursor") return { value: await claudeTranscriptCursor(a.sessionId) };
   if (method === "peer.poll") return { value: await pollClaudePeerReply(a) };
