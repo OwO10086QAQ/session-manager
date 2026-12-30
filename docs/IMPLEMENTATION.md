@@ -431,3 +431,11 @@
   - Mac → Windows Claude 会话：`session_task` → `completed, reply=Mac到Windows Claude OK`。
   - Windows Claude → Mac Claude 会话：`session_task device=dev-0c022ca437c2` → `completed, reply=Windows到Mac Claude OK`。
 - 清理：两端测试 Claude 会话均已删除（Windows Claude 列表恢复 4 个、Mac 恢复 42 个）。
+
+## 2026-12-30 深夜：跨设备长任务回执丢失修复（ab8172c）
+
+- 现象：Mac 会话 dsh:session-f5d658ef… 向 Windows 会话 dsh:session-fd69e67a… 发 `session_task device=OuO`（复杂长任务，约 46 分钟）。Mac 侧 150s 超时返回 accepted；Windows 端请求 `req-e6c5045f…` 最终 `status=completed`（finishedAt 1798637966614）但账本无 `reply` 字段、`receiptSentAt=null`；发起方未收到回执。
+- 根因：① DSH 的 turn/end 完成请求时只写 status/finishedAt/reason，不写 reply（之前只给 Claude 路径加了）；② `deliverReceiptEntries` 对 `from=device:<dev>:<session>` 的来源无法在本地 agent 表中找到发起会话，直接放弃回执，不发送也不标记；③ `manageStatus` 的 stale 提示不分 runtime，对 DSH 也显示 Claude crossSessionInbound 说明；④ 同步等待超时后没有异步回传通道。
+- 修复：turn/end 完成时写 `reply`；`session_manage status` 增加 `recent_requests`（最近 30 分钟已结束请求，含截断的 reply）与按 runtime 区分的 stale 提示；`deliverReceiptEntries` 对 `device:` 来源解析 deviceId/会话，经 fabric RPC `receipt` 回传给发起设备；新增 fabric handler `handleRemoteDeviceReceipt`，把回执 followup 给本地 DSH 发起会话（`claude:` 发起方走 Claude mailbox）。
+- 测试：新增 DSH 超时完成后 `reply` 落账本断言；跨设备测试增加“对端推送回执到本机发起会话”与“远端发起长任务→超时→完成→reply 落账本 + 回执回传远端 + recent_requests 可查”；Node 94 / Claude 18 全过。已推 GitHub 与 Gitee（ab8172c），Mac 插件已重载。Windows 需更新到 ab8172c 并重启 DSH 后修复生效。
+- 历史请求 `req-e6c5045f…`：旧代码已把状态写 completed 但未保存 reply，账本无法补回；临时取回可让该 Windows 会话重述上一轮最终答复（或从会话事件日志读最后一条 assistant 文本）。
