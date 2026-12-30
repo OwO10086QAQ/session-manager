@@ -17,6 +17,7 @@ window.__ModuleLoader__.load({
     const ACCESS_PATH = '/session-manager/access'
     const OVERVIEW_PATH = '/session-manager/overview'
     const SETTINGS_PATH = '/session-manager/settings'
+    const DEVICES_PATH = '/session-manager/devices'
     const CHANGE_EVENT = 'dsh-session-manager:access-changed'
     const PANE_KEY = 'session-manager-access'
     const SECTION_ID = 'dsh-session-manager'
@@ -107,6 +108,28 @@ window.__ModuleLoader__.load({
       'settings.createdPermission.title': '新建会话的默认权限',
       'settings.createdPermission.description': '管理者新建会话时的默认执行权限，也是显式请求的上限。',
       'settings.createdPermission.hint': '仅影响之后新建的会话。',
+      'settings.devices.title': '跨设备（局域网）',
+      'settings.devices.description': '同一局域网的两台电脑配对一次后，会话就能互相管理、互相发任务。配对只需做一次。',
+      'settings.devices.this': '本机',
+      'settings.devices.deviceId': '设备 ID',
+      'settings.devices.online': '在线',
+      'settings.devices.offline': '离线',
+      'settings.devices.paired': '已配对设备',
+      'settings.devices.none': '还没有已配对设备。',
+      'settings.devices.generate': '生成配对码',
+      'settings.devices.codeTitle': '把下面的配对码填到另一台设备',
+      'settings.devices.codeHint': '5 分钟内有效，用一次就失效。',
+      'settings.devices.codePlaceholder': '6 位配对码',
+      'settings.devices.addressPlaceholder': '另一台设备的 IP:端口（可选）',
+      'settings.devices.addressHint': '自动发现不到对方时，填对方的 IP:端口（例如 192.168.1.20:45869）。',
+      'settings.devices.pair': '配对',
+      'settings.devices.unpair': '解除配对',
+      'settings.devices.pairedOk': '配对成功',
+      'settings.devices.unpairedOk': '已解除配对',
+      'settings.devices.unavailable': '设备服务未启动（可能被禁用）。',
+      'settings.devices.loading': '正在读取设备…',
+      'settings.devices.refresh': '刷新',
+      'settings.devices.enterCode': '请输入另一台设备上显示的 6 位配对码。',
       'settings.createdPermission.full': '完全权限',
       'settings.createdPermission.full.desc': 'DSH：完全访问，无需审批 · Claude Code：bypassPermissions，跳过权限确认',
       'settings.createdPermission.workspace': '工作区可写',
@@ -194,6 +217,28 @@ window.__ModuleLoader__.load({
       'settings.createdPermission.title': 'Default permission for new sessions',
       'settings.createdPermission.description': 'Default execution permission for sessions a manager creates, and the ceiling for explicit requests.',
       'settings.createdPermission.hint': 'Applies only to sessions created afterwards.',
+      'settings.devices.title': 'Cross-device (LAN)',
+      'settings.devices.description': 'Pair two computers on the same LAN once, then their sessions can manage each other and send tasks across devices.',
+      'settings.devices.this': 'This device',
+      'settings.devices.deviceId': 'Device ID',
+      'settings.devices.online': 'Online',
+      'settings.devices.offline': 'Offline',
+      'settings.devices.paired': 'Paired devices',
+      'settings.devices.none': 'No paired devices yet.',
+      'settings.devices.generate': 'Generate pairing code',
+      'settings.devices.codeTitle': 'Enter this code on the other device',
+      'settings.devices.codeHint': 'Valid for 5 minutes; single use.',
+      'settings.devices.codePlaceholder': '6-digit code',
+      'settings.devices.addressPlaceholder': 'Other device IP:port (optional)',
+      'settings.devices.addressHint': 'If auto-discovery fails, enter the other device IP:port (e.g. 192.168.1.20:45869).',
+      'settings.devices.pair': 'Pair',
+      'settings.devices.unpair': 'Unpair',
+      'settings.devices.pairedOk': 'Paired',
+      'settings.devices.unpairedOk': 'Unpaired',
+      'settings.devices.unavailable': 'Device service is not running (maybe disabled).',
+      'settings.devices.loading': 'Loading devices…',
+      'settings.devices.refresh': 'Refresh',
+      'settings.devices.enterCode': 'Enter the 6-digit code shown on the other device.',
       'settings.createdPermission.full': 'Full access',
       'settings.createdPermission.full.desc': 'DSH: Danger full access, no approvals · Claude Code: bypassPermissions, skip permission prompts',
       'settings.createdPermission.workspace': 'Workspace writable',
@@ -641,12 +686,67 @@ window.__ModuleLoader__.load({
       const [feedback, setFeedback] = React.useState(null)
       const [settingBusy, setSettingBusy] = React.useState(false)
       const [settingFeedback, setSettingFeedback] = React.useState(null)
+      const [devices, setDevices] = React.useState(null)
+      const [devicesError, setDevicesError] = React.useState(null)
+      const [devicesBusy, setDevicesBusy] = React.useState(false)
+      const [devicesNotice, setDevicesNotice] = React.useState(null)
+      const [pairCode, setPairCode] = React.useState('')
+      const [pairAddress, setPairAddress] = React.useState('')
+      const [codeBox, setCodeBox] = React.useState(null)
       const sessions = overview.state.data ? overview.state.data.sessions.filter(function (session) { return session.effective_level !== 'none' }) : []
       const createdPermission = (overview.state.data && overview.state.data.settings && overview.state.data.settings.createdSessionPermission) || 'full'
       const secondary = 'var(--dsw-alias-label-secondary, #8a8a8a)'
       const primary = 'var(--dsw-alias-label-primary, inherit)'
       const border = '1px solid var(--dsw-alias-border-l1, rgba(128,128,128,0.28))'
       const brand = 'var(--dsw-alias-brand-primary, #4c78ff)'
+      const inputStyle = { border: border, borderRadius: 6, background: 'transparent', color: primary, font: 'inherit', fontSize: 13, padding: '6px 8px', minWidth: 0, boxSizing: 'border-box' }
+      const smallButton = { border: border, borderRadius: 6, background: 'transparent', color: primary, font: 'inherit', fontSize: 12, padding: '5px 9px', cursor: 'pointer', whiteSpace: 'nowrap' }
+      const primaryButton = { border: '1px solid ' + brand, borderRadius: 6, background: 'transparent', color: primary, font: 'inherit', fontSize: 12, padding: '5px 10px', cursor: 'pointer', whiteSpace: 'nowrap' }
+
+      React.useEffect(function () {
+        let alive = true
+        const load = function () {
+          requestJson('GET', DEVICES_PATH).then(function (payload) { if (alive) { setDevices(payload); setDevicesError(null) } })
+            .catch(function (error) { if (alive) setDevicesError(errorMessage(error)) })
+        }
+        load()
+        const timer = setInterval(load, 5000)
+        return function () { alive = false; clearInterval(timer) }
+      }, [])
+
+      const generateCode = async function () {
+        if (devicesBusy) return
+        setDevicesBusy(true); setDevicesError(null); setDevicesNotice(null)
+        try {
+          const payload = await requestJson('POST', DEVICES_PATH, { op: 'generate_code' })
+          if (payload.pairing && payload.pairing.code) setCodeBox(payload.pairing)
+          setDevices(payload)
+        } catch (error) { setDevicesError(t('actionFailed') + ': ' + errorMessage(error)) }
+        finally { setDevicesBusy(false) }
+      }
+
+      const pairDevice = async function () {
+        if (devicesBusy) return
+        const code = String(pairCode || '').trim()
+        if (!/^\d{6}$/.test(code)) { setDevicesError(t('settings.devices.enterCode')); return }
+        setDevicesBusy(true); setDevicesError(null); setDevicesNotice(null); setCodeBox(null)
+        try {
+          const payload = await requestJson('POST', DEVICES_PATH, { op: 'pair', code: code, address: String(pairAddress || '').trim() || undefined })
+          setDevices(payload); setPairCode(''); setPairAddress('')
+          setDevicesNotice(t('settings.devices.pairedOk') + (payload.message ? '：' + payload.message : ''))
+        } catch (error) { setDevicesError(t('actionFailed') + ': ' + errorMessage(error)) }
+        finally { setDevicesBusy(false) }
+      }
+
+      const unpairDevice = async function (to) {
+        if (devicesBusy) return
+        setDevicesBusy(true); setDevicesError(null); setDevicesNotice(null)
+        try {
+          const payload = await requestJson('POST', DEVICES_PATH, { op: 'unpair', to: to })
+          setDevices(payload); setDevicesNotice(t('settings.devices.unpairedOk'))
+        } catch (error) { setDevicesError(t('actionFailed') + ': ' + errorMessage(error)) }
+        finally { setDevicesBusy(false) }
+      }
 
       const revoke = async function (target) {
         if (busy) return
@@ -724,6 +824,48 @@ window.__ModuleLoader__.load({
           settingFeedback && settingFeedback.error ? h('div', { role: 'alert', style: { fontSize: 12, color: 'var(--dsw-alias-state-error-primary, #cc5555)' } }, settingFeedback.error) : null,
           settingFeedback && settingFeedback.notice ? h('div', { role: 'status', 'aria-live': 'polite', style: { fontSize: 12, color: secondary } }, settingFeedback.notice) : null,
           h('p', { style: { margin: 0, fontSize: 11, lineHeight: '17px', color: secondary } }, t('settings.createdPermission.hint'))
+        ))
+        rootChildren.push(h('section', { key: 'devices', 'aria-label': t('settings.devices.title'), style: { display: 'flex', flexDirection: 'column', gap: 8, padding: 12, border: border, borderRadius: 10 } },
+          h('div', { style: { display: 'flex', alignItems: 'baseline', justifyContent: 'space-between', gap: 8 } },
+            h('h3', { style: { margin: 0, fontSize: 14, fontWeight: 600, color: primary } }, t('settings.devices.title')),
+            h('button', { type: 'button', style: smallButton, onClick: function () { requestJson('GET', DEVICES_PATH).then(function (payload) { setDevices(payload); setDevicesError(null) }).catch(function (error) { setDevicesError(errorMessage(error)) }) } }, t('settings.devices.refresh'))
+          ),
+          h('p', { style: { margin: 0, fontSize: 12, lineHeight: '18px', color: secondary } }, t('settings.devices.description')),
+          devicesError ? h('div', { role: 'alert', style: { fontSize: 12, color: 'var(--dsw-alias-state-error-primary, #cc5555)' } }, devicesError) : null,
+          !devices ? h('p', { style: { margin: 0, fontSize: 12, color: secondary } }, t('settings.devices.loading')) : (devices.available === false
+            ? h('p', { style: { margin: 0, fontSize: 12, color: secondary } }, t('settings.devices.unavailable'))
+            : h('div', { style: { display: 'flex', flexDirection: 'column', gap: 10 } },
+                h('div', { style: { fontSize: 12, lineHeight: '18px', color: secondary, overflowWrap: 'anywhere' } }, t('settings.devices.this') + '：' + ((devices.this_device && devices.this_device.name) || '—') + ' · ' + t('settings.devices.deviceId') + ' ' + ((devices.this_device && devices.this_device.deviceId) || '—')),
+                h('div', { style: { display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center' } },
+                  h('button', { type: 'button', disabled: devicesBusy, onClick: function () { void generateCode() }, style: primaryButton }, t('settings.devices.generate')),
+                  h('input', { type: 'text', inputMode: 'numeric', maxLength: 6, value: pairCode, placeholder: t('settings.devices.codePlaceholder'), 'aria-label': t('settings.devices.codePlaceholder'), onChange: function (e) { setPairCode(e.target.value) }, style: Object.assign({}, inputStyle, { width: 140 }) }),
+                  h('button', { type: 'button', disabled: devicesBusy, onClick: function () { void pairDevice() }, style: primaryButton }, t('settings.devices.pair'))
+                ),
+                h('input', { type: 'text', value: pairAddress, placeholder: t('settings.devices.addressPlaceholder'), 'aria-label': t('settings.devices.addressPlaceholder'), onChange: function (e) { setPairAddress(e.target.value) }, style: Object.assign({}, inputStyle, { width: '100%' }) }),
+                h('p', { style: { margin: 0, fontSize: 11, lineHeight: '17px', color: secondary } }, t('settings.devices.addressHint')),
+                (codeBox && devices.pairing) ? h('div', { style: { display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 12, padding: '10px 12px', border: '1px solid ' + brand, borderRadius: 8 } },
+                  h('div', null,
+                    h('div', { style: { fontSize: 12, color: secondary } }, t('settings.devices.codeTitle')),
+                    h('div', { style: { fontFamily: 'ui-monospace, Menlo, monospace', fontSize: 28, fontWeight: 700, letterSpacing: 6, color: primary, lineHeight: '36px' } }, codeBox.code)
+                  ),
+                  h('span', { style: { fontSize: 11, color: secondary, flex: '1 1 120px' } }, t('settings.devices.codeHint'))
+                ) : null,
+                h('div', { style: { fontSize: 12, fontWeight: 600, color: primary } }, t('settings.devices.paired') + '（' + (Array.isArray(devices.devices) ? devices.devices.length : 0) + '）'),
+                (!devices.devices || !devices.devices.length) ? h('p', { style: { margin: 0, fontSize: 12, color: secondary } }, t('settings.devices.none')) : h('div', { style: { display: 'flex', flexDirection: 'column', gap: 6 } },
+                  devices.devices.map(function (d) {
+                    return h('div', { key: d.id, style: { display: 'flex', alignItems: 'center', gap: 10, padding: '8px 10px', border: border, borderRadius: 8 } },
+                      h('span', { 'aria-hidden': true, style: { width: 8, height: 8, borderRadius: 999, background: d.online ? '#2f9d7a' : 'var(--dsw-alias-label-secondary, #999)', flex: '0 0 8px' } }),
+                      h('div', { style: { minWidth: 0, flex: '1 1 auto' } },
+                        h('div', { style: { fontSize: 13, fontWeight: 600, color: primary, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, d.name || d.id),
+                        h('div', { style: { marginTop: 2, fontSize: 11, color: secondary, overflowWrap: 'anywhere' } }, (d.online ? t('settings.devices.online') : t('settings.devices.offline')) + ' · ' + d.id + (d.address ? ' · ' + d.address : ''))
+                      ),
+                      h('button', { type: 'button', disabled: devicesBusy, onClick: function () { void unpairDevice(d.id) }, style: smallButton }, t('settings.devices.unpair'))
+                    )
+                  })
+                ),
+                devicesNotice ? h('div', { role: 'status', 'aria-live': 'polite', style: { fontSize: 12, color: secondary } }, devicesNotice) : null
+              )
+          )
         ))
       }
       return h('div', { style: { display: 'flex', flexDirection: 'column', gap: 16, maxWidth: 760, color: primary } }, rootChildren)

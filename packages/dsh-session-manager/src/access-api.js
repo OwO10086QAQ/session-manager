@@ -12,6 +12,7 @@ import { LEVELS, CREATED_SESSION_PERMISSION_LEVELS } from '../../core/src/ledger
 export const ACCESS_ROUTE_PATH = '/session-manager/access'
 export const OVERVIEW_ROUTE_PATH = '/session-manager/overview'
 export const SETTINGS_ROUTE_PATH = '/session-manager/settings'
+export const DEVICES_ROUTE_PATH = '/session-manager/devices'
 const MAX_BODY_BYTES = 4096
 const RANK = { none: 0, contact: 1, manage: 2 }
 const CHOICES = ['none', ...LEVELS]
@@ -109,7 +110,7 @@ function levelOrThrow(value) {
   return value
 }
 
-export function createAccessService({ ledger, getMainRecords, syncAll, lookupTitles, targetExists }) {
+export function createAccessService({ ledger, getMainRecords, syncAll, lookupTitles, targetExists, getFabric }) {
   // The access snapshot is on the hot path for the composer menu. It must not
   // enumerate every session or launch the Claude session-index helper. Callers
   // inject a targeted lookup; the old full-list fallback keeps direct users of
@@ -148,6 +149,72 @@ export function createAccessService({ ledger, getMainRecords, syncAll, lookupTit
   async function settings() {
     return await ledger.getSettings()
   }
+
+  // LAN device fabric surface for the settings page (same user-only loopback
+  // guard as the rest of this file). Never returns private keys.
+  async function fabricService() {
+    if (typeof getFabric !== 'function') return null
+    try { return (await getFabric()) || null } catch { return null }
+  }
+
+  async function devicesPayload() {
+    const service = await fabricService()
+    if (!service) return { available: false, reason: '设备服务未启动（可能被 DSH_SESSION_MANAGER_DISABLE_FABRIC 禁用）。', this_device: null, devices: [], pairing: null }
+    return { available: true, this_device: service.publicIdentity(), devices: service.listDevices(), pairing: service.pairingInfo() }
+  }
+
+  async function changeDevices(body) {
+    if (!isPlainObject(body)) throw httpError(400, 'invalid-body', '请求体必须是 JSON 对象。')
+    const service = await fabricService()
+    if (!service) throw httpError(503, 'fabric-unavailable', '本机设备服务未启动（可能被禁用）。')
+    const op = body.op
+    if (op === 'generate_code') {
+      const created = service.createPairingCode()
+      return { ok: true, ...(await devicesPayload()), pairing: { code: created.code, expires_in_sec: created.expires_in_sec, expires_at: created.expires_at } }
+    }
+    if (op === 'pair') {
+      const code = typeof body.code === 'string' ? body.code.trim() : ''
+      if (!/^\d{6}$/.test(code)) throw httpError(400, 'invalid-code', '配对码是 6 位数字。')
+      const address = body.address === undefined || body.address === null ? '' : String(body.address).trim()
+      const out = await service.pairWithCode({ code, address: address || undefined })
+      if (!out || out.status !== 'completed') throw httpError(400, 'pair-failed', out?.reason || '配对失败。')
+      return { ok: true, message: out.message || '配对成功', ...(await devicesPayload()) }
+    }
+    if (op === 'unpair') {
+      const to = typeof body.to === 'string' ? body.to.trim() : ''
+      if (!to) throw httpError(400, 'invalid-device', '缺少要解除配对的设备。')
+      const out = await service.unpair(to)
+      if (!out || out.status !== 'completed') throw httpError(400, 'unpair-failed', out?.reason || '解除配对失败。')
+      return { ok: true, ...(await devicesPayload()) }
+    }
+    throw httpError(400, 'invalid-op', '未知操作。支持 generate_code、pair、unpair。')
+  }
+
+  async function handleDevices(req, res, host = req) {
+    const rejection = rejectionOf(host, req)
+    if (rejection !== undefined) return sendJson(res, rejection, { ok: false, error: { code: 'forbidden', message: '当前连接不能访问本地设备接口。' } })
+    const method = String(req.method || 'GET').toUpperCase()
+    if (method === 'GET') {
+      try { return sendJson(res, 200, { ok: true, ...(await devicesPayload()) }) }
+      catch (error) { return sendJson(res, 500, { ok: false, error: { code: 'internal-error', message: error?.message || String(error) } }) }
+    }
+    if (method !== 'POST') {
+      res.statusCode = 405
+      res.setHeader('allow', 'GET, POST')
+      res.setHeader('cache-control', 'no-store')
+      res.end()
+      return 405
+    }
+    const contentType = headerOf(req, 'content-type').split(';', 1)[0]?.trim().toLowerCase()
+    if (contentType !== 'application/json') return sendJson(res, 415, { ok: false, error: { code: 'unsupported-media-type', message: 'content-type 必须是 application/json。' } })
+    try { return sendJson(res, 200, await changeDevices(await readJsonBody(req))) }
+    catch (error) {
+      return sendJson(res, Number.isInteger(error?.status) ? error.status : 500, {
+        ok: false, error: { code: error?.code || 'internal-error', message: error?.message || String(error) },
+      })
+    }
+  }
+
 
   async function overview() {
     // The settings page only needs already-authorized sessions. Do not enumerate
@@ -328,7 +395,7 @@ export function createAccessService({ ledger, getMainRecords, syncAll, lookupTit
     }
   }
 
-  return { snapshot, overview, settings, change, changeSettings, handleAccess, handleOverview, handleSettings }
+  return { snapshot, overview, settings, change, changeSettings, devicesPayload, changeDevices, handleAccess, handleOverview, handleSettings, handleDevices }
 }
 
 /** Attach the routes on a context that may expose the optional webServer. */
@@ -338,6 +405,7 @@ export function attachAccessRoutes(ctx, deps) {
     { path: ACCESS_ROUTE_PATH, handle: (host, req, res) => service.handleAccess(req, res, host) },
     { path: OVERVIEW_ROUTE_PATH, handle: (host, req, res) => service.handleOverview(req, res, host) },
     { path: SETTINGS_ROUTE_PATH, handle: (host, req, res) => service.handleSettings(req, res, host) },
+    { path: DEVICES_ROUTE_PATH, handle: (host, req, res) => service.handleDevices(req, res, host) },
   ]
   function attach(host) {
     const server = host.webServer

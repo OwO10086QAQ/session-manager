@@ -9,6 +9,7 @@
       const ACCESS_PATH = "/session-manager/access";
       const OVERVIEW_PATH = "/session-manager/overview";
       const SETTINGS_PATH = "/session-manager/settings";
+      const DEVICES_PATH = "/session-manager/devices";
       const CHANGE_EVENT = "dsh-session-manager:access-changed";
       const PANE_KEY = "session-manager-access";
       const SECTION_ID = "dsh-session-manager";
@@ -96,6 +97,28 @@
         "settings.createdPermission.title": "\u65B0\u5EFA\u4F1A\u8BDD\u7684\u9ED8\u8BA4\u6743\u9650",
         "settings.createdPermission.description": "\u7BA1\u7406\u8005\u65B0\u5EFA\u4F1A\u8BDD\u65F6\u7684\u9ED8\u8BA4\u6267\u884C\u6743\u9650\uFF0C\u4E5F\u662F\u663E\u5F0F\u8BF7\u6C42\u7684\u4E0A\u9650\u3002",
         "settings.createdPermission.hint": "\u4EC5\u5F71\u54CD\u4E4B\u540E\u65B0\u5EFA\u7684\u4F1A\u8BDD\u3002",
+        "settings.devices.title": "\u8DE8\u8BBE\u5907\uFF08\u5C40\u57DF\u7F51\uFF09",
+        "settings.devices.description": "\u540C\u4E00\u5C40\u57DF\u7F51\u7684\u4E24\u53F0\u7535\u8111\u914D\u5BF9\u4E00\u6B21\u540E\uFF0C\u4F1A\u8BDD\u5C31\u80FD\u4E92\u76F8\u7BA1\u7406\u3001\u4E92\u76F8\u53D1\u4EFB\u52A1\u3002\u914D\u5BF9\u53EA\u9700\u505A\u4E00\u6B21\u3002",
+        "settings.devices.this": "\u672C\u673A",
+        "settings.devices.deviceId": "\u8BBE\u5907 ID",
+        "settings.devices.online": "\u5728\u7EBF",
+        "settings.devices.offline": "\u79BB\u7EBF",
+        "settings.devices.paired": "\u5DF2\u914D\u5BF9\u8BBE\u5907",
+        "settings.devices.none": "\u8FD8\u6CA1\u6709\u5DF2\u914D\u5BF9\u8BBE\u5907\u3002",
+        "settings.devices.generate": "\u751F\u6210\u914D\u5BF9\u7801",
+        "settings.devices.codeTitle": "\u628A\u4E0B\u9762\u7684\u914D\u5BF9\u7801\u586B\u5230\u53E6\u4E00\u53F0\u8BBE\u5907",
+        "settings.devices.codeHint": "5 \u5206\u949F\u5185\u6709\u6548\uFF0C\u7528\u4E00\u6B21\u5C31\u5931\u6548\u3002",
+        "settings.devices.codePlaceholder": "6 \u4F4D\u914D\u5BF9\u7801",
+        "settings.devices.addressPlaceholder": "\u53E6\u4E00\u53F0\u8BBE\u5907\u7684 IP:\u7AEF\u53E3\uFF08\u53EF\u9009\uFF09",
+        "settings.devices.addressHint": "\u81EA\u52A8\u53D1\u73B0\u4E0D\u5230\u5BF9\u65B9\u65F6\uFF0C\u586B\u5BF9\u65B9\u7684 IP:\u7AEF\u53E3\uFF08\u4F8B\u5982 192.168.1.20:45869\uFF09\u3002",
+        "settings.devices.pair": "\u914D\u5BF9",
+        "settings.devices.unpair": "\u89E3\u9664\u914D\u5BF9",
+        "settings.devices.pairedOk": "\u914D\u5BF9\u6210\u529F",
+        "settings.devices.unpairedOk": "\u5DF2\u89E3\u9664\u914D\u5BF9",
+        "settings.devices.unavailable": "\u8BBE\u5907\u670D\u52A1\u672A\u542F\u52A8\uFF08\u53EF\u80FD\u88AB\u7981\u7528\uFF09\u3002",
+        "settings.devices.loading": "\u6B63\u5728\u8BFB\u53D6\u8BBE\u5907\u2026",
+        "settings.devices.refresh": "\u5237\u65B0",
+        "settings.devices.enterCode": "\u8BF7\u8F93\u5165\u53E6\u4E00\u53F0\u8BBE\u5907\u4E0A\u663E\u793A\u7684 6 \u4F4D\u914D\u5BF9\u7801\u3002",
         "settings.createdPermission.full": "\u5B8C\u5168\u6743\u9650",
         "settings.createdPermission.full.desc": "DSH\uFF1A\u5B8C\u5168\u8BBF\u95EE\uFF0C\u65E0\u9700\u5BA1\u6279 \xB7 Claude Code\uFF1AbypassPermissions\uFF0C\u8DF3\u8FC7\u6743\u9650\u786E\u8BA4",
         "settings.createdPermission.workspace": "\u5DE5\u4F5C\u533A\u53EF\u5199",
@@ -182,6 +205,28 @@
         "settings.createdPermission.title": "Default permission for new sessions",
         "settings.createdPermission.description": "Default execution permission for sessions a manager creates, and the ceiling for explicit requests.",
         "settings.createdPermission.hint": "Applies only to sessions created afterwards.",
+        "settings.devices.title": "Cross-device (LAN)",
+        "settings.devices.description": "Pair two computers on the same LAN once, then their sessions can manage each other and send tasks across devices.",
+        "settings.devices.this": "This device",
+        "settings.devices.deviceId": "Device ID",
+        "settings.devices.online": "Online",
+        "settings.devices.offline": "Offline",
+        "settings.devices.paired": "Paired devices",
+        "settings.devices.none": "No paired devices yet.",
+        "settings.devices.generate": "Generate pairing code",
+        "settings.devices.codeTitle": "Enter this code on the other device",
+        "settings.devices.codeHint": "Valid for 5 minutes; single use.",
+        "settings.devices.codePlaceholder": "6-digit code",
+        "settings.devices.addressPlaceholder": "Other device IP:port (optional)",
+        "settings.devices.addressHint": "If auto-discovery fails, enter the other device IP:port (e.g. 192.168.1.20:45869).",
+        "settings.devices.pair": "Pair",
+        "settings.devices.unpair": "Unpair",
+        "settings.devices.pairedOk": "Paired",
+        "settings.devices.unpairedOk": "Unpaired",
+        "settings.devices.unavailable": "Device service is not running (maybe disabled).",
+        "settings.devices.loading": "Loading devices\u2026",
+        "settings.devices.refresh": "Refresh",
+        "settings.devices.enterCode": "Enter the 6-digit code shown on the other device.",
         "settings.createdPermission.full": "Full access",
         "settings.createdPermission.full.desc": "DSH: Danger full access, no approvals \xB7 Claude Code: bypassPermissions, skip permission prompts",
         "settings.createdPermission.workspace": "Workspace writable",
@@ -753,6 +798,13 @@
         const [feedback, setFeedback] = React.useState(null);
         const [settingBusy, setSettingBusy] = React.useState(false);
         const [settingFeedback, setSettingFeedback] = React.useState(null);
+        const [devices, setDevices] = React.useState(null);
+        const [devicesError, setDevicesError] = React.useState(null);
+        const [devicesBusy, setDevicesBusy] = React.useState(false);
+        const [devicesNotice, setDevicesNotice] = React.useState(null);
+        const [pairCode, setPairCode] = React.useState("");
+        const [pairAddress, setPairAddress] = React.useState("");
+        const [codeBox, setCodeBox] = React.useState(null);
         const sessions = overview.state.data ? overview.state.data.sessions.filter(function(session) {
           return session.effective_level !== "none";
         }) : [];
@@ -761,6 +813,81 @@
         const primary = "var(--dsw-alias-label-primary, inherit)";
         const border = "1px solid var(--dsw-alias-border-l1, rgba(128,128,128,0.28))";
         const brand = "var(--dsw-alias-brand-primary, #4c78ff)";
+        const inputStyle = { border, borderRadius: 6, background: "transparent", color: primary, font: "inherit", fontSize: 13, padding: "6px 8px", minWidth: 0, boxSizing: "border-box" };
+        const smallButton = { border, borderRadius: 6, background: "transparent", color: primary, font: "inherit", fontSize: 12, padding: "5px 9px", cursor: "pointer", whiteSpace: "nowrap" };
+        const primaryButton = { border: "1px solid " + brand, borderRadius: 6, background: "transparent", color: primary, font: "inherit", fontSize: 12, padding: "5px 10px", cursor: "pointer", whiteSpace: "nowrap" };
+        React.useEffect(function() {
+          let alive = true;
+          const load = function() {
+            requestJson("GET", DEVICES_PATH).then(function(payload) {
+              if (alive) {
+                setDevices(payload);
+                setDevicesError(null);
+              }
+            }).catch(function(error) {
+              if (alive) setDevicesError(errorMessage(error));
+            });
+          };
+          load();
+          const timer = setInterval(load, 5e3);
+          return function() {
+            alive = false;
+            clearInterval(timer);
+          };
+        }, []);
+        const generateCode = async function() {
+          if (devicesBusy) return;
+          setDevicesBusy(true);
+          setDevicesError(null);
+          setDevicesNotice(null);
+          try {
+            const payload = await requestJson("POST", DEVICES_PATH, { op: "generate_code" });
+            if (payload.pairing && payload.pairing.code) setCodeBox(payload.pairing);
+            setDevices(payload);
+          } catch (error) {
+            setDevicesError(t("actionFailed") + ": " + errorMessage(error));
+          } finally {
+            setDevicesBusy(false);
+          }
+        };
+        const pairDevice = async function() {
+          if (devicesBusy) return;
+          const code = String(pairCode || "").trim();
+          if (!/^\d{6}$/.test(code)) {
+            setDevicesError(t("settings.devices.enterCode"));
+            return;
+          }
+          setDevicesBusy(true);
+          setDevicesError(null);
+          setDevicesNotice(null);
+          setCodeBox(null);
+          try {
+            const payload = await requestJson("POST", DEVICES_PATH, { op: "pair", code, address: String(pairAddress || "").trim() || void 0 });
+            setDevices(payload);
+            setPairCode("");
+            setPairAddress("");
+            setDevicesNotice(t("settings.devices.pairedOk") + (payload.message ? "\uFF1A" + payload.message : ""));
+          } catch (error) {
+            setDevicesError(t("actionFailed") + ": " + errorMessage(error));
+          } finally {
+            setDevicesBusy(false);
+          }
+        };
+        const unpairDevice = async function(to) {
+          if (devicesBusy) return;
+          setDevicesBusy(true);
+          setDevicesError(null);
+          setDevicesNotice(null);
+          try {
+            const payload = await requestJson("POST", DEVICES_PATH, { op: "unpair", to });
+            setDevices(payload);
+            setDevicesNotice(t("settings.devices.unpairedOk"));
+          } catch (error) {
+            setDevicesError(t("actionFailed") + ": " + errorMessage(error));
+          } finally {
+            setDevicesBusy(false);
+          }
+        };
         const revoke = async function(target) {
           if (busy) return;
           setBusy(true);
@@ -866,6 +993,80 @@
             settingFeedback && settingFeedback.error ? h("div", { role: "alert", style: { fontSize: 12, color: "var(--dsw-alias-state-error-primary, #cc5555)" } }, settingFeedback.error) : null,
             settingFeedback && settingFeedback.notice ? h("div", { role: "status", "aria-live": "polite", style: { fontSize: 12, color: secondary } }, settingFeedback.notice) : null,
             h("p", { style: { margin: 0, fontSize: 11, lineHeight: "17px", color: secondary } }, t("settings.createdPermission.hint"))
+          ));
+          rootChildren.push(h(
+            "section",
+            { key: "devices", "aria-label": t("settings.devices.title"), style: { display: "flex", flexDirection: "column", gap: 8, padding: 12, border, borderRadius: 10 } },
+            h(
+              "div",
+              { style: { display: "flex", alignItems: "baseline", justifyContent: "space-between", gap: 8 } },
+              h("h3", { style: { margin: 0, fontSize: 14, fontWeight: 600, color: primary } }, t("settings.devices.title")),
+              h("button", { type: "button", style: smallButton, onClick: function() {
+                requestJson("GET", DEVICES_PATH).then(function(payload) {
+                  setDevices(payload);
+                  setDevicesError(null);
+                }).catch(function(error) {
+                  setDevicesError(errorMessage(error));
+                });
+              } }, t("settings.devices.refresh"))
+            ),
+            h("p", { style: { margin: 0, fontSize: 12, lineHeight: "18px", color: secondary } }, t("settings.devices.description")),
+            devicesError ? h("div", { role: "alert", style: { fontSize: 12, color: "var(--dsw-alias-state-error-primary, #cc5555)" } }, devicesError) : null,
+            !devices ? h("p", { style: { margin: 0, fontSize: 12, color: secondary } }, t("settings.devices.loading")) : devices.available === false ? h("p", { style: { margin: 0, fontSize: 12, color: secondary } }, t("settings.devices.unavailable")) : h(
+              "div",
+              { style: { display: "flex", flexDirection: "column", gap: 10 } },
+              h("div", { style: { fontSize: 12, lineHeight: "18px", color: secondary, overflowWrap: "anywhere" } }, t("settings.devices.this") + "\uFF1A" + (devices.this_device && devices.this_device.name || "\u2014") + " \xB7 " + t("settings.devices.deviceId") + " " + (devices.this_device && devices.this_device.deviceId || "\u2014")),
+              h(
+                "div",
+                { style: { display: "flex", flexWrap: "wrap", gap: 8, alignItems: "center" } },
+                h("button", { type: "button", disabled: devicesBusy, onClick: function() {
+                  void generateCode();
+                }, style: primaryButton }, t("settings.devices.generate")),
+                h("input", { type: "text", inputMode: "numeric", maxLength: 6, value: pairCode, placeholder: t("settings.devices.codePlaceholder"), "aria-label": t("settings.devices.codePlaceholder"), onChange: function(e) {
+                  setPairCode(e.target.value);
+                }, style: Object.assign({}, inputStyle, { width: 140 }) }),
+                h("button", { type: "button", disabled: devicesBusy, onClick: function() {
+                  void pairDevice();
+                }, style: primaryButton }, t("settings.devices.pair"))
+              ),
+              h("input", { type: "text", value: pairAddress, placeholder: t("settings.devices.addressPlaceholder"), "aria-label": t("settings.devices.addressPlaceholder"), onChange: function(e) {
+                setPairAddress(e.target.value);
+              }, style: Object.assign({}, inputStyle, { width: "100%" }) }),
+              h("p", { style: { margin: 0, fontSize: 11, lineHeight: "17px", color: secondary } }, t("settings.devices.addressHint")),
+              codeBox && devices.pairing ? h(
+                "div",
+                { style: { display: "flex", flexWrap: "wrap", alignItems: "center", gap: 12, padding: "10px 12px", border: "1px solid " + brand, borderRadius: 8 } },
+                h(
+                  "div",
+                  null,
+                  h("div", { style: { fontSize: 12, color: secondary } }, t("settings.devices.codeTitle")),
+                  h("div", { style: { fontFamily: "ui-monospace, Menlo, monospace", fontSize: 28, fontWeight: 700, letterSpacing: 6, color: primary, lineHeight: "36px" } }, codeBox.code)
+                ),
+                h("span", { style: { fontSize: 11, color: secondary, flex: "1 1 120px" } }, t("settings.devices.codeHint"))
+              ) : null,
+              h("div", { style: { fontSize: 12, fontWeight: 600, color: primary } }, t("settings.devices.paired") + "\uFF08" + (Array.isArray(devices.devices) ? devices.devices.length : 0) + "\uFF09"),
+              !devices.devices || !devices.devices.length ? h("p", { style: { margin: 0, fontSize: 12, color: secondary } }, t("settings.devices.none")) : h(
+                "div",
+                { style: { display: "flex", flexDirection: "column", gap: 6 } },
+                devices.devices.map(function(d) {
+                  return h(
+                    "div",
+                    { key: d.id, style: { display: "flex", alignItems: "center", gap: 10, padding: "8px 10px", border, borderRadius: 8 } },
+                    h("span", { "aria-hidden": true, style: { width: 8, height: 8, borderRadius: 999, background: d.online ? "#2f9d7a" : "var(--dsw-alias-label-secondary, #999)", flex: "0 0 8px" } }),
+                    h(
+                      "div",
+                      { style: { minWidth: 0, flex: "1 1 auto" } },
+                      h("div", { style: { fontSize: 13, fontWeight: 600, color: primary, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" } }, d.name || d.id),
+                      h("div", { style: { marginTop: 2, fontSize: 11, color: secondary, overflowWrap: "anywhere" } }, (d.online ? t("settings.devices.online") : t("settings.devices.offline")) + " \xB7 " + d.id + (d.address ? " \xB7 " + d.address : ""))
+                    ),
+                    h("button", { type: "button", disabled: devicesBusy, onClick: function() {
+                      void unpairDevice(d.id);
+                    }, style: smallButton }, t("settings.devices.unpair"))
+                  );
+                })
+              ),
+              devicesNotice ? h("div", { role: "status", "aria-live": "polite", style: { fontSize: 12, color: secondary } }, devicesNotice) : null
+            )
           ));
         }
         return h("div", { style: { display: "flex", flexDirection: "column", gap: 16, maxWidth: 760, color: primary } }, rootChildren);

@@ -3389,7 +3389,7 @@ export function apply(ctx) {
   }
 
   ctx.effect(() => ctx.tools.include(registry), 'session-manager: scoped session tools')
-  attachAccessRoutes(ctx, { ledger, getMainRecords, syncAll, lookupTitles: accessTitleHints, targetExists: accessTargetExists })
+  attachAccessRoutes(ctx, { ledger, getMainRecords, syncAll, lookupTitles: accessTitleHints, targetExists: accessTargetExists, getFabric: ensureFabric })
 
   function captureAgentDisposer(id) {
     let live

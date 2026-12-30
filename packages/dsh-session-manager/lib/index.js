@@ -1133,6 +1133,7 @@ async function createFabric({ env = process.env, handlers = {} } = {}) {
 var ACCESS_ROUTE_PATH = "/session-manager/access";
 var OVERVIEW_ROUTE_PATH = "/session-manager/overview";
 var SETTINGS_ROUTE_PATH = "/session-manager/settings";
+var DEVICES_ROUTE_PATH = "/session-manager/devices";
 var MAX_BODY_BYTES = 4096;
 var RANK = { none: 0, contact: 1, manage: 2 };
 var CHOICES = ["none", ...LEVELS];
@@ -1218,7 +1219,7 @@ function levelOrThrow(value) {
   if (!CHOICES.includes(value)) throw httpError(400, "invalid-level", "level \u53EA\u80FD\u662F none\u3001contact \u6216 manage\u3002");
   return value;
 }
-function createAccessService({ ledger, getMainRecords, syncAll, lookupTitles, targetExists }) {
+function createAccessService({ ledger, getMainRecords, syncAll, lookupTitles, targetExists, getFabric }) {
   async function titlesFor(ids) {
     const wanted = Array.from(new Set(ids.filter(Boolean)));
     if (wanted.length === 0) return /* @__PURE__ */ new Map();
@@ -1249,6 +1250,74 @@ function createAccessService({ ledger, getMainRecords, syncAll, lookupTitles, ta
   }
   async function settings() {
     return await ledger.getSettings();
+  }
+  async function fabricService() {
+    if (typeof getFabric !== "function") return null;
+    try {
+      return await getFabric() || null;
+    } catch {
+      return null;
+    }
+  }
+  async function devicesPayload() {
+    const service = await fabricService();
+    if (!service) return { available: false, reason: "\u8BBE\u5907\u670D\u52A1\u672A\u542F\u52A8\uFF08\u53EF\u80FD\u88AB DSH_SESSION_MANAGER_DISABLE_FABRIC \u7981\u7528\uFF09\u3002", this_device: null, devices: [], pairing: null };
+    return { available: true, this_device: service.publicIdentity(), devices: service.listDevices(), pairing: service.pairingInfo() };
+  }
+  async function changeDevices(body) {
+    if (!isPlainObject(body)) throw httpError(400, "invalid-body", "\u8BF7\u6C42\u4F53\u5FC5\u987B\u662F JSON \u5BF9\u8C61\u3002");
+    const service = await fabricService();
+    if (!service) throw httpError(503, "fabric-unavailable", "\u672C\u673A\u8BBE\u5907\u670D\u52A1\u672A\u542F\u52A8\uFF08\u53EF\u80FD\u88AB\u7981\u7528\uFF09\u3002");
+    const op = body.op;
+    if (op === "generate_code") {
+      const created = service.createPairingCode();
+      return { ok: true, ...await devicesPayload(), pairing: { code: created.code, expires_in_sec: created.expires_in_sec, expires_at: created.expires_at } };
+    }
+    if (op === "pair") {
+      const code = typeof body.code === "string" ? body.code.trim() : "";
+      if (!/^\d{6}$/.test(code)) throw httpError(400, "invalid-code", "\u914D\u5BF9\u7801\u662F 6 \u4F4D\u6570\u5B57\u3002");
+      const address = body.address === void 0 || body.address === null ? "" : String(body.address).trim();
+      const out = await service.pairWithCode({ code, address: address || void 0 });
+      if (!out || out.status !== "completed") throw httpError(400, "pair-failed", out?.reason || "\u914D\u5BF9\u5931\u8D25\u3002");
+      return { ok: true, message: out.message || "\u914D\u5BF9\u6210\u529F", ...await devicesPayload() };
+    }
+    if (op === "unpair") {
+      const to = typeof body.to === "string" ? body.to.trim() : "";
+      if (!to) throw httpError(400, "invalid-device", "\u7F3A\u5C11\u8981\u89E3\u9664\u914D\u5BF9\u7684\u8BBE\u5907\u3002");
+      const out = await service.unpair(to);
+      if (!out || out.status !== "completed") throw httpError(400, "unpair-failed", out?.reason || "\u89E3\u9664\u914D\u5BF9\u5931\u8D25\u3002");
+      return { ok: true, ...await devicesPayload() };
+    }
+    throw httpError(400, "invalid-op", "\u672A\u77E5\u64CD\u4F5C\u3002\u652F\u6301 generate_code\u3001pair\u3001unpair\u3002");
+  }
+  async function handleDevices(req, res, host = req) {
+    const rejection = rejectionOf(host, req);
+    if (rejection !== void 0) return sendJson2(res, rejection, { ok: false, error: { code: "forbidden", message: "\u5F53\u524D\u8FDE\u63A5\u4E0D\u80FD\u8BBF\u95EE\u672C\u5730\u8BBE\u5907\u63A5\u53E3\u3002" } });
+    const method = String(req.method || "GET").toUpperCase();
+    if (method === "GET") {
+      try {
+        return sendJson2(res, 200, { ok: true, ...await devicesPayload() });
+      } catch (error) {
+        return sendJson2(res, 500, { ok: false, error: { code: "internal-error", message: error?.message || String(error) } });
+      }
+    }
+    if (method !== "POST") {
+      res.statusCode = 405;
+      res.setHeader("allow", "GET, POST");
+      res.setHeader("cache-control", "no-store");
+      res.end();
+      return 405;
+    }
+    const contentType = headerOf(req, "content-type").split(";", 1)[0]?.trim().toLowerCase();
+    if (contentType !== "application/json") return sendJson2(res, 415, { ok: false, error: { code: "unsupported-media-type", message: "content-type \u5FC5\u987B\u662F application/json\u3002" } });
+    try {
+      return sendJson2(res, 200, await changeDevices(await readJsonBody(req)));
+    } catch (error) {
+      return sendJson2(res, Number.isInteger(error?.status) ? error.status : 500, {
+        ok: false,
+        error: { code: error?.code || "internal-error", message: error?.message || String(error) }
+      });
+    }
   }
   async function overview() {
     const [levels, grants, currentSettings] = await Promise.all([ledger.levels(), ledger.listGrants(), settings()]);
@@ -1448,14 +1517,15 @@ function createAccessService({ ledger, getMainRecords, syncAll, lookupTitles, ta
       });
     }
   }
-  return { snapshot, overview, settings, change, changeSettings, handleAccess, handleOverview, handleSettings };
+  return { snapshot, overview, settings, change, changeSettings, devicesPayload, changeDevices, handleAccess, handleOverview, handleSettings, handleDevices };
 }
 function attachAccessRoutes(ctx, deps) {
   const service = createAccessService(deps);
   const definitions = [
     { path: ACCESS_ROUTE_PATH, handle: (host, req, res) => service.handleAccess(req, res, host) },
     { path: OVERVIEW_ROUTE_PATH, handle: (host, req, res) => service.handleOverview(req, res, host) },
-    { path: SETTINGS_ROUTE_PATH, handle: (host, req, res) => service.handleSettings(req, res, host) }
+    { path: SETTINGS_ROUTE_PATH, handle: (host, req, res) => service.handleSettings(req, res, host) },
+    { path: DEVICES_ROUTE_PATH, handle: (host, req, res) => service.handleDevices(req, res, host) }
   ];
   function attach(host) {
     const server = host.webServer;
@@ -5434,7 +5504,7 @@ function apply(ctx) {
     }
   };
   ctx.effect(() => ctx.tools.include(registry), "session-manager: scoped session tools");
-  attachAccessRoutes(ctx, { ledger, getMainRecords, syncAll, lookupTitles: accessTitleHints, targetExists: accessTargetExists });
+  attachAccessRoutes(ctx, { ledger, getMainRecords, syncAll, lookupTitles: accessTitleHints, targetExists: accessTargetExists, getFabric: ensureFabric });
   function captureAgentDisposer(id) {
     let live;
     try {
