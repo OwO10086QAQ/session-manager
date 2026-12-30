@@ -276,14 +276,28 @@ export function apply(ctx) {
   async function setFabricPort(port) {
     if (process.env.DSH_SESSION_MANAGER_DISABLE_FABRIC) return fail('设备服务已被禁用，不能修改端口。')
     const previous = fabric
+    const previousPort = previous ? previous.publicIdentity().httpPort : null
+    const wanted = port === null || port === undefined ? null : port
+    if (previous && wanted !== null && wanted === previousPort) return { status: 'completed', port: wanted }
     if (previous) { try { await previous.stop() } catch {} }
     fabric = null
     fabricStarting = null
-    try { await setFabricConfig(process.env, { httpPort: port === null || port === undefined ? null : port }) }
+    try { await setFabricConfig(process.env, { httpPort: wanted }) }
     catch (error) { return fail('保存端口设置失败：' + errorText(error)) }
-    fabricStarting = startFabric(port === null || port === undefined ? undefined : port)
+    fabricStarting = startFabric(wanted === null ? undefined : wanted)
     const started = await fabricStarting
-    if (!started) return fail('设备服务启动失败（端口可能被其他程序占用）：' + (fabricError || '未知原因'))
+    if (!started) {
+      // Never leave the device service down after a failed port change: restore
+      // the previous port and restart it (the old listener was already stopped).
+      const reason = fabricError || '未知原因'
+      const restore = previousPort && previousPort > 0 ? previousPort : null
+      try {
+        await setFabricConfig(process.env, { httpPort: restore })
+        fabricStarting = startFabric(restore || undefined)
+        await fabricStarting
+      } catch {}
+      return fail('设备服务启动失败（端口可能被其他程序占用）：' + reason + (restore ? '；已恢复原端口 ' + restore : ''))
+    }
     return { status: 'completed', port: started.publicIdentity().httpPort }
   }
   const visible = new WeakMap()
@@ -3197,7 +3211,7 @@ export function apply(ctx) {
   // --- LAN device fabric actions (devices / pair / unpair) and remote dispatch ---
   async function manageDevices() {
     const service = await ensureFabric()
-    if (!service) return { status: 'unsupported', reason: '本机局域网设备服务没有启动（可能被禁用）。' }
+    if (!service) return { status: 'unsupported', reason: '本机局域网设备服务没有启动' + (fabricError ? '：' + fabricError : '（可能被禁用）。') }
     return { status: 'completed', this_device: service.publicIdentity(), devices: service.listDevices(), pairing: service.pairingInfo() }
   }
 
@@ -3434,7 +3448,7 @@ export function apply(ctx) {
   }
 
   ctx.effect(() => ctx.tools.include(registry), 'session-manager: scoped session tools')
-  attachAccessRoutes(ctx, { ledger, getMainRecords, syncAll, lookupTitles: accessTitleHints, targetExists: accessTargetExists, getFabric: ensureFabric, setFabricPort })
+  attachAccessRoutes(ctx, { ledger, getMainRecords, syncAll, lookupTitles: accessTitleHints, targetExists: accessTargetExists, getFabric: ensureFabric, setFabricPort, getFabricError: () => fabricError })
 
   function captureAgentDisposer(id) {
     let live

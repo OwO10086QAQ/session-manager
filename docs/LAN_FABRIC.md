@@ -146,7 +146,7 @@ session_task { device:'Windows 工作站', to:'dsh:会话ID或标题', message:'
 
 ## 8. 排错
 
-- 端口被占用：设置页「跨设备 → 端口」改成空闲端口（如 45879）点保存；或在环境里设 `DSH_SESSION_MANAGER_FABRIC_PORT=45879` 后重启 DSH。设置页保存的端口存在 `fabric/config.json`（`{"httpPort":45879}`），留空保存会删掉该项恢复 45869。
+- 端口被占用：设置页「跨设备 → 端口」改成空闲端口（如 45879）点保存；若新端口启动失败，会自动恢复原端口并提示；或在环境里设 `DSH_SESSION_MANAGER_FABRIC_PORT=45879` 后重启 DSH。设置页保存的端口存在 `fabric/config.json`（`{"httpPort":45879}`），留空保存会删掉该项恢复 45869。
 - `action=devices` 返回里 `this_device.httpPort` 为 0？→ 服务没启动/被禁用；看 DSH 日志里 `启动局域网设备服务失败`。
 - `pair` 说「没有找到使用这个配对码的设备」：确认两台在同一网段、对方刚生成的码未过期、防火墙放行 UDP 45870；或直接 `pair code=… address=<对方IP>:45869`。
 - `list device=…` 返回 `unreachable: 连不上设备…`：对方 DSH 没在运行、IP 变了、或防火墙未放行 TCP 45869；让对方重新打开 DSH 后等 30 秒广播，或 `unpair` 后重新 `pair`。
@@ -154,5 +154,5 @@ session_task { device:'Windows 工作站', to:'dsh:会话ID或标题', message:'
 
 ## 9. 测试与后续
 
-- 测试：`packages/core/test/fabric.test.js`（配对码、错误码拒绝、双向加密 RPC、未知方法、信任持久化、解除配对；**跨设备文件** 2MB 随机流、SHA-256 一致、重名改名、缺文件/无目标失败、端口 config 生效）、`packages/dsh-session-manager/test/plugin.test.js` 的「局域网跨设备」1 条（用假对端设备验证 DSH 的 pair/devices/list device/task device/反向 manage/switch 拒绝/微信不跨设备、session_task+files 投递到对端 inbox 并在消息中带远端路径）与「跨设备设置接口」1 条（fabric 禁用/启用、生成码、非法码、未知 op、非本机 401、set_port 非法/成功并立即生效）、`packages/claude-session-manager/tests/manager.test.ts` 的「跨设备」1 条（Claude 侧 device 经 relay.manage/relay.task 转发）。Node 92 / Claude 18。
+- 测试：`packages/core/test/fabric.test.js`（配对码、错误码拒绝、双向加密 RPC、未知方法、信任持久化、解除配对；**跨设备文件** 2MB 随机流、SHA-256 一致、重名改名、缺文件/无目标失败、端口 config 生效）、`packages/dsh-session-manager/test/plugin.test.js` 的「局域网跨设备」1 条（用假对端设备验证 DSH 的 pair/devices/list device/task device/反向 manage/switch 拒绝/微信不跨设备、session_task+files 投递到对端 inbox 并在消息中带远端路径）与「跨设备设置接口」1 条（fabric 禁用/启用、生成码、非法码、未知 op、非本机 401、set_port 非法/成功并立即生效）、`packages/claude-session-manager/tests/manager.test.ts` 的「跨设备」1 条（Claude 侧 device 经 relay.manage/relay.task 转发）。Node 93 / Claude 18。
 - 后续（阶段 2）：Claude helper 的 admin-daemon 启动同一 fabric 服务端（让仅装 Claude Code 的设备也能被配对/管理）；跨设备长任务回执（`accepted` 后由远端主动回执）；设备重命名；多设备信任列表 UI；可选 mDNS。

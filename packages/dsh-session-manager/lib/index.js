@@ -534,8 +534,9 @@ function safeFilename(value) {
   let name2 = basename(String(value || "").replace(/\\/g, "/")).replace(/[\u0000-\u001f]/g, "").trim();
   if (!name2 || name2 === "." || name2 === "..") name2 = "file";
   if (name2.length > 200) {
-    const ext = name2.slice(name2.lastIndexOf("."));
-    name2 = name2.slice(0, 200 - Math.min(20, ext.length)) + (ext.length <= 20 ? ext : "");
+    const dot = name2.lastIndexOf(".");
+    const ext = dot > 0 && name2.length - dot <= 21 ? name2.slice(dot) : "";
+    name2 = name2.slice(0, 200 - ext.length) + ext;
   }
   return name2;
 }
@@ -1648,7 +1649,7 @@ function levelOrThrow(value) {
   if (!CHOICES.includes(value)) throw httpError(400, "invalid-level", "level \u53EA\u80FD\u662F none\u3001contact \u6216 manage\u3002");
   return value;
 }
-function createAccessService({ ledger, getMainRecords, syncAll, lookupTitles, targetExists, getFabric, setFabricPort }) {
+function createAccessService({ ledger, getMainRecords, syncAll, lookupTitles, targetExists, getFabric, setFabricPort, getFabricError }) {
   async function titlesFor(ids) {
     const wanted = Array.from(new Set(ids.filter(Boolean)));
     if (wanted.length === 0) return /* @__PURE__ */ new Map();
@@ -1690,7 +1691,10 @@ function createAccessService({ ledger, getMainRecords, syncAll, lookupTitles, ta
   }
   async function devicesPayload() {
     const service = await fabricService();
-    if (!service) return { available: false, reason: "\u8BBE\u5907\u670D\u52A1\u672A\u542F\u52A8\uFF08\u53EF\u80FD\u88AB DSH_SESSION_MANAGER_DISABLE_FABRIC \u7981\u7528\uFF09\u3002", this_device: null, devices: [], pairing: null };
+    if (!service) {
+      const why = typeof getFabricError === "function" ? String(getFabricError() || "") : "";
+      return { available: false, reason: why ? "\u8BBE\u5907\u670D\u52A1\u672A\u542F\u52A8\uFF1A" + why : "\u8BBE\u5907\u670D\u52A1\u672A\u542F\u52A8\uFF08\u53EF\u80FD\u88AB DSH_SESSION_MANAGER_DISABLE_FABRIC \u7981\u7528\uFF09\u3002", this_device: null, devices: [], pairing: null };
+    }
     return { available: true, this_device: service.publicIdentity(), devices: service.listDevices(), pairing: service.pairingInfo() };
   }
   async function changeDevices(body) {
@@ -2575,6 +2579,9 @@ function apply(ctx) {
   async function setFabricPort(port) {
     if (process.env.DSH_SESSION_MANAGER_DISABLE_FABRIC) return fail("\u8BBE\u5907\u670D\u52A1\u5DF2\u88AB\u7981\u7528\uFF0C\u4E0D\u80FD\u4FEE\u6539\u7AEF\u53E3\u3002");
     const previous = fabric;
+    const previousPort = previous ? previous.publicIdentity().httpPort : null;
+    const wanted = port === null || port === void 0 ? null : port;
+    if (previous && wanted !== null && wanted === previousPort) return { status: "completed", port: wanted };
     if (previous) {
       try {
         await previous.stop();
@@ -2584,13 +2591,23 @@ function apply(ctx) {
     fabric = null;
     fabricStarting = null;
     try {
-      await setFabricConfig(process.env, { httpPort: port === null || port === void 0 ? null : port });
+      await setFabricConfig(process.env, { httpPort: wanted });
     } catch (error) {
       return fail("\u4FDD\u5B58\u7AEF\u53E3\u8BBE\u7F6E\u5931\u8D25\uFF1A" + errorText(error));
     }
-    fabricStarting = startFabric(port === null || port === void 0 ? void 0 : port);
+    fabricStarting = startFabric(wanted === null ? void 0 : wanted);
     const started = await fabricStarting;
-    if (!started) return fail("\u8BBE\u5907\u670D\u52A1\u542F\u52A8\u5931\u8D25\uFF08\u7AEF\u53E3\u53EF\u80FD\u88AB\u5176\u4ED6\u7A0B\u5E8F\u5360\u7528\uFF09\uFF1A" + (fabricError || "\u672A\u77E5\u539F\u56E0"));
+    if (!started) {
+      const reason = fabricError || "\u672A\u77E5\u539F\u56E0";
+      const restore = previousPort && previousPort > 0 ? previousPort : null;
+      try {
+        await setFabricConfig(process.env, { httpPort: restore });
+        fabricStarting = startFabric(restore || void 0);
+        await fabricStarting;
+      } catch {
+      }
+      return fail("\u8BBE\u5907\u670D\u52A1\u542F\u52A8\u5931\u8D25\uFF08\u7AEF\u53E3\u53EF\u80FD\u88AB\u5176\u4ED6\u7A0B\u5E8F\u5360\u7528\uFF09\uFF1A" + reason + (restore ? "\uFF1B\u5DF2\u6062\u590D\u539F\u7AEF\u53E3 " + restore : ""));
+    }
     return { status: "completed", port: started.publicIdentity().httpPort };
   }
   const visible = /* @__PURE__ */ new WeakMap();
@@ -5729,7 +5746,7 @@ function apply(ctx) {
   }
   async function manageDevices() {
     const service = await ensureFabric();
-    if (!service) return { status: "unsupported", reason: "\u672C\u673A\u5C40\u57DF\u7F51\u8BBE\u5907\u670D\u52A1\u6CA1\u6709\u542F\u52A8\uFF08\u53EF\u80FD\u88AB\u7981\u7528\uFF09\u3002" };
+    if (!service) return { status: "unsupported", reason: "\u672C\u673A\u5C40\u57DF\u7F51\u8BBE\u5907\u670D\u52A1\u6CA1\u6709\u542F\u52A8" + (fabricError ? "\uFF1A" + fabricError : "\uFF08\u53EF\u80FD\u88AB\u7981\u7528\uFF09\u3002") };
     return { status: "completed", this_device: service.publicIdentity(), devices: service.listDevices(), pairing: service.pairingInfo() };
   }
   async function managePair(args) {
@@ -6006,7 +6023,7 @@ function apply(ctx) {
     }
   };
   ctx.effect(() => ctx.tools.include(registry), "session-manager: scoped session tools");
-  attachAccessRoutes(ctx, { ledger, getMainRecords, syncAll, lookupTitles: accessTitleHints, targetExists: accessTargetExists, getFabric: ensureFabric, setFabricPort });
+  attachAccessRoutes(ctx, { ledger, getMainRecords, syncAll, lookupTitles: accessTitleHints, targetExists: accessTargetExists, getFabric: ensureFabric, setFabricPort, getFabricError: () => fabricError });
   function captureAgentDisposer(id) {
     let live;
     try {

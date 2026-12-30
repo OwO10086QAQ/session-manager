@@ -110,7 +110,7 @@ function levelOrThrow(value) {
   return value
 }
 
-export function createAccessService({ ledger, getMainRecords, syncAll, lookupTitles, targetExists, getFabric, setFabricPort }) {
+export function createAccessService({ ledger, getMainRecords, syncAll, lookupTitles, targetExists, getFabric, setFabricPort, getFabricError }) {
   // The access snapshot is on the hot path for the composer menu. It must not
   // enumerate every session or launch the Claude session-index helper. Callers
   // inject a targeted lookup; the old full-list fallback keeps direct users of
@@ -159,7 +159,10 @@ export function createAccessService({ ledger, getMainRecords, syncAll, lookupTit
 
   async function devicesPayload() {
     const service = await fabricService()
-    if (!service) return { available: false, reason: '设备服务未启动（可能被 DSH_SESSION_MANAGER_DISABLE_FABRIC 禁用）。', this_device: null, devices: [], pairing: null }
+    if (!service) {
+      const why = typeof getFabricError === 'function' ? String(getFabricError() || '') : ''
+      return { available: false, reason: why ? ('设备服务未启动：' + why) : '设备服务未启动（可能被 DSH_SESSION_MANAGER_DISABLE_FABRIC 禁用）。', this_device: null, devices: [], pairing: null }
+    }
     return { available: true, this_device: service.publicIdentity(), devices: service.listDevices(), pairing: service.pairingInfo() }
   }
 

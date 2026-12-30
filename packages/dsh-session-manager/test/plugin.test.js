@@ -819,6 +819,17 @@ test('跨设备设置接口：fabric 禁用时 available=false；启用后可生
   assert.equal(out.this_device.httpPort, freePort)
   out = await h.http('/session-manager/devices', { headers: { 'x-test-deny': '1' } })
   assert.equal(out.status, 401)
+  // 新端口被占用：报错并自动回滚到原端口，设备服务不能失联
+  const blocker = net.createServer()
+  const busyPort = await new Promise(resolve => blocker.listen(0, '0.0.0.0', () => resolve(blocker.address().port)))
+  try {
+    out = await h.http('/session-manager/devices', { method: 'POST', body: { op: 'set_port', port: busyPort } })
+    assert.equal(out.status, 400)
+    assert.equal(out.error.code, 'port-failed')
+    out = await h.http('/session-manager/devices')
+    assert.equal(out.status, 200)
+    assert.equal(out.this_device.httpPort, freePort, '端口修改失败后应恢复原端口')
+  } finally { await new Promise(resolve => blocker.close(resolve)) }
 })
 
 test('默认创建权限设置接口：默认全权，可改三档并持久化，非法值与其他字段被拒绝，overview 回显', async t => {

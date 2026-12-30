@@ -56,7 +56,7 @@ async function readFabricConfig(env) {
 function safeFilename(value) {
   let name = basename(String(value || '').replace(/\\/g, '/')).replace(/[\u0000-\u001f]/g, '').trim()
   if (!name || name === '.' || name === '..') name = 'file'
-  if (name.length > 200) { const ext = name.slice(name.lastIndexOf('.')) ; name = name.slice(0, 200 - Math.min(20, ext.length)) + (ext.length <= 20 ? ext : '') }
+  if (name.length > 200) { const dot = name.lastIndexOf('.'); const ext = dot > 0 && name.length - dot <= 21 ? name.slice(dot) : ''; name = name.slice(0, 200 - ext.length) + ext }
   return name
 }
 

@@ -387,3 +387,10 @@
 - **Claude 侧**：跨设备 `files` 原样经 `relay.task` 透传给 DSH（不再把「同机文件路径」文本拼进消息），由 DSH 流式投递。
 - **端口设置**：`fabric/config.json` `{httpPort}`（`setFabricConfig`）；DSH `setFabricPort` 停旧服务→保存→在新端口重启；access-api `/session-manager/devices` 新增 `op:set_port`（1024–65535 或 null 恢复默认）；设置页「跨设备」底部新增 端口（可选）输入 + 保存端口；`DSH_SESSION_MANAGER_FABRIC_PORT` 显式 env 优先。
 - **测试**：Node 92（fabric 文件/端口 1 条、DSH files 与 set_port 断言并入跨设备/设置接口测试）、Claude 18（files 透传断言）；构建成功。
+
+## 2026-12-30 晚：广播被隔离导致无法发现设备 + 自检修复
+
+- **根因**：Windows 设备（192.168.10.37）fabric HTTP/UDP 单播都正常，但收不到 255.255.255.255/子网广播（路由器/AP 隔离或主机防火墙丢弃广播）。旧发现只发广播 → 输入配对码永远“没有发现正在等待配对的设备”。
+- **修复**：`discover()` 增加对本机各网卡子网主机的 UDP 单播扫描（/24 最多 254 台；大网段只扫本机 /24，上限 300；700ms 重发一次，3 秒上限；收到首个 offer 后再等 450ms 提前结束）；同时发定向子网广播；`announce` 除广播外单播通知 trusted 设备（改端口后自动更新）。实测 Mac 扫描命中 Windows 557ms（配对码错误时提示“没有找到使用这个配对码的设备”）。
+- **自检修复**：① `setFabricPort` 新端口被占用时自动回滚到原端口并重启服务（不再让设备失联）；② `safeFilename` 超长无扩展名文件名截断重复尾字符；③ 设置接口的设备服务未启动原因透出 `fabricError`；④ 更新 README/DSH_COMPAT/LAN_FABRIC 测试计数（Node 93）。
+- **测试**：`localDiscoveryTargets` 单测、端口占用回滚断言并入跨设备设置接口测试；Node 93 / Claude 18 全过；构建成功。
