@@ -454,7 +454,10 @@ export class Ledger {
       const request = state.requests.find(entry => entry.id === id)
       if (!request) return { write: false, value: { changed: false, request: null } }
       if (ifStatusIn && !ifStatusIn.includes(request.status)) return { write: false, value: { changed: false, request } }
-      const allowed = ['status', 'anchorTurn', 'receiptSentAt', 'finishedAt', 'reason', 'expectReply', 'peerWatch']
+      // `reply` is the final answer for cross-device callers: they cannot
+      // receive the normal local receipt envelope, so the device handler
+      // waits on this record and returns the reply itself.
+      const allowed = ['status', 'anchorTurn', 'receiptSentAt', 'finishedAt', 'reason', 'expectReply', 'peerWatch', 'reply']
       let changed = false
       for (const key of allowed) {
         if (Object.prototype.hasOwnProperty.call(patch, key) && request[key] !== patch[key]) {

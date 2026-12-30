@@ -410,3 +410,13 @@
 - 反向任务：Windows 会话调用 `session_task device=dev-0c022ca437c2 to=Mac测试会话` → Mac 会话回复「反向OK」，Windows 回报 `status=completed reply=反向OK`。
 - 反向文件：Windows 会话用 Bash 建 `reverse-file-test.txt`（内容 reverse-file-OK-1230）→ `session_task files=[…] device=Mac` → Mac 测试会话读回 `reverse-file-OK-1230`；本机检查 `/tmp/sm-mac-reverse-ws/session-manager-inbox/reverse-file-test.txt` 存在（23 字节，Windows echo 带 UTF-8 BOM）。
 - 清理：两端测试会话已删除（Windows list 恢复 7 个会话；删除时 revoked_grants=1），Mac 临时目录删除。
+
+## 2026-12-30 深夜：Claude Code 跨设备验证与修复
+
+- 目标：验证 Windows DSH 与 Mac Claude Code 双向跨设备（列表/恢复/发任务/回复）。
+- 修复（85c3e92）：Windows 上 DSH 调用 `helper/rpc.js` 的源码 daemon 缺 `@anthropic-ai/claude-agent-sdk`，改为优先 `helper-dist`；Windows 上 AF_UNIX 文件 socket 监听 `EACCES`，admin-daemon 与 rpc 改用命名管道 `\\.\pipe\dsh-sm-claude-admin-<hash>`；允许已配对设备目标 `create/manage runtime=claude`。
+- 修复（本次）：Mac 的 `claude-admin.sock` 监听进程是 12/29 启动的旧 daemon（无 `--plugin-dir` 新参数），导致新 Claude 会话加载旧 hooks、结算不写 reply；重启 daemon 后新建会话加载 repo 新版插件。另 `ledger.updateRequest` 字段白名单缺 `reply`，写入被静默丢弃，已加入白名单并补断言。
+- 实测（Mac 侧）：新建 `claude:1378bd91-5c7e-48ba-b665-2a91786d94ad` → `session_task` → 账本 `status=completed, reply=Claude账本回复OK`（transcript 一致）。
+- 实测（跨设备）：Windows DSH 临时会话 `dsh:session-c379efd0-4035-4210-9951-36992895e50a`（access=manage）调用 `session_task device=Mac to=claude:1378…` → `status=completed reply=Claude跨设备最终OK`。
+- 待验证：Windows 更新到最新提交后，Windows 自身 Claude 会话的 list/create/task（4 个 transcript）。
+- 测试：Node 94 / Claude 18 / build 通过。
