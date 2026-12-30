@@ -2029,7 +2029,7 @@ export function apply(ctx) {
     const meta = { session_id: created.session.id, requested, actual, init: created.init || null, ...(created.desktop ? { desktop: created.desktop, desktop_visible: Boolean(created.desktop.registered) } : {}) }
     if (access !== 'none') {
       try {
-        await ledger.grantBySession({ from: auth.actorKey, to: created.session.id, level: access, sourceSession: auth.actorKey })
+        await grantFromAuth(auth, created.session.id, access)
         actual.access = access
         await syncAll()
       } catch (error) {
@@ -2181,7 +2181,7 @@ export function apply(ctx) {
 
     if (access !== 'none') {
       try {
-        await ledger.grantBySession({ from: auth.actorKey, to: targetId, level: access, sourceSession: auth.actorKey })
+        await grantFromAuth(auth, targetId, access)
         actual.access = access
       } catch (error) {
         return { status: 'failed', reason: 'DSH 会话已创建，但授予访问档位失败：' + errorText(error), session_id: targetId, requested, actual }
@@ -2483,6 +2483,22 @@ export function apply(ctx) {
     return { status: 'completed', deleted: true, to: target.id, runtime: 'dsh', detached_workspaces: detached, revoked_grants: revoked, ...storage }
   }
 
+  // A paired LAN device acts with device-level manage trust. Its grants are
+  // rooted like user grants but tagged with its device id (ledger.grantByDevice).
+  function deviceIdOfAuth(auth) {
+    if (!auth?.remote?.deviceTrusted) return ''
+    return String(auth.remote.device?.id || String(auth.actorKey || '').split(':')[1] || '')
+  }
+  async function grantFromAuth(auth, to, level) {
+    const deviceId = deviceIdOfAuth(auth)
+    if (deviceId) return await ledger.grantByDevice({ deviceId, to, level, sourceSession: auth.actorKey })
+    return await ledger.grantBySession({ from: auth.actorKey, to, level, sourceSession: auth.actorKey })
+  }
+  async function revokeFromAuth(auth, to) {
+    const deviceId = deviceIdOfAuth(auth)
+    if (deviceId) return await ledger.revokeByDevice({ deviceId, to })
+    return await ledger.revokeBySession({ from: auth.actorKey, to })
+  }
   async function manageGrant(args, auth) {
     if (typeof args.to !== 'string' || !args.to.trim()) return fail('缺少 to。')
     if (args.level !== 'contact' && args.level !== 'manage') return fail('level 必须是 contact 或 manage。')
@@ -2491,7 +2507,7 @@ export function apply(ctx) {
     const target = resolved.record
     if (target.id === auth.actorKey) return fail('不能给自己授予或改变自己的授权。')
     try {
-      const result = await ledger.grantBySession({ from: auth.actorKey, to: target.id, level: args.level, sourceSession: auth.actorKey })
+      const result = await grantFromAuth(auth, target.id, args.level)
       const grants = await ledger.listGrants({ target: target.id })
       const grant = grants.find(entry => entry.id === result.grant.id) || null
       await syncAll()
@@ -2509,7 +2525,7 @@ export function apply(ctx) {
     if (!resolved.ok) return resolved.out
     const target = resolved.record
     try {
-      const result = await ledger.revokeBySession({ from: auth.actorKey, to: target.id })
+      const result = await revokeFromAuth(auth, target.id)
       await syncAll()
       return { status: 'completed', target: target.id, revoked: result.revoked, note: '只撤回你自己发给该目标的授权；依赖它的转授也随来源失效。用户授权不受影响。' }
     } catch (error) {
@@ -3306,7 +3322,6 @@ export function apply(ctx) {
     if (args.workspace !== undefined && typeof args.workspace !== 'string') return fail('workspace 必须是工作区名或路径字符串。')
     if (args.device !== undefined) {
       if (typeof args.device !== 'string' || !args.device.trim()) return fail('device 必须是另一台设备的名字或设备 ID。')
-      if (auth.linked) return fail('微信连接只管理本机会话，不跨设备。')
       if (['switch', 'delete_self', 'send_file'].includes(action)) return fail('微信连接与文件发送只在本机，不能跨设备执行 ' + action + '。')
       if (auth.remote?.deviceTrusted) return fail('不支持链式跨设备转发。')
       const service = await ensureFabric()

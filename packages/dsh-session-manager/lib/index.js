@@ -76,7 +76,7 @@ function presentGrant(grant, levels) {
     id: grant.id,
     target: grant.target,
     level: grant.level,
-    source: grant.granter?.kind === "user" ? { kind: "user" } : { kind: "session", sessionId: grant.granter.sessionId },
+    source: grant.granter?.kind === "user" ? grant.granter.deviceId ? { kind: "user", deviceId: grant.granter.deviceId } : { kind: "user" } : { kind: "session", sessionId: grant.granter.sessionId },
     source_session: grant.sourceSession,
     createdAt: grant.createdAt,
     valid,
@@ -229,6 +229,45 @@ var Ledger = class {
       };
       state.grants.push(grant);
       return { value: { changed: true, grant } };
+    });
+  }
+  /**
+   * A paired LAN device is trusted at device level (pairing = mutual trust),
+   * so its grant is rooted like a user grant (same effective authority and
+   * user-overridable), but tagged with the device id so only that device can
+   * revoke what it granted. It never depends on a local session's level.
+   */
+  async grantByDevice({ deviceId, to, level, sourceSession }) {
+    if (!LEVELS.includes(level)) throw ledgerError("BAD_LEVEL", "level must be contact or manage");
+    if (typeof deviceId !== "string" || !deviceId) throw ledgerError("BAD_DEVICE", "deviceId is required");
+    return this.#mutate((state) => {
+      const now = this.now();
+      const active = state.grants.find((g) => g.target === to && g.granter?.kind === "user" && g.granter?.deviceId === deviceId && !g.revokedAt);
+      if (active?.level === level) return { write: false, value: { changed: false, grant: active } };
+      if (active) {
+        active.revokedAt = now;
+        active.revokeReason = "superseded";
+      }
+      const grant = { id: "g-" + randomUUID(), target: to, level, granter: { kind: "user", deviceId }, sourceSession: sourceSession ?? void 0, createdAt: now, revokedAt: null };
+      state.grants.push(grant);
+      return { value: { changed: true, grant } };
+    });
+  }
+  async revokeByDevice({ deviceId, to }) {
+    if (typeof deviceId !== "string" || !deviceId) throw ledgerError("BAD_DEVICE", "deviceId is required");
+    return this.#mutate((state) => {
+      const now = this.now();
+      let revoked = 0;
+      for (const grant of state.grants) {
+        if (grant.revokedAt) continue;
+        if (grant.target !== to) continue;
+        if (grant.granter?.kind !== "user" || grant.granter?.deviceId !== deviceId) continue;
+        grant.revokedAt = now;
+        grant.revokeReason = "revoked-by-device";
+        revoked += 1;
+      }
+      if (revoked === 0) throw ledgerError("NO_GRANT", "no active grant from this device matched");
+      return { value: { revoked } };
     });
   }
   async revokeBySession({ from, to }) {
@@ -4417,7 +4456,7 @@ function apply(ctx) {
     const meta = { session_id: created.session.id, requested, actual, init: created.init || null, ...created.desktop ? { desktop: created.desktop, desktop_visible: Boolean(created.desktop.registered) } : {} };
     if (access !== "none") {
       try {
-        await ledger.grantBySession({ from: auth.actorKey, to: created.session.id, level: access, sourceSession: auth.actorKey });
+        await grantFromAuth(auth, created.session.id, access);
         actual.access = access;
         await syncAll();
       } catch (error) {
@@ -4583,7 +4622,7 @@ function apply(ctx) {
     }
     if (access !== "none") {
       try {
-        await ledger.grantBySession({ from: auth.actorKey, to: targetId, level: access, sourceSession: auth.actorKey });
+        await grantFromAuth(auth, targetId, access);
         actual.access = access;
       } catch (error) {
         return { status: "failed", reason: "DSH \u4F1A\u8BDD\u5DF2\u521B\u5EFA\uFF0C\u4F46\u6388\u4E88\u8BBF\u95EE\u6863\u4F4D\u5931\u8D25\uFF1A" + errorText(error), session_id: targetId, requested, actual };
@@ -4958,6 +4997,20 @@ function apply(ctx) {
     await syncAll();
     return { status: "completed", deleted: true, to: target.id, runtime: "dsh", detached_workspaces: detached, revoked_grants: revoked, ...storage };
   }
+  function deviceIdOfAuth(auth) {
+    if (!auth?.remote?.deviceTrusted) return "";
+    return String(auth.remote.device?.id || String(auth.actorKey || "").split(":")[1] || "");
+  }
+  async function grantFromAuth(auth, to, level) {
+    const deviceId = deviceIdOfAuth(auth);
+    if (deviceId) return await ledger.grantByDevice({ deviceId, to, level, sourceSession: auth.actorKey });
+    return await ledger.grantBySession({ from: auth.actorKey, to, level, sourceSession: auth.actorKey });
+  }
+  async function revokeFromAuth(auth, to) {
+    const deviceId = deviceIdOfAuth(auth);
+    if (deviceId) return await ledger.revokeByDevice({ deviceId, to });
+    return await ledger.revokeBySession({ from: auth.actorKey, to });
+  }
   async function manageGrant(args, auth) {
     if (typeof args.to !== "string" || !args.to.trim()) return fail("\u7F3A\u5C11 to\u3002");
     if (args.level !== "contact" && args.level !== "manage") return fail("level \u5FC5\u987B\u662F contact \u6216 manage\u3002");
@@ -4966,7 +5019,7 @@ function apply(ctx) {
     const target = resolved.record;
     if (target.id === auth.actorKey) return fail("\u4E0D\u80FD\u7ED9\u81EA\u5DF1\u6388\u4E88\u6216\u6539\u53D8\u81EA\u5DF1\u7684\u6388\u6743\u3002");
     try {
-      const result = await ledger.grantBySession({ from: auth.actorKey, to: target.id, level: args.level, sourceSession: auth.actorKey });
+      const result = await grantFromAuth(auth, target.id, args.level);
       const grants = await ledger.listGrants({ target: target.id });
       const grant = grants.find((entry) => entry.id === result.grant.id) || null;
       await syncAll();
@@ -4983,7 +5036,7 @@ function apply(ctx) {
     if (!resolved.ok) return resolved.out;
     const target = resolved.record;
     try {
-      const result = await ledger.revokeBySession({ from: auth.actorKey, to: target.id });
+      const result = await revokeFromAuth(auth, target.id);
       await syncAll();
       return { status: "completed", target: target.id, revoked: result.revoked, note: "\u53EA\u64A4\u56DE\u4F60\u81EA\u5DF1\u53D1\u7ED9\u8BE5\u76EE\u6807\u7684\u6388\u6743\uFF1B\u4F9D\u8D56\u5B83\u7684\u8F6C\u6388\u4E5F\u968F\u6765\u6E90\u5931\u6548\u3002\u7528\u6237\u6388\u6743\u4E0D\u53D7\u5F71\u54CD\u3002" };
     } catch (error) {
@@ -5845,7 +5898,6 @@ function apply(ctx) {
     if (args.workspace !== void 0 && typeof args.workspace !== "string") return fail("workspace \u5FC5\u987B\u662F\u5DE5\u4F5C\u533A\u540D\u6216\u8DEF\u5F84\u5B57\u7B26\u4E32\u3002");
     if (args.device !== void 0) {
       if (typeof args.device !== "string" || !args.device.trim()) return fail("device \u5FC5\u987B\u662F\u53E6\u4E00\u53F0\u8BBE\u5907\u7684\u540D\u5B57\u6216\u8BBE\u5907 ID\u3002");
-      if (auth.linked) return fail("\u5FAE\u4FE1\u8FDE\u63A5\u53EA\u7BA1\u7406\u672C\u673A\u4F1A\u8BDD\uFF0C\u4E0D\u8DE8\u8BBE\u5907\u3002");
       if (["switch", "delete_self", "send_file"].includes(action)) return fail("\u5FAE\u4FE1\u8FDE\u63A5\u4E0E\u6587\u4EF6\u53D1\u9001\u53EA\u5728\u672C\u673A\uFF0C\u4E0D\u80FD\u8DE8\u8BBE\u5907\u6267\u884C " + action + "\u3002");
       if (auth.remote?.deviceTrusted) return fail("\u4E0D\u652F\u6301\u94FE\u5F0F\u8DE8\u8BBE\u5907\u8F6C\u53D1\u3002");
       const service = await ensureFabric();

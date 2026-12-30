@@ -72,7 +72,7 @@
   - `ping`：返回 `{ ok: true, time }`。
   - `manage`：`params = { args: {...session_manage 参数（不含 device）}, sessionId, title }`；对端用本地 `manageHandler` 执行，返回其原样结果（`sessions`、`status`、`reason` 等）。
   - `task`：`params = { args: {...session_task 参数（不含 device）}, sessionId, title }`；对端用本地 `taskHandler` 执行，返回结果（`completed`+`reply` / `delivered` / `accepted` / `unreachable` 等）。
-- **身份与授权**：请求里的来源会话在远端记为 `device:<对端设备ID>:<sessionId>`（`title` 来自 `title` 字段，缺省用设备名）。配对即建立**设备级互信**，远端按本地「管理」授权执行（`auth = { actorKey: 'device:…', level:'manage', deviceTrusted:true }`）；可执行的动作与本地一致，但 `switch`、`delete_self`、`send_file`、`pair`、`unpair` 被拒绝。远端 `session_task` 在本地账本里会创建一条 `from` 为 `device:…` 的请求记录。
+- **身份与授权**：请求里的来源会话在远端记为 `device:<对端设备ID>:<sessionId>`（`title` 来自 `title` 字段，缺省用设备名）。配对即建立**设备级互信**，远端按本地「管理」授权执行（`auth = { actorKey: 'device:…', level:'manage', deviceTrusted:true }`）；可执行的动作与本地一致，但 `switch`、`delete_self`、`send_file`、`pair`、`unpair` 被拒绝。设备也可给它管理的会话授予 contact/manage（`ledger.grantByDevice`：记为用户根授权并带 `deviceId`，立即生效；该设备可 `revoke` 自己授予的，用户可在设置页覆盖/撤销）。远端 `session_task` 在本地账本里会创建一条 `from` 为 `device:…` 的请求记录。
 - **超时**：普通管理调用 15 秒级；`task` 允许 150 秒。远端任务超时（对端本地 `expect_reply=true` 的等待超时）返回 `accepted`；此时不会自动跨设备回执，**不要重发**，先查对端 `status`/`list`。
 
 ## 5. 工具用法
@@ -132,7 +132,7 @@ session_task { device:'Windows 工作站', to:'dsh:会话ID或标题', message:'
 
 - 微信 link 的 `target`、`recent`、`history` 永远只存本机会话；`/list`、`/switch`、`/back`、`/delete` 只在本机解析。
 - `deliverWechatInbound` 只投递本机目标，不读 `device`；远端设备不会收到微信消息。
-- 微信目标（随行权）调用 `session_manage` / `session_task` 带 `device` 会被拒绝：「微信连接只管理本机会话，不跨设备。」
+- 微信目标（随行权）**可以**调用 `session_manage` / `session_task` 带 `device` 访问已配对设备（例如在微信里让会话把任务发到 Windows 或列出远端会话）；被禁的只是微信连接本身不跨设备：`switch`/`delete_self`/`send_file` 带 `device` 会被拒绝，微信 link 的 target/recent/history 永不指向远端会话，微信消息只会投递到本机目标。
 - 若将来真要微信跨设备，可放开 `switch`/`send_file` 的 device 分支并给 link 增加 `device` 字段；目前明确不做（延迟与责任边界都在本机）。
 
 ## 7. 配置项
@@ -154,5 +154,5 @@ session_task { device:'Windows 工作站', to:'dsh:会话ID或标题', message:'
 
 ## 9. 测试与后续
 
-- 测试：`packages/core/test/fabric.test.js`（配对码、错误码拒绝、双向加密 RPC、未知方法、信任持久化、解除配对；**跨设备文件** 2MB 随机流、SHA-256 一致、重名改名、缺文件/无目标失败、端口 config 生效）、`packages/dsh-session-manager/test/plugin.test.js` 的「局域网跨设备」1 条（用假对端设备验证 DSH 的 pair/devices/list device/task device/反向 manage/switch 拒绝/微信不跨设备、session_task+files 投递到对端 inbox 并在消息中带远端路径）与「跨设备设置接口」1 条（fabric 禁用/启用、生成码、非法码、未知 op、非本机 401、set_port 非法/成功并立即生效）、`packages/claude-session-manager/tests/manager.test.ts` 的「跨设备」1 条（Claude 侧 device 经 relay.manage/relay.task 转发）。Node 93 / Claude 18。
+- 测试：`packages/core/test/fabric.test.js`（配对码、错误码拒绝、双向加密 RPC、未知方法、信任持久化、解除配对；**跨设备文件** 2MB 随机流、SHA-256 一致、重名改名、缺文件/无目标失败、端口 config 生效）、`packages/dsh-session-manager/test/plugin.test.js` 的「局域网跨设备」1 条（用假对端设备验证 DSH 的 pair/devices/list device/task device/反向 manage/switch 拒绝/微信不跨设备、session_task+files 投递到对端 inbox 并在消息中带远端路径）与「跨设备设置接口」1 条（fabric 禁用/启用、生成码、非法码、未知 op、非本机 401、set_port 非法/成功并立即生效）、`packages/claude-session-manager/tests/manager.test.ts` 的「跨设备」1 条（Claude 侧 device 经 relay.manage/relay.task 转发）。Node 94 / Claude 18。
 - 后续（阶段 2）：Claude helper 的 admin-daemon 启动同一 fabric 服务端（让仅装 Claude Code 的设备也能被配对/管理）；跨设备长任务回执（`accepted` 后由远端主动回执）；设备重命名；多设备信任列表 UI；可选 mDNS。

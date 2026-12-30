@@ -931,7 +931,6 @@ function register(on) {
       }
     }
     if (e.device !== void 0) {
-      if (linkedToWechat) return fail("\u5FAE\u4FE1\u8FDE\u63A5\u53EA\u7BA1\u7406\u672C\u673A\u4F1A\u8BDD\uFF0C\u4E0D\u8DE8\u8BBE\u5907\u3002");
       if (["switch", "delete_self", "send_file"].includes(action)) return fail("\u5FAE\u4FE1\u8FDE\u63A5\u4E0E\u6587\u4EF6\u53D1\u9001\u53EA\u5728\u672C\u673A\uFF0C\u4E0D\u80FD\u8DE8\u8BBE\u5907\u6267\u884C " + action + "\u3002");
       return await manageOnDsh(e, auth);
     }

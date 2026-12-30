@@ -835,7 +835,6 @@ export function register(on) {
     // Cross-device management: hand it to the local DSH host, whose device
     // fabric routes to the paired device (WeChat-bound actions stay local).
     if (e.device !== undefined) {
-      if (linkedToWechat) return fail('微信连接只管理本机会话，不跨设备。')
       if (['switch', 'delete_self', 'send_file'].includes(action)) return fail('微信连接与文件发送只在本机，不能跨设备执行 ' + action + '。')
       return await manageOnDsh(e, auth)
     }

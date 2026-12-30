@@ -36534,7 +36534,7 @@ function presentGrant(grant, levels) {
     id: grant.id,
     target: grant.target,
     level: grant.level,
-    source: grant.granter?.kind === "user" ? { kind: "user" } : { kind: "session", sessionId: grant.granter.sessionId },
+    source: grant.granter?.kind === "user" ? grant.granter.deviceId ? { kind: "user", deviceId: grant.granter.deviceId } : { kind: "user" } : { kind: "session", sessionId: grant.granter.sessionId },
     source_session: grant.sourceSession,
     createdAt: grant.createdAt,
     valid,
@@ -36687,6 +36687,45 @@ var Ledger = class {
       };
       state.grants.push(grant);
       return { value: { changed: true, grant } };
+    });
+  }
+  /**
+   * A paired LAN device is trusted at device level (pairing = mutual trust),
+   * so its grant is rooted like a user grant (same effective authority and
+   * user-overridable), but tagged with the device id so only that device can
+   * revoke what it granted. It never depends on a local session's level.
+   */
+  async grantByDevice({ deviceId, to: to2, level, sourceSession }) {
+    if (!LEVELS.includes(level)) throw ledgerError("BAD_LEVEL", "level must be contact or manage");
+    if (typeof deviceId !== "string" || !deviceId) throw ledgerError("BAD_DEVICE", "deviceId is required");
+    return this.#mutate((state) => {
+      const now = this.now();
+      const active = state.grants.find((g) => g.target === to2 && g.granter?.kind === "user" && g.granter?.deviceId === deviceId && !g.revokedAt);
+      if (active?.level === level) return { write: false, value: { changed: false, grant: active } };
+      if (active) {
+        active.revokedAt = now;
+        active.revokeReason = "superseded";
+      }
+      const grant = { id: "g-" + randomUUID(), target: to2, level, granter: { kind: "user", deviceId }, sourceSession: sourceSession ?? void 0, createdAt: now, revokedAt: null };
+      state.grants.push(grant);
+      return { value: { changed: true, grant } };
+    });
+  }
+  async revokeByDevice({ deviceId, to: to2 }) {
+    if (typeof deviceId !== "string" || !deviceId) throw ledgerError("BAD_DEVICE", "deviceId is required");
+    return this.#mutate((state) => {
+      const now = this.now();
+      let revoked = 0;
+      for (const grant of state.grants) {
+        if (grant.revokedAt) continue;
+        if (grant.target !== to2) continue;
+        if (grant.granter?.kind !== "user" || grant.granter?.deviceId !== deviceId) continue;
+        grant.revokedAt = now;
+        grant.revokeReason = "revoked-by-device";
+        revoked += 1;
+      }
+      if (revoked === 0) throw ledgerError("NO_GRANT", "no active grant from this device matched");
+      return { value: { revoked } };
     });
   }
   async revokeBySession({ from, to: to2 }) {

@@ -394,3 +394,11 @@
 - **修复**：`discover()` 增加对本机各网卡子网主机的 UDP 单播扫描（/24 最多 254 台；大网段只扫本机 /24，上限 300；700ms 重发一次，3 秒上限；收到首个 offer 后再等 450ms 提前结束）；同时发定向子网广播；`announce` 除广播外单播通知 trusted 设备（改端口后自动更新）。实测 Mac 扫描命中 Windows 557ms（配对码错误时提示“没有找到使用这个配对码的设备”）。
 - **自检修复**：① `setFabricPort` 新端口被占用时自动回滚到原端口并重启服务（不再让设备失联）；② `safeFilename` 超长无扩展名文件名截断重复尾字符；③ 设置接口的设备服务未启动原因透出 `fabricError`；④ 更新 README/DSH_COMPAT/LAN_FABRIC 测试计数（Node 93）。
 - **测试**：`localDiscoveryTargets` 单测、端口占用回滚断言并入跨设备设置接口测试；Node 93 / Claude 18 全过；构建成功。
+
+## 2026-12-30 晚：真实双机（Mac ↔ Windows OuO）E2E 测试与修复
+
+- 环境：Mac（dev-0c022ca437c2, 192.168.10.32）↔ Windows OuO（dev-7658559558f4, 192.168.10.37）已配对；Windows 上 DSH 跑 7 个会话。
+- 通过项：`devices`（online/端口）；跨设备 `list`（7 会话）、`create`（在 `E:\桌面\测试专用` 建测试会话）、`session_task`（回复「收到」）、跨设备 `files`（文本内容一致、10MB 235ms≈42.6MB/s、100MB 1629ms≈61.4MB/s，SHA-256 一致）、`rename`、`archive`/`unarchive`、`status`、`search`、`list_workspaces`、`delete`（含 session 存储清理）。stop 对空闲会话返回 stopped:false（预期：只停在跑的轮次），resume 对已有活进程拒绝重复恢复（预期）。
+- **修复 1**：微信目标（随行权）会话调用 `session_manage list device=…` 被误拒（之前把“微信不跨设备”套到了会话级）。改为仅禁止 `switch`/`delete_self`/`send_file` 跨设备；微信连接指针仍永不指向远端，微信目标会话可正常用 `device` 调远端列表/发任务。DSH 与 Claude 两侧同步修改、测试/文档更新。
+- **修复 2**：跨设备 `grant` / `create access=…` 失败（`only an effective manage session can grant`，账本只认本地会话档位）。新增 `ledger.grantByDevice` / `revokeByDevice`（granter 记为 `{kind:'user', deviceId}`，effectiveLevels 天然生效；`presentGrant` 的 source 带 deviceId）；DSH `manageCreate`/`manageCreateClaude`/`manageGrant`/`manageRevoke` 按 `auth.remote.deviceTrusted` 分流。**注意：撤销/授予在远端设备执行，Windows 需更新到含此提交的新版后 grant 才生效**。
+- 测试：Node 94（新增 `grantByDevice` 账本测试 1 条）/ Claude 18；构建成功。

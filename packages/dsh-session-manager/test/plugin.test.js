@@ -1405,11 +1405,11 @@ test('局域网跨设备：配对后 list/session_task 经加密设备通道路�
   const sw = await h.invoke(h.a, 'session_manage', { action: 'switch', device: fb.deviceId, to: 'x' })
   assert.equal(sw.status, 'failed')
   assert.match(sw.reason, /只在本机/)
-  // 当前微信目标（随行权）不能跨设备管理
+  // 当前微信目标（随行权）也可以带 device 调远端列表；但微信 link/switch 等仍不跨设备
   await h.ledger.setLink('wechat', { version: 1, target: wechatLinkTarget('dsh:a', '甲主会话', '/work/a', '工作区甲', 'ws-a') })
   const linked = await h.invoke(h.a, 'session_manage', { action: 'list', device: fb.deviceId })
-  assert.equal(linked.status, 'failed')
-  assert.match(linked.reason, /不跨设备/)
+  assert.equal(linked.status, 'completed', '微信目标会话可以跨设备 list（仅微信连接指针本身不跨设备）')
+  assert.equal(linked.sessions[0].title, '远程 Windows 会话')
 })
 
 test('switch：目标 Claude 会话没有活进程（未在桌面打开、也不是后台会话）时拒绝切换且连接不变', async t => {
