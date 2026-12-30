@@ -56,7 +56,7 @@
 - UDP 广播端口默认 `45870`（`DSH_SESSION_MANAGER_FABRIC_DISCOVERY_PORT` 可改）。
 - 服务每 30 秒广播一次 `announce {deviceId, httpPort}`；已配对设备收到后更新对方地址与 `lastSeenAt`。
 - 收到 `discover` 的在线设备会回 `offer {deviceId, name, platform, httpPort}`（未配对时只暴露这些公开展示信息，不含密钥）。
-- 若路由器/防火墙拦截广播：用 `pair code=… address=IP:端口` 直接配对；地址应使用局域网 IP（不要填 127.0.0.1，除非在同一台机器上测试）。首次使用请在系统防火墙放行 TCP `45869`（HTTP）与 UDP `45870`。
+- **广播被隔离时的兜底（2026-12-30 修复）**：有些路由器/AP 隔离或主机防火墙只放行单播、丢弃广播（实测 Windows 设备能收到单播 `discover` 并回 `offer`，但收不到 `255.255.255.255`/子网广播）。所以 `pair code=…` 不带 address 时，除了向 `255.255.255.255` 和各网卡子网广播发 `discover`，还会对本机所在子网内的主机（/24 最多 254 个；大网段只扫本机 /24，最多 300 个；每隔 700ms 重发一次，最多等 3 秒）发一次轻量 UDP 单播探测；哪台设备回 `offer` 就用 6 位配对码逐一尝试，找到匹配的即成功。<br>另外，已配对设备之间的 `announce` 除了广播，也会**单播**通知 `trusted.json` 里记录的对方 IP，所以改端口后即使广播被拦，对端也能自动更新端口。仍可手动 `pair code=… address=IP:端口`（局域网 IP），首次使用请在防火墙放行 TCP `45869` 与 UDP `45870`。
 - 配对后若对方 IP 变了：等它下一次 `announce`（≤30 秒）自动更新，或在 `devices` 里看 `online`。
 
 ## 4. 设备间协议（加密 RPC）

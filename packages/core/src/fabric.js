@@ -18,7 +18,7 @@ import { join, dirname, basename } from 'node:path'
 import { Transform, Readable, pipeline } from 'node:stream'
 import { createServer, request as httpRequest } from 'node:http'
 import { createSocket } from 'node:dgram'
-import { hostname } from 'node:os'
+import { hostname, networkInterfaces } from 'node:os'
 import { createHash, createHmac, createPrivateKey, createPublicKey, createCipheriv, createDecipheriv, diffieHellman, generateKeyPairSync, hkdfSync, randomBytes, randomInt, randomUUID, sign as cryptoSign, timingSafeEqual, verify as cryptoVerify, constants as cryptoConstants } from 'node:crypto'
 import { defaultLedgerPath } from './ledger.js'
 import { atomicWrite } from './mailbox.js'
@@ -28,7 +28,7 @@ export const DEFAULT_HTTP_PORT = 45869
 export const DEFAULT_DISCOVERY_PORT = 45870
 const PAIRING_TTL_MS = 5 * 60 * 1000
 const REPLAY_WINDOW_MS = 5 * 60 * 1000
-const OFFER_WAIT_MS = 2500
+const OFFER_WAIT_MS = 3000
 const MAX_BODY = 1024 * 1024
 
 export function fabricDir(env = process.env) {
@@ -271,6 +271,73 @@ function addressOfRequest(req) {
   return host
 }
 
+function ipv4ToInt(ip) {
+  const parts = String(ip).split('.')
+  if (parts.length !== 4) return null
+  let n = 0
+  for (const part of parts) {
+    const v = Number(part)
+    if (!Number.isInteger(v) || v < 0 || v > 255) return null
+    n = (n * 256) + v
+  }
+  return n >>> 0
+}
+
+function intToIpv4(n) {
+  return [(n >>> 24) & 255, (n >>> 16) & 255, (n >>> 8) & 255, n & 255].join('.')
+}
+
+// Broadcast is often blocked across Wi-Fi/AP isolation or by host firewalls.
+// Sweep the local subnets with tiny unicast `discover` datagrams as a fallback;
+// the responder only replies to the sender's ephemeral port (unicast), which
+// is what actually works on the Windows test device.
+export function localDiscoveryTargets(limit = 300) {
+  const broadcasts = new Set()
+  const hosts = new Set()
+  const own = new Set()
+  let interfaces = {}
+  try { interfaces = networkInterfaces() } catch {}
+  const ranges = []
+  for (const list of Object.values(interfaces)) {
+    for (const info of list || []) {
+      if (!info || info.internal) continue
+      if (info.family !== 'IPv4' && info.family !== 4) continue
+      const ipNum = ipv4ToInt(info.address)
+      const maskNum = ipv4ToInt(info.netmask)
+      if (ipNum === null || maskNum === null) continue
+      own.add(info.address)
+      const network = (ipNum & maskNum) >>> 0
+      const broadcast = (network | ((~maskNum) >>> 0)) >>> 0
+      broadcasts.add(intToIpv4(broadcast))
+      let hostCount = 0
+      for (let m = (~maskNum) >>> 0; m > 0; m = (m >>> 1)) hostCount += m & 1
+      const size = Math.pow(2, 32 - hostCount) - 2
+      if (size <= 0) continue
+      let start = network + 1
+      let end = broadcast - 1
+      if (size > limit) {
+        // Large networks: only sweep the /24 around this address.
+        const base = (ipNum & 0xffffff00) >>> 0
+        start = base + 1
+        end = base + 254
+      }
+      ranges.push([start, end])
+    }
+  }
+  let added = 0
+  for (const [start, end] of ranges) {
+    for (let n = start; n <= end && added < limit; n += 1) {
+      const ip = intToIpv4(n)
+      if (own.has(ip) || hosts.has(ip)) continue
+      hosts.add(ip)
+      added += 1
+    }
+  }
+  // Helps single-machine/two-process tests and loopback-only environments.
+  hosts.add('127.0.0.1')
+  return { broadcasts: [...broadcasts], hosts: [...hosts] }
+}
+
 function parseAddress(value) {
   const text = String(value || '').trim()
   if (!text) return null
@@ -427,7 +494,13 @@ export async function createFabric({ env = process.env, handlers = {}, httpPort:
   function broadcast(obj) {
     if (!udpSocket || udpPort === 0) return
     const text = Buffer.from(JSON.stringify(obj))
-    try { udpSocket.send(text, udpPort, '255.255.255.255') } catch {}
+    const port = udpPort
+    const send = host => { try { udpSocket.send(text, port, host) } catch {} }
+    send('255.255.255.255')
+    // Broadcast is often filtered; tell paired peers directly (unicast UDP
+    // works even when the router blocks broadcast, e.g. Windows on this LAN).
+    try { for (const b of localDiscoveryTargets().broadcasts) send(b) } catch {}
+    for (const d of trusted) { if (d && d.host) send(d.host) }
   }
 
   function discover(timeoutMs = OFFER_WAIT_MS) {
@@ -436,9 +509,13 @@ export async function createFabric({ env = process.env, handlers = {}, httpPort:
       const sock = createSocket({ type: 'udp4', reuseAddr: true })
       try { sock.setBroadcast(true) } catch {}
       let done = false
+      let graceTimer = null
+      let repeatTimer = null
       const finish = () => {
         if (done) return
         done = true
+        if (graceTimer) clearTimeout(graceTimer)
+        if (repeatTimer) clearTimeout(repeatTimer)
         try { sock.close() } catch {}
         resolve([...offers.values()])
       }
@@ -446,14 +523,32 @@ export async function createFabric({ env = process.env, handlers = {}, httpPort:
         let msg = null
         try { msg = JSON.parse(buf.toString('utf8')) } catch { return }
         if (!msg || msg.t !== 'offer' || msg.v !== 1 || typeof msg.deviceId !== 'string') return
+        if (msg.deviceId === identity.deviceId) return
         const port = Number(msg.httpPort) || 0
         if (port <= 0) return
-        offers.set(rinfo.address + ':' + port, { host: rinfo.address, port, deviceId: msg.deviceId, name: msg.name || '' })
+        const key = rinfo.address + ':' + port
+        if (offers.has(key)) return
+        offers.set(key, { host: rinfo.address, port, deviceId: msg.deviceId, name: msg.name || '' })
+        // Give other devices a short moment to answer so multiple candidates are
+        // all tried against the pairing code, then stop early (fast UX).
+        if (!graceTimer) graceTimer = setTimeout(finish, 450)
       })
       sock.on('error', finish)
       sock.bind(0, () => {
-        const msg = Buffer.from(JSON.stringify({ v: 1, t: 'discover', from: identity.deviceId, ts: Date.now() }))
-        try { sock.send(msg, udpPort || DEFAULT_DISCOVERY_PORT, '255.255.255.255') } catch {}
+        try { sock.setBroadcast(true) } catch {}
+        const port = udpPort || DEFAULT_DISCOVERY_PORT
+        const targets = localDiscoveryTargets()
+        const sendAll = () => {
+          if (done) return
+          const msg = Buffer.from(JSON.stringify({ v: 1, t: 'discover', from: identity.deviceId, ts: Date.now() }))
+          const send = host => { try { sock.send(msg, port, host, () => {}) } catch {} }
+          send('255.255.255.255')
+          for (const b of targets.broadcasts) send(b)
+          for (const h of targets.hosts) send(h)
+        }
+        sendAll()
+        // Some stacks drop the first broadcast while interfaces settle; repeat once.
+        repeatTimer = setTimeout(sendAll, 700)
         setTimeout(finish, timeoutMs)
       })
     })

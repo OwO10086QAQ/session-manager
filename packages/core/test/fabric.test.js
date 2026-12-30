@@ -5,7 +5,7 @@ import { createHash, randomBytes } from 'node:crypto'
 import net from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { createFabric, setFabricConfig } from '../src/fabric.js'
+import { createFabric, setFabricConfig, localDiscoveryTargets } from '../src/fabric.js'
 
 async function makeEnv(name) {
   const dir = await mkdtemp(join(tmpdir(), 'sm-fabric-' + name + '-'))
@@ -109,3 +109,12 @@ test('跨设备文件：流式投递到目标会话工作区的 inbox，重名�
 })
 
 async function mkdirp(dir) { await (await import('node:fs/promises')).mkdir(dir, { recursive: true }) }
+
+test('局域网发现目标：包含子网广播与子网内主机单播兜底', () => {
+  const targets = localDiscoveryTargets()
+  assert.ok(Array.isArray(targets.hosts))
+  assert.ok(targets.hosts.includes('127.0.0.1'))
+  assert.ok(targets.hosts.length <= 301, '主机扫描有上限')
+  assert.ok(Array.isArray(targets.broadcasts))
+  for (const ip of targets.hosts) assert.match(ip, /^\d+\.\d+\.\d+\.\d+$/)
+})
