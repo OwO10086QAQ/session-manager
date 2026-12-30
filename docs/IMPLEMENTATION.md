@@ -420,3 +420,14 @@
 - 实测（跨设备）：Windows DSH 临时会话 `dsh:session-c379efd0-4035-4210-9951-36992895e50a`（access=manage）调用 `session_task device=Mac to=claude:1378…` → `status=completed reply=Claude跨设备最终OK`。
 - 待验证：Windows 更新到最新提交后，Windows 自身 Claude 会话的 list/create/task（4 个 transcript）。
 - 测试：Node 94 / Claude 18 / build 通过。
+
+## 2026-12-30 深夜（续）：Windows 重启后 Claude 双向 E2E 全部通过
+
+- 更新方式（顺带验证跨设备文件传输用于更新）：Mac 生成 `sm-update-595f746.md` → `session_task files=[…] device=OuO` 投递给 Windows「问候」会话（`E:\桌面\测试专用` 工作区）→ 会话读取文件并执行 `git pull --ff-only`，成功到 `595f746`、工作区干净；无旧 admin daemon 残留，新 `helper-dist/admin-daemon` 在运行。
+- Windows 上在运行中的 DSH 会话里调用 `plugin_manager set_plugin include:dsh-session-manager` 两次均返回 `application=failed, HMR transactions cannot be nested`；用户重启 Windows 的 DeepSeek Harness 后新插件生效（Mac 上同操作正常）。这是 Windows 该次热重载失败，不是代码改动必须重启。
+- 验证（Windows 重启后，均为真实跨设备调用）：
+  - `list device=OuO runtime=claude` → 4 个 Windows 自带 Claude 会话（小键盘屏幕太空粒子动画 GIF、Google Drive 文件下载、惠普 Tank 596 局域网连接故障、TalyxTerminal 项目）。
+  - `create device=OuO runtime=claude workspace=E:\桌面\测试专用 title=Win-Claude跨设备测试 access=manage` → completed（`desktop_visible=false`，Windows 无 Claude Desktop 本地索引）。
+  - Mac → Windows Claude 会话：`session_task` → `completed, reply=Mac到Windows Claude OK`。
+  - Windows Claude → Mac Claude 会话：`session_task device=dev-0c022ca437c2` → `completed, reply=Windows到Mac Claude OK`。
+- 清理：两端测试 Claude 会话均已删除（Windows Claude 列表恢复 4 个、Mac 恢复 42 个）。
