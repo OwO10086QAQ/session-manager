@@ -2582,7 +2582,8 @@ function apply(ctx) {
   const fabricHandlers = {
     manage: async (params, from) => await handleRemoteDeviceManage(params, from),
     task: async (params, from) => await handleRemoteDeviceTask(params, from),
-    file_offer: async (params, from) => await handleRemoteDeviceFileOffer(params, from)
+    file_offer: async (params, from) => await handleRemoteDeviceFileOffer(params, from),
+    receipt: async (params, from) => await handleRemoteDeviceReceipt(params, from)
   };
   function startFabric(httpPort) {
     return (async () => {
@@ -2999,6 +3000,26 @@ function apply(ctx) {
         } catch (error) {
           logWarn("session-manager: \u65E0\u6CD5\u6295\u9012 Claude \u56DE\u6267 " + ids.join(","), error);
         }
+      } else if (first.from.startsWith("device:")) {
+        const match = /^device:([^:]+):(.+)$/.exec(first.from);
+        if (match) {
+          try {
+            const service = await ensureFabric();
+            if (service) {
+              const result = await service.request(match[1], "receipt", {
+                fromId: first.to,
+                fromTitle: first.toTitle || "\u8FDC\u7A0B\u4F1A\u8BDD",
+                toId: match[2],
+                requestId: first.id,
+                requestIds: ids,
+                text
+              }, { timeoutMs: 15e3 });
+              sent = result?.status === "completed" && result?.delivered === true;
+            }
+          } catch (error) {
+            logWarn("session-manager: \u65E0\u6CD5\u56DE\u4F20\u8DE8\u8BBE\u5907\u56DE\u6267 " + ids.join(","), error);
+          }
+        }
       } else {
         const originAgent = ctx.agents.get(rawIdOf(first.from));
         if (originAgent && isMainAgent(originAgent)) {
@@ -3254,7 +3275,7 @@ function apply(ctx) {
     const pendingReceipts = [];
     for (const request of requests) {
       const waiter = waiters.get(request.id);
-      const patch = { status, finishedAt: Date.now(), reason: summary };
+      const patch = { status, finishedAt: Date.now(), reason: summary, ...status === "completed" ? { reply } : {} };
       if (waiter) patch.receiptSentAt = Date.now();
       const updated = await ledger.updateRequest(request.id, patch, { ifStatusIn: ["anchored", "accepted"] });
       if (!updated.changed) continue;
@@ -4381,7 +4402,17 @@ function apply(ctx) {
       const age = Date.now() - Number(request.createdAt || 0);
       if (request.status === "accepted" && Number.isFinite(request.createdAt) && age > 6e4) {
         item.stale = true;
-        item.hint = "accepted \u5DF2\u8D85\u8FC7 60 \u79D2\uFF1B\u53EF\u80FD\u88AB Claude Code \u7684 crossSessionInbound \u6682\u6263/\u8FC7\u671F\u3002\u8BF7\u68C0\u67E5\u76EE\u6807\u7684\u5165\u7AD9\u7B56\u7565\uFF08\u6216\u8BA9\u7528\u6237 settings \u8BBE crossSessionInbound=accept\uFF09\u3002";
+        item.hint = record.runtime === "claude" ? "accepted \u5DF2\u8D85\u8FC7 60 \u79D2\uFF1B\u53EF\u80FD\u88AB Claude Code \u7684 crossSessionInbound \u6682\u6263/\u8FC7\u671F\u3002\u8BF7\u68C0\u67E5\u76EE\u6807\u7684\u5165\u7AD9\u7B56\u7565\uFF08\u6216\u8BA9\u7528\u6237 settings \u8BBE crossSessionInbound=accept\uFF09\u3002" : "accepted \u5DF2\u8D85\u8FC7 60 \u79D2\uFF1ADSH \u76EE\u6807\u53EF\u80FD\u4ECD\u5728\u6267\u884C\u8FD9\u4E2A\u8BF7\u6C42\uFF08\u957F\u4EFB\u52A1\u53EF\u80FD\u6301\u7EED\u6570\u5206\u949F\uFF09\uFF1B\u5B8C\u6210\u540E\u5BBF\u4E3B\u4F1A\u56DE\u6267\uFF0C\u4E5F\u53EF\u4EE5\u7A0D\u540E\u518D\u67E5 status \u6216 recent_requests\u3002";
+      }
+      return item;
+    });
+    const recent = requests.filter((request) => !ACTIVE_REQUEST.has(request.status) && Number.isFinite(Number(request.finishedAt)) && Date.now() - Number(request.finishedAt) < 30 * 60 * 1e3).sort((a, b) => Number(b.finishedAt) - Number(a.finishedAt)).slice(0, 10).map((request) => {
+      const item = publicRequest(request);
+      item.finished_at = request.finishedAt;
+      if (typeof request.reply === "string") {
+        const clipped = clipReply(request.reply);
+        item.reply = clipped.text;
+        if (clipped.truncated) item.reply_truncated = true;
       }
       return item;
     });
@@ -4395,6 +4426,7 @@ function apply(ctx) {
       status: "completed",
       session,
       pending_requests: pending,
+      recent_requests: recent,
       ...record.archived ? { note: "\u76EE\u6807\u5DF2\u5F52\u6863\uFF0C\u4E0D\u63A5\u65B0\u4EFB\u52A1\uFF1B\u53EF unarchive \u540E\u518D\u7528\u3002" } : {}
     };
   }
@@ -5889,6 +5921,38 @@ function apply(ctx) {
       return out;
     }
     return out;
+  }
+  async function handleRemoteDeviceReceipt(params, fromDevice) {
+    if (!isPlainObject2(params) || typeof params.toId !== "string" || typeof params.text !== "string") return fail("\u8DE8\u8BBE\u5907\u56DE\u6267\u7F3A\u5C11\u6709\u6548\u7684 toId/text\u3002");
+    const toId = params.toId;
+    const requestId = typeof params.requestId === "string" ? params.requestId : "";
+    const fromId = typeof params.fromId === "string" ? params.fromId : "";
+    const fromTitle = String(params.fromTitle || fromDevice.name || "\u8FDC\u7A0B\u4F1A\u8BDD");
+    if (toId.startsWith("dsh:")) {
+      const origin = ctx.agents.get(rawIdOf(toId));
+      if (!origin || !isMainAgent(origin)) return { status: "unreachable", reason: "\u53D1\u8D77\u4F1A\u8BDD\u5F53\u524D\u4E0D\u5728\u7EBF\uFF0C\u65E0\u6CD5\u6295\u9012\u8DE8\u8BBE\u5907\u56DE\u6267\u3002" };
+      const message = {
+        id: randomUUID4(),
+        role: "user",
+        content: [{ type: "text", text: params.text }],
+        source: { kind: "user", sessionManager: true, form: "relay", purpose: "receipt", requestId, fromSessionId: fromId, fromTitle }
+      };
+      try {
+        await origin.followup(message);
+      } catch (error) {
+        return fail("\u6295\u9012\u8DE8\u8BBE\u5907\u56DE\u6267\u5931\u8D25\uFF1A" + errorText(error));
+      }
+      return { status: "completed", delivered: true };
+    }
+    if (toId.startsWith("claude:")) {
+      try {
+        await enqueue("claude", { kind: "receipt", requestId, fromId, toId, text: params.text }, process.env);
+        return { status: "completed", delivered: true };
+      } catch (error) {
+        return fail("\u6295\u9012\u8DE8\u8BBE\u5907\u56DE\u6267\u5931\u8D25\uFF1A" + errorText(error));
+      }
+    }
+    return fail("\u8DE8\u8BBE\u5907\u56DE\u6267\u76EE\u6807\u4E0D\u662F\u53D7\u652F\u6301\u7684\u4F1A\u8BDD ID\u3002");
   }
   async function manageHandler(args, exec) {
     if (!isPlainObject2(args)) return fail("\u53C2\u6570\u5FC5\u987B\u662F\u5BF9\u8C61\u3002");

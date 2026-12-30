@@ -375,6 +375,7 @@ test('等待超时返回 accepted，结束该轮后自动投递一次可见回�
   assert.match(receipt.content[0].text, /跨会话回执/)
   req = await h.ledger.getRequest(out.request_id)
   assert.equal(req.status, 'completed')
+  assert.equal(req.reply, '迟到的答复', '异步完成的 DSH 请求也要把最终答复写入账本')
   assert.ok(req.receiptSentAt)
   assert.equal(h.tool(h.b, 'session_task'), undefined)
 })
@@ -1360,6 +1361,7 @@ test('局域网跨设备：配对后 list/session_task 经加密设备通道路�
     manage: async (params, from) => { calls.push({ kind: 'manage', params, from }); return { status: 'completed', sessions: [{ id: 'dsh:x', title: '远程 Windows 会话' }], total: 1, remote_device: from.name } },
     task: async (params, from) => { calls.push({ kind: 'task', params, from }); return { status: 'completed', reply: '来自 Windows 的答复', to: params.args.to } },
     file_offer: async (params, from) => { calls.push({ kind: 'file_offer', params, from }); return { status: 'completed', dir: inboxB, target: 'dsh:x' } },
+    receipt: async (params, from) => { calls.push({ kind: 'receipt', params, from }); return { status: 'completed', delivered: true } },
   } })
   await fb.start()
   t.after(async () => { await fb.stop(); await rm(dirB, { recursive: true, force: true }) })
@@ -1410,6 +1412,40 @@ test('局域网跨设备：配对后 list/session_task 经加密设备通道路�
   const linked = await h.invoke(h.a, 'session_manage', { action: 'list', device: fb.deviceId })
   assert.equal(linked.status, 'completed', '微信目标会话可以跨设备 list（仅微信连接指针本身不跨设备）')
   assert.equal(linked.sessions[0].title, '远程 Windows 会话')
+  // 跨设备回执：对端完成后经设备通道把回执送回本机发起会话
+  const beforeReceipt = h.a.followups.length
+  const pushed = await fb.request(dev.this_device.deviceId, 'receipt', {
+    toId: 'dsh:a', requestId: 'req-remote-x', fromId: 'dsh:remote-origin', fromTitle: '远端会话', text: '【跨会话回执】远端长任务完成',
+  })
+  assert.equal(pushed.status, 'completed', JSON.stringify(pushed))
+  assert.equal(pushed.delivered, true)
+  await until(() => h.a.followups.length > beforeReceipt, '本机发起会话收到跨设备回执')
+  assert.equal(h.a.followups[beforeReceipt].source.purpose, 'receipt')
+  assert.match(h.a.followups[beforeReceipt].content[0].text, /远端长任务完成/)
+  // 反向长任务：远端向本机 dsh:b 发任务，本机超时后完成 → 写 reply + 回执回传远端
+  const beforeB = h.b.followups.length
+  const longTask = fb.request(dev.this_device.deviceId, 'task', {
+    args: { to: 'dsh:b', message: '远端长任务', expect_reply: true }, sessionId: 'dsh:remote-origin', title: '远端发起会话',
+  })
+  await until(() => h.b.followups.length > beforeB, '本机目标收到远端任务')
+  const relay = h.b.followups[beforeB]
+  // 等同步等待先超时（accepted），完成才会走异步回执路径
+  await until(() => h.ledger.getRequest(relay.source.requestId).then(r => r && r.status === 'accepted'), '远端任务超时转 accepted')
+  await h.completeTurn(h.b, 41, '远端长任务最终答复', relay)
+  const longOut = await longTask
+  assert.equal(longOut.status, 'completed', JSON.stringify(longOut))
+  assert.equal(longOut.reply, '远端长任务最终答复')
+  const saved = (await h.ledger.listRequests()).find(r => r.to === 'dsh:b' && r.from.startsWith('device:'))
+  assert.equal(saved.status, 'completed')
+  assert.equal(saved.reply, '远端长任务最终答复')
+  await until(() => calls.some(c => c.kind === 'receipt' && c.params.toId === 'dsh:remote-origin'), '本机把回执回传远端')
+  const back = calls.find(c => c.kind === 'receipt' && c.params.toId === 'dsh:remote-origin')
+  assert.match(back.params.text, /远端长任务最终答复/)
+  // status 的 recent_requests 可查到已完成请求的答复，供超时后手动查询
+  const st = await h.invoke(h.a, 'session_manage', { action: 'status', to: 'dsh:b' })
+  assert.equal(st.status, 'completed')
+  const recent = (st.recent_requests || []).find(r => r.request_id === saved.id)
+  assert.equal(recent && recent.reply, '远端长任务最终答复')
 })
 
 test('switch：目标 Claude 会话没有活进程（未在桌面打开、也不是后台会话）时拒绝切换且连接不变', async t => {

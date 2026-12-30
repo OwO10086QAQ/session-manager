@@ -254,6 +254,7 @@ export function apply(ctx) {
     manage: async (params, from) => await handleRemoteDeviceManage(params, from),
     task: async (params, from) => await handleRemoteDeviceTask(params, from),
     file_offer: async (params, from) => await handleRemoteDeviceFileOffer(params, from),
+    receipt: async (params, from) => await handleRemoteDeviceReceipt(params, from),
   }
   function startFabric(httpPort) {
     return (async () => {
@@ -694,6 +695,27 @@ export function apply(ctx) {
           }, process.env)
           sent = true
         } catch (error) { logWarn('session-manager: 无法投递 Claude 回执 ' + ids.join(','), error) }
+      } else if (first.from.startsWith('device:')) {
+        // Cross-device origin: the synchronous remote call may already have
+        // timed out while the task was still running. Deliver the receipt back
+        // over the paired-device channel so the origin session wakes up.
+        const match = /^device:([^:]+):(.+)$/.exec(first.from)
+        if (match) {
+          try {
+            const service = await ensureFabric()
+            if (service) {
+              const result = await service.request(match[1], 'receipt', {
+                fromId: first.to,
+                fromTitle: first.toTitle || '远程会话',
+                toId: match[2],
+                requestId: first.id,
+                requestIds: ids,
+                text,
+              }, { timeoutMs: 15000 })
+              sent = result?.status === 'completed' && result?.delivered === true
+            }
+          } catch (error) { logWarn('session-manager: 无法回传跨设备回执 ' + ids.join(','), error) }
+        }
       } else {
         const originAgent = ctx.agents.get(rawIdOf(first.from))
         if (originAgent && isMainAgent(originAgent)) {
@@ -965,7 +987,7 @@ export function apply(ctx) {
     const pendingReceipts = []
     for (const request of requests) {
       const waiter = waiters.get(request.id)
-      const patch = { status, finishedAt: Date.now(), reason: summary }
+      const patch = { status, finishedAt: Date.now(), reason: summary, ...(status === 'completed' ? { reply } : {}) }
       // The waiter already receives this result as the synchronous session_task
       // return value. Mark it so no follow-up receipt wakes the origin again.
       if (waiter) patch.receiptSentAt = Date.now()
@@ -1959,10 +1981,26 @@ export function apply(ctx) {
       const age = Date.now() - Number(request.createdAt || 0)
       if (request.status === 'accepted' && Number.isFinite(request.createdAt) && age > 60000) {
         item.stale = true
-        item.hint = 'accepted 已超过 60 秒；可能被 Claude Code 的 crossSessionInbound 暂扣/过期。请检查目标的入站策略（或让用户 settings 设 crossSessionInbound=accept）。'
+        item.hint = record.runtime === 'claude'
+          ? 'accepted 已超过 60 秒；可能被 Claude Code 的 crossSessionInbound 暂扣/过期。请检查目标的入站策略（或让用户 settings 设 crossSessionInbound=accept）。'
+          : 'accepted 已超过 60 秒：DSH 目标可能仍在执行这个请求（长任务可能持续数分钟）；完成后宿主会回执，也可以稍后再查 status 或 recent_requests。'
       }
       return item
     })
+    const recent = requests
+      .filter(request => !ACTIVE_REQUEST.has(request.status) && Number.isFinite(Number(request.finishedAt)) && Date.now() - Number(request.finishedAt) < 30 * 60 * 1000)
+      .sort((a, b) => Number(b.finishedAt) - Number(a.finishedAt))
+      .slice(0, 10)
+      .map(request => {
+        const item = publicRequest(request)
+        item.finished_at = request.finishedAt
+        if (typeof request.reply === 'string') {
+          const clipped = clipReply(request.reply)
+          item.reply = clipped.text
+          if (clipped.truncated) item.reply_truncated = true
+        }
+        return item
+      })
     const level = await ledger.levelOf(record.id)
     const session = publicSession(record, level)
     session.last_activity_at = await lastActivityAt(record)
@@ -1973,6 +2011,7 @@ export function apply(ctx) {
       status: 'completed',
       session,
       pending_requests: pending,
+      recent_requests: recent,
       ...(record.archived ? { note: '目标已归档，不接新任务；可 unarchive 后再用。' } : {}),
     }
   }
@@ -3315,6 +3354,34 @@ export function apply(ctx) {
       return out
     }
     return out
+  }
+
+  // A paired device sends a finished task's receipt back to the local session
+  // that originated it. Long cross-device tasks time out on the synchronous
+  // HTTP path; this is the asynchronous delivery that wakes the origin.
+  async function handleRemoteDeviceReceipt(params, fromDevice) {
+    if (!isPlainObject(params) || typeof params.toId !== 'string' || typeof params.text !== 'string') return fail('跨设备回执缺少有效的 toId/text。')
+    const toId = params.toId
+    const requestId = typeof params.requestId === 'string' ? params.requestId : ''
+    const fromId = typeof params.fromId === 'string' ? params.fromId : ''
+    const fromTitle = String(params.fromTitle || fromDevice.name || '远程会话')
+    if (toId.startsWith('dsh:')) {
+      const origin = ctx.agents.get(rawIdOf(toId))
+      if (!origin || !isMainAgent(origin)) return { status: 'unreachable', reason: '发起会话当前不在线，无法投递跨设备回执。' }
+      const message = {
+        id: randomUUID(), role: 'user', content: [{ type: 'text', text: params.text }],
+        source: { kind: 'user', sessionManager: true, form: 'relay', purpose: 'receipt', requestId, fromSessionId: fromId, fromTitle },
+      }
+      try { await origin.followup(message) } catch (error) { return fail('投递跨设备回执失败：' + errorText(error)) }
+      return { status: 'completed', delivered: true }
+    }
+    if (toId.startsWith('claude:')) {
+      try {
+        await enqueue('claude', { kind: 'receipt', requestId, fromId, toId, text: params.text }, process.env)
+        return { status: 'completed', delivered: true }
+      } catch (error) { return fail('投递跨设备回执失败：' + errorText(error)) }
+    }
+    return fail('跨设备回执目标不是受支持的会话 ID。')
   }
 
   async function manageHandler(args, exec) {
