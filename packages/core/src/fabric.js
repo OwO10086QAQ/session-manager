@@ -13,8 +13,9 @@
  * started by the DSH plugin (and can later be started by the Claude helper);
  * all state lives under <session-manager dir>/fabric/.
  */
-import { promises as fs } from 'node:fs'
-import { join, dirname } from 'node:path'
+import { promises as fs, createReadStream, createWriteStream } from 'node:fs'
+import { join, dirname, basename } from 'node:path'
+import { Transform, Readable, pipeline } from 'node:stream'
 import { createServer, request as httpRequest } from 'node:http'
 import { createSocket } from 'node:dgram'
 import { hostname } from 'node:os'
@@ -33,6 +34,61 @@ const MAX_BODY = 1024 * 1024
 export function fabricDir(env = process.env) {
   return join(dirname(defaultLedgerPath(env)), 'fabric')
 }
+
+/** The inbox folder created inside the target session's workspace. */
+export const INBOX_DIR_NAME = 'session-manager-inbox'
+
+export async function setFabricConfig(env, patch = {}) {
+  const dir = fabricDir(env)
+  await fs.mkdir(dir, { recursive: true, mode: 0o700 })
+  let current = {}
+  try { current = JSON.parse(await fs.readFile(join(dir, 'config.json'), 'utf8')) || {} } catch {}
+  const next = { ...current, ...patch }
+  if (next.httpPort === null || next.httpPort === undefined) delete next.httpPort
+  await atomicWrite(join(dir, 'config.json'), next)
+  return next
+}
+
+async function readFabricConfig(env) {
+  try { return JSON.parse(await fs.readFile(join(fabricDir(env), 'config.json'), 'utf8')) || {} } catch { return {} }
+}
+
+function safeFilename(value) {
+  let name = basename(String(value || '').replace(/\\/g, '/')).replace(/[\u0000-\u001f]/g, '').trim()
+  if (!name || name === '.' || name === '..') name = 'file'
+  if (name.length > 200) { const ext = name.slice(name.lastIndexOf('.')) ; name = name.slice(0, 200 - Math.min(20, ext.length)) + (ext.length <= 20 ? ext : '') }
+  return name
+}
+
+async function uniqueFilePath(dir, name) {
+  const dot = name.lastIndexOf('.')
+  const stem = dot > 0 ? name.slice(0, dot) : name
+  const ext = dot > 0 ? name.slice(dot) : ''
+  for (let i = 0; i < 1000; i += 1) {
+    const candidate = i === 0 ? name : stem + ' (' + i + ')' + ext
+    const full = join(dir, candidate)
+    let exists = true
+    try { await fs.stat(full) } catch (error) { if (error?.code === 'ENOENT') exists = false; else throw error }
+    if (!exists) return { filename: candidate, path: full }
+  }
+  const fallback = stem + '-' + Date.now() + ext
+  return { filename: fallback, path: join(dir, fallback) }
+}
+
+function fileSharedKey(identity, peer, transferId) {
+  const secret = diffieHellman({
+    privateKey: createPrivateKey(identity.x25519.privateKey),
+    publicKey: createPublicKey(peer.xPublicKey),
+  })
+  const info = [identity.deviceId, peer.id].sort().join('|')
+  return Buffer.from(hkdfSync('sha256', secret, Buffer.from(FABRIC_PROTOCOL + '|file|' + transferId), Buffer.from(info + '|file'), 32))
+}
+
+function headerOf(req, name) {
+  const raw = req.headers?.[name]
+  return Array.isArray(raw) ? String(raw[0] ?? '') : String(raw ?? '')
+}
+
 
 function portFromEnv(value, fallback) {
   const n = Number(value)
@@ -225,12 +281,18 @@ function parseAddress(value) {
   return { host: m[1], port }
 }
 
-export async function createFabric({ env = process.env, handlers = {} } = {}) {
+export async function createFabric({ env = process.env, handlers = {}, httpPort: httpPortOpt } = {}) {
   const dir = fabricDir(env)
   await fs.mkdir(dir, { recursive: true, mode: 0o700 })
   const identity = await loadOrCreateIdentity(dir, env)
   let trusted = await loadTrusted(dir)
   const replay = new Map()
+  const pendingFiles = new Map()
+  const cfg = await readFabricConfig(env)
+  let chosenPort = null
+  if (httpPortOpt !== undefined && httpPortOpt !== null) chosenPort = Number(httpPortOpt)
+  else if (env.DSH_SESSION_MANAGER_FABRIC_PORT !== undefined && env.DSH_SESSION_MANAGER_FABRIC_PORT !== '') chosenPort = Number(env.DSH_SESSION_MANAGER_FABRIC_PORT)
+  else if (Number.isInteger(cfg.httpPort) && cfg.httpPort > 0 && cfg.httpPort < 65536) chosenPort = cfg.httpPort
   let pairing = null
   let httpServer = null
   let udpSocket = null
@@ -318,6 +380,21 @@ export async function createFabric({ env = process.env, handlers = {} } = {}) {
     else {
       try { result = await handler(message.params || {}, { id: found.id, name: found.name, platform: found.platform }) }
       catch (error) { errorText = String(error?.message || error) }
+    }
+    // A file offer creates a one-time pending transfer; the bytes arrive on
+    // POST /fabric/file with the transfer id (streamed, never in memory).
+    if (!errorText && message.method === 'file_offer' && result && result.status === 'completed' && typeof result.dir === 'string') {
+      const params = message.params || {}
+      const size = Number(params.size)
+      if (!Number.isFinite(size) || size < 0) { result = { status: 'failed', reason: '文件大小无效。' } }
+      else {
+        const now = Date.now()
+        for (const [k, v] of pendingFiles) { if (v.expiresAt < now) pendingFiles.delete(k) }
+        const transferId = 'tr-' + randomUUID()
+        const filename = safeFilename(params.name || result.filename || 'file')
+        pendingFiles.set(transferId, { dir: result.dir, filename, size, fromId: found.id, createdAt: now, expiresAt: now + 10 * 60 * 1000 })
+        result = { ...result, transfer_id: transferId, filename }
+      }
     }
     let reply
     try { reply = sealEnvelope(identity, found, { id: message.id, ts: Date.now(), ...(errorText ? { error: errorText } : { result }) }) }
@@ -455,6 +532,86 @@ export async function createFabric({ env = process.env, handlers = {} } = {}) {
     trusted = trusted.filter(d => d && d.id && d.edPublicKey && d.xPublicKey)
   }
 
+  async function handleFileUpload(req, res) {
+    const url = new URL(req.url, 'http://localhost')
+    const transferId = url.searchParams.get('transferId') || ''
+    const fromId = headerOf(req, 'x-fabric-from')
+    const ts = Number(headerOf(req, 'x-fabric-ts'))
+    const sig = headerOf(req, 'x-fabric-sig')
+    const peer = trusted.find(d => d.id === fromId)
+    if (!peer) { sendJson(res, 403, { ok: false, error: '设备未配对。' }); return }
+    if (!transferId || !Number.isFinite(ts) || Math.abs(Date.now() - ts) > 5 * 60 * 1000) { sendJson(res, 403, { ok: false, error: '文件传输凭据无效或已过期。' }); return }
+    let verified = false
+    try { verified = cryptoVerify(null, Buffer.from(FABRIC_PROTOCOL + '|file|' + fromId + '|' + transferId + '|' + String(ts)), createPublicKey(peer.edPublicKey), Buffer.from(sig, 'base64')) } catch {}
+    if (!verified) { sendJson(res, 403, { ok: false, error: '文件传输签名校验失败。' }); return }
+    const pending = pendingFiles.get(transferId)
+    if (!pending || pending.fromId !== fromId || pending.expiresAt < Date.now()) { sendJson(res, 404, { ok: false, error: '传输不存在或已过期。' }); return }
+    pendingFiles.delete(transferId)
+    peer.lastSeenAt = Date.now(); void persistSafe()
+    try { req.setTimeout(0) } catch {}
+    let target = null
+    let tmpPath = ''
+    try {
+      await fs.mkdir(pending.dir, { recursive: true })
+      target = await uniqueFilePath(pending.dir, pending.filename)
+      tmpPath = join(pending.dir, '.' + target.filename + '.part-' + randomUUID())
+      const iterator = req[Symbol.asyncIterator]()
+      let head = Buffer.alloc(0)
+      while (head.length < 12) {
+        const part = await iterator.next()
+        if (part.done) break
+        head = Buffer.concat([head, part.value])
+      }
+      if (head.length < 12) { sendJson(res, 400, { ok: false, error: '文件流缺少 nonce。' }); try { await fs.unlink(tmpPath) } catch {}; return }
+      const nonce = head.subarray(0, 12)
+      const leftover = head.subarray(12)
+      const key = fileSharedKey(identity, peer, transferId)
+      const decipher = createDecipheriv('aes-256-gcm', key, nonce)
+      decipher.setAAD(Buffer.from(FABRIC_PROTOCOL + '|file|' + fromId + '|' + identity.deviceId + '|' + transferId))
+      const hash = createHash('sha256')
+      let total = 0
+      const tag = Buffer.alloc(0)
+      const decryptTap = new Transform({
+        transform(chunk, _enc, cb) {
+          try {
+            let buf = this._tag.length ? Buffer.concat([this._tag, chunk]) : chunk
+            if (buf.length <= 16) { this._tag = buf; cb(); return }
+            const body = buf.subarray(0, buf.length - 16)
+            this._tag = buf.subarray(buf.length - 16)
+            const out = this._dec.update(body)
+            if (out.length) { hash.update(out); total += out.length; this.push(out) }
+            cb()
+          } catch (error) { cb(error) }
+        },
+        flush(cb) {
+          try {
+            this._dec.setAuthTag(this._tag)
+            const out = this._dec.final()
+            if (out.length) { hash.update(out); total += out.length; this.push(out) }
+            cb()
+          } catch (error) { cb(error) }
+        },
+      })
+      decryptTap._dec = decipher
+      decryptTap._tag = tag
+      const source = Readable.from((async function* () {
+        if (leftover.length) yield leftover
+        for await (const chunk of iterator) yield chunk
+      })())
+      await new Promise((resolve, reject) => {
+        pipeline(source, decryptTap, createWriteStream(tmpPath), error => error ? reject(error) : resolve())
+      })
+      if (pending.size > 0 && total !== pending.size) throw Object.assign(new Error('文件大小不符：期望 ' + pending.size + '，收到 ' + total), { code: 'FABRIC_SIZE' })
+      await fs.rename(tmpPath, target.path)
+      tmpPath = ''
+      const digest = hash.digest('hex')
+      sendJson(res, 200, { ok: true, path: target.path, filename: target.filename, dir: pending.dir, sha256: digest, size: total })
+    } catch (error) {
+      if (tmpPath) { try { await fs.unlink(tmpPath) } catch {} }
+      sendJson(res, 400, { ok: false, error: '文件接收失败：' + String(error?.message || error) })
+    }
+  }
+
   async function start() {
     if (stopping) return
     httpServer = createServer((req, res) => {
@@ -462,6 +619,7 @@ export async function createFabric({ env = process.env, handlers = {} } = {}) {
         try {
           if (req.method === 'POST' && req.url === '/fabric/pair') return await handlePairSecure(req, res)
           if (req.method === 'POST' && req.url === '/fabric/rpc') return await handleRpc(req, res)
+          if (req.method === 'POST' && String(req.url).startsWith('/fabric/file')) return await handleFileUpload(req, res)
           if (req.method === 'GET' && req.url === '/fabric/info') return sendJson(res, 200, { protocol: FABRIC_PROTOCOL, device: publicIdentity(identity, httpPort), pairing: Boolean(pairing && Date.now() <= pairing.expiresAt) })
           sendJson(res, 404, { error: 'not found' })
         } catch (error) { try { sendJson(res, 500, { error: String(error?.message || error) }) } catch {} }
@@ -469,8 +627,9 @@ export async function createFabric({ env = process.env, handlers = {} } = {}) {
     })
     await new Promise((resolve, reject) => {
       httpServer.once('error', reject)
-      httpServer.listen(portFromEnv(env.DSH_SESSION_MANAGER_FABRIC_PORT, DEFAULT_HTTP_PORT), '0.0.0.0', resolve)
+      httpServer.listen(Number.isInteger(chosenPort) && chosenPort >= 0 && chosenPort < 65536 ? chosenPort : DEFAULT_HTTP_PORT, '0.0.0.0', resolve)
     })
+    httpServer.requestTimeout = 0
     httpPort = httpServer.address().port
     const discoveryPort = portFromEnv(env.DSH_SESSION_MANAGER_FABRIC_DISCOVERY_PORT, DEFAULT_DISCOVERY_PORT)
     udpSocket = createSocket({ type: 'udp4', reuseAddr: true })
@@ -489,6 +648,7 @@ export async function createFabric({ env = process.env, handlers = {} } = {}) {
 
   async function stop() {
     stopping = true
+    pendingFiles.clear()
     if (announceTimer) { clearInterval(announceTimer); announceTimer = null }
     if (udpSocket) { try { udpSocket.close() } catch {} udpSocket = null }
     if (httpServer) { await new Promise(resolve => { try { httpServer.close(() => resolve()) } catch { resolve() } }); httpServer = null }
@@ -513,12 +673,91 @@ export async function createFabric({ env = process.env, handlers = {} } = {}) {
     return { status: 'completed', removed: found.device.id, name: found.device.name }
   }
 
+  // Stream a local file to a paired device: offer (target session -> inbox
+  // dir) then POST the encrypted bytes. Never buffers the file; the read
+  // stream is back-pressured through the cipher into the HTTP request.
+  async function sendFile(ref, options = {}) {
+    const found = findTrusted(ref)
+    if (!found.ok) return { status: 'unreachable', reason: found.reason }
+    const device = found.device
+    if (!device.host || !device.port) return { status: 'unreachable', reason: '还不知道设备 ' + (device.name || device.id) + ' 的地址；请让它在局域网里广播一次（或重新配对）。' }
+    const localPath = String(options.localPath || '')
+    let st
+    try { st = await fs.stat(localPath) } catch { return { status: 'failed', reason: '找不到要投递的文件：' + localPath } }
+    if (!st.isFile()) return { status: 'failed', reason: '不是普通文件：' + localPath }
+    const name = safeFilename(options.name || basename(localPath))
+    const offer = await request(ref, 'file_offer', {
+      name, size: st.size, to: options.to, workspace: options.workspace,
+      sessionId: options.sessionId || '', title: options.title || '',
+    })
+    if (!offer || offer.status !== 'completed' || !offer.transfer_id) {
+      return { ...(offer || { status: 'failed', reason: '对端没有接受文件投递。' }), to: offer?.to || options.to || '' }
+    }
+    const transferId = offer.transfer_id
+    const ts = Date.now()
+    let sig = ''
+    try { sig = cryptoSign(null, Buffer.from(FABRIC_PROTOCOL + '|file|' + identity.deviceId + '|' + transferId + '|' + String(ts)), createPrivateKey(identity.ed25519.privateKey)).toString('base64') }
+    catch (error) { return { status: 'failed', reason: '签名文件传输凭据失败：' + String(error?.message || error) } }
+    const key = fileSharedKey(identity, device, transferId)
+    const nonce = randomBytes(12)
+    const cipher = createCipheriv('aes-256-gcm', key, nonce)
+    cipher.setAAD(Buffer.from(FABRIC_PROTOCOL + '|file|' + identity.deviceId + '|' + device.id + '|' + transferId))
+    const hash = createHash('sha256')
+    const result = await new Promise(resolve => {
+      let settled = false
+      const done = value => { if (settled) return; settled = true; resolve(value) }
+      const req = httpRequest({
+        hostname: device.host, port: device.port,
+        path: '/fabric/file?transferId=' + encodeURIComponent(transferId),
+        method: 'POST',
+        headers: {
+          'content-type': 'application/octet-stream',
+          'content-length': String(st.size + 12 + 16),
+          'x-fabric-from': identity.deviceId,
+          'x-fabric-ts': String(ts),
+          'x-fabric-sig': sig,
+        },
+      }, res => {
+        const chunks = []
+        res.on('data', chunk => chunks.push(chunk))
+        res.on('end', () => {
+          let json = null
+          try { json = JSON.parse(Buffer.concat(chunks).toString('utf8')) } catch {}
+          if (res.statusCode < 200 || res.statusCode >= 300 || !json?.ok) {
+            done({ status: 'failed', reason: '对端未接受文件：' + (json?.error || ('HTTP ' + res.statusCode)) })
+            return
+          }
+          const localHash = hash.digest('hex')
+          if (json.sha256 && json.sha256 !== localHash) { done({ status: 'failed', reason: '文件校验失败：接收端 SHA-256 与本地不一致，文件可能损坏。' }); return }
+          device.lastSeenAt = Date.now(); void persistSafe()
+          done({ status: 'completed', filename: json.filename, path: json.path, dir: json.dir, size: json.size, sha256: localHash })
+        })
+        res.on('error', error => done({ status: 'failed', reason: '读取文件投递响应失败：' + String(error?.message || error) }))
+      })
+      req.setTimeout(30 * 60 * 1000, () => { req.destroy(Object.assign(new Error('文件传输超时。'), { code: 'FABRIC_FILE_TIMEOUT' })) })
+      req.on('error', error => done({ status: error?.code === 'FABRIC_FILE_TIMEOUT' ? 'failed' : 'unreachable', reason: '文件传输失败：' + String(error?.message || error) }))
+      req.write(nonce)
+      const read = createReadStream(localPath, { highWaterMark: 1 << 20 })
+      const taps = new Transform({
+        transform(chunk, _enc, cb) { hash.update(chunk); cb(null, chunk) },
+      })
+      pipeline(read, taps, cipher, error => {
+        if (error) { try { req.destroy(error) } catch {} done({ status: 'failed', reason: '读取本地文件失败：' + String(error?.message || error) }) }
+      })
+      cipher.on('end', () => {
+        try { req.end(cipher.getAuthTag()) }
+        catch (error) { try { req.destroy(error) } catch {} done({ status: 'failed', reason: '发送文件失败：' + String(error?.message || error) }) }
+      })
+      cipher.pipe(req, { end: false })
+    })
+    return { ...result, to: offer.target || options.to || '', device: publicDevice(device) }
+  }
   return {
     dir, identity, deviceId: identity.deviceId,
     get port() { return httpPort },
     publicIdentity: () => publicIdentity(identity, httpPort),
     listDevices: () => trusted.map(d => publicDevice(d)),
-    pairingInfo, createPairingCode, pairWithCode, unpair, request,
+    pairingInfo, createPairingCode, pairWithCode, unpair, request, sendFile,
     start, stop,
     _debug: { dir, get trusted() { return trusted } },
   }

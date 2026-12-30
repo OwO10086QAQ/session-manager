@@ -631,9 +631,10 @@ export function register(on) {
     }
     const auth = await authz('contact')
     if (!auth) return fail('当前 Claude 会话没有「联络」或「管理」授权，未发送。')
-    if (sharedFiles.length) e = { ...e, message: e.message + '\n\n【同机文件路径 · 未复制，可直接读取】\n' + sharedFiles.map(p => '- ' + p).join('\n') }
     // Cross-device task: ask the local DSH host to route it through the device
     // fabric (same request language); the remote device resolves its local session.
+    // Files stay as paths for the DSH side to stream; do not append the local
+    // 'same-machine' path block (those paths do not exist on the remote device).
     if (e.device !== undefined) {
       if (typeof e.device !== 'string' || !e.device.trim()) return fail('device 必须是另一台设备的名字或设备 ID。')
       let fromCwd = ''
@@ -644,6 +645,7 @@ export function register(on) {
         return out
       } catch (err) { return { status: 'failed', reason: '经 DSH 跨设备发送失败：' + errorText(err) } }
     }
+    if (sharedFiles.length) e = { ...e, message: e.message + '\n\n【同机文件路径 · 未复制，可直接读取】\n' + sharedFiles.map(p => '- ' + p).join('\n') }
     const target = await resolveTarget(e)
     if (!target.ok) return target.out
     const rec = target.record

@@ -5,7 +5,7 @@ import { mkdir, open, readdir, rm, stat } from 'node:fs/promises'
 import { fileURLToPath } from 'node:url'
 import { homedir } from 'node:os'
 import { Ledger, defaultLedgerPath, LINK_ACTIONS } from '../../core/src/ledger.js'
-import { createFabric } from '../../core/src/fabric.js'
+import { createFabric, setFabricConfig, INBOX_DIR_NAME } from '../../core/src/fabric.js'
 import { enqueue, listEnvelopes, claim, readPresence, publishPresence, removePresence } from '../../core/src/mailbox.js'
 import { attachAccessRoutes } from './access-api.js'
 import { stripAccessTitleMark, titleWithAccessMark } from '../../core/src/access-marks.js'
@@ -247,25 +247,44 @@ export function apply(ctx) {
   // Opt-out via DSH_SESSION_MANAGER_DISABLE_FABRIC (tests / local-only users).
   let fabric = null
   let fabricStarting = null
-  if (!process.env.DSH_SESSION_MANAGER_DISABLE_FABRIC) {
-    fabricStarting = (async () => {
-      const created = await createFabric({
-        env: process.env,
-        handlers: {
-          manage: async (params, from) => await handleRemoteDeviceManage(params, from),
-          task: async (params, from) => await handleRemoteDeviceTask(params, from),
-        },
-      })
+  let fabricError = ''
+  const fabricHandlers = {
+    manage: async (params, from) => await handleRemoteDeviceManage(params, from),
+    task: async (params, from) => await handleRemoteDeviceTask(params, from),
+    file_offer: async (params, from) => await handleRemoteDeviceFileOffer(params, from),
+  }
+  function startFabric(httpPort) {
+    return (async () => {
+      const options = { env: process.env, handlers: fabricHandlers }
+      if (httpPort !== undefined && httpPort !== null) options.httpPort = httpPort
+      const created = await createFabric(options)
       await created.start()
       fabric = created
+      fabricError = ''
       try { if (typeof ctx.provide === 'function') ctx.provide('sessionManagerFabric', created) } catch {}
       return created
-    })().catch(error => { logWarn('session-manager: 启动局域网设备服务失败（设备相关功能不可用）', error); return null })
+    })().catch(error => { fabricError = errorText(error); logWarn('session-manager: 启动局域网设备服务失败（设备相关功能不可用）', error); fabric = null; return null })
   }
+  if (!process.env.DSH_SESSION_MANAGER_DISABLE_FABRIC) fabricStarting = startFabric()
   async function ensureFabric() {
     if (fabric) return fabric
     if (fabricStarting) { try { await fabricStarting } catch {} }
     return fabric
+  }
+  // Change the LAN HTTP port from the settings page: persist it and restart the
+  // device service (identity, trusted devices and pending state stay on disk).
+  async function setFabricPort(port) {
+    if (process.env.DSH_SESSION_MANAGER_DISABLE_FABRIC) return fail('设备服务已被禁用，不能修改端口。')
+    const previous = fabric
+    if (previous) { try { await previous.stop() } catch {} }
+    fabric = null
+    fabricStarting = null
+    try { await setFabricConfig(process.env, { httpPort: port === null || port === undefined ? null : port }) }
+    catch (error) { return fail('保存端口设置失败：' + errorText(error)) }
+    fabricStarting = startFabric(port === null || port === undefined ? undefined : port)
+    const started = await fabricStarting
+    if (!started) return fail('设备服务启动失败（端口可能被其他程序占用）：' + (fabricError || '未知原因'))
+    return { status: 'completed', port: started.publicIdentity().httpPort }
   }
   const visible = new WeakMap()
   const toolMap = new Map()
@@ -1496,10 +1515,24 @@ export function apply(ctx) {
       if (auth.remote?.deviceTrusted) return fail('不支持链式跨设备转发。')
       const service = await ensureFabric()
       if (!service) return { status: 'unsupported', reason: '本机局域网设备服务没有启动（可能被禁用）；不能跨设备发送。' }
-      const rest = { ...args }
-      delete rest.device
       let title = auth.remote?.fromTitle || ''
       if (!title && auth.agent?.session?.id) { try { title = (await titleOf(auth.agent.session.id)) || '' } catch {} }
+      // Files are streamed to the target session's workspace inbox first; the
+      // task then tells the remote session the remote paths to read.
+      let message = args.message
+      const localFiles = Array.isArray(fileCheck.paths) ? fileCheck.paths : []
+      const delivered = []
+      for (const localPath of localFiles) {
+        const sent = await service.sendFile(args.device, { localPath, to: args.to, workspace: args.workspace, sessionId: auth.actorKey, title })
+        if (sent.status !== 'completed') return { status: sent.status || 'failed', reason: '跨设备投递文件失败（' + localPath + '）：' + (sent.reason || sent.status || '未知原因'), to: args.to }
+        delivered.push(sent)
+      }
+      if (delivered.length) {
+        message += '\n\n【跨设备文件 · 已投递到目标会话工作区（' + INBOX_DIR_NAME + '）】\n' + delivered.map(item => '- ' + item.path).join('\n') + '\n可以直接读取这些路径。'
+      }
+      const rest = { ...args, message }
+      delete rest.device
+      delete rest.files
       return await service.request(args.device, 'task', { args: rest, sessionId: auth.actorKey, title })
     }
     const resolved = await resolveTarget({ to: args.to, workspace: args.workspace })
@@ -3201,6 +3234,18 @@ export function apply(ctx) {
     return await manageHandler(a, { remote: { fromId, fromTitle, deviceTrusted: true, device: { id: fromDevice.id, name: fromDevice.name } } })
   }
 
+  async function handleRemoteDeviceFileOffer(params, fromDevice) {
+    if (!isPlainObject(params) || typeof params.to !== 'string' || !params.to.trim()) return fail('跨设备文件缺少目标会话 to。')
+    const resolved = await resolveTarget({ to: params.to, workspace: params.workspace })
+    if (!resolved.ok) return resolved.out
+    const target = resolved.record
+    let cwd = String(target.cwd || '')
+    if (!cwd) { try { cwd = String(ctx.agents.get(target.rawId)?.session?.header?.cwd || '') } catch {} }
+    if (!cwd || !isAbsolute(cwd)) return fail('目标会话没有可用的工作区目录，无法投递文件。')
+    try { const st = await stat(cwd); if (!st.isDirectory()) return fail('目标会话的工作区路径不是文件夹：' + cwd) } catch { return fail('目标会话的工作区目录不存在：' + cwd) }
+    return { status: 'completed', dir: join(cwd, INBOX_DIR_NAME), target: target.id, target_title: target.title || '' }
+  }
+
   async function handleRemoteDeviceTask(params, fromDevice) {
     const a = params?.args
     if (!isPlainObject(a) || typeof a.to !== 'string' || typeof a.message !== 'string') return fail('远程任务缺少有效的 to/message。')
@@ -3292,7 +3337,7 @@ export function apply(ctx) {
 
   const sessionTask = {
     name: 'session_task',
-    description: '向另一个主会话（DSH 或已接入的 Claude Code，可跨工作区）发一条具体请求或告知。files 可选：附上同机绝对路径数组（最多 20 个），只传地址不复制文件，让目标直接读。to 用稳定 ID 或唯一标题；结果模糊会返回 candidates 且不发送。expect_reply 默认 true：DSH 目标本轮结束可直接返回最终答复；超时或跨宿主时返回 accepted 和 request_id，不用轮询或重发，宿主会送一次可见回执。收到 accepted 后请先结束本轮，等宿主把回执作为下一条消息送来再继续，不要在同一回合 sleep 等。expect_reply=false 投递成功即 delivered。若目标是被 Claude Code 桌面端等外部进程占用、live:false 的 Claude 会话，会自动通过 Claude Code 原生 peer socket 投递：有可跟踪 transcript 时返回 status=accepted、via=claude-peer-socket、reply_receipt:auto（正常结束本轮等回执）；找不到 transcript 时返回 status=delivered、reply_receipt:none，此时回复只出现在目标会话里。另一台已配对设备上的会话：加 device=设备名称或设备 ID（先用 session_manage action=devices 看设备；action=pair 配对），to 用那台设备上的会话 ID/标题；请求用同一套跨会话语言送到对端并同步等待结果（expect_reply=true 时等到对端本地超时/答复；对端超时返回 accepted，不要重发）。',
+    description: '向另一个主会话（DSH 或已接入的 Claude Code，可跨工作区）发一条具体请求或告知。files 可选：附上同机绝对路径数组（最多 20 个），只传地址不复制文件，让目标直接读。to 用稳定 ID 或唯一标题；结果模糊会返回 candidates 且不发送。expect_reply 默认 true：DSH 目标本轮结束可直接返回最终答复；超时或跨宿主时返回 accepted 和 request_id，不用轮询或重发，宿主会送一次可见回执。收到 accepted 后请先结束本轮，等宿主把回执作为下一条消息送来再继续，不要在同一回合 sleep 等。expect_reply=false 投递成功即 delivered。若目标是被 Claude Code 桌面端等外部进程占用、live:false 的 Claude 会话，会自动通过 Claude Code 原生 peer socket 投递：有可跟踪 transcript 时返回 status=accepted、via=claude-peer-socket、reply_receipt:auto（正常结束本轮等回执）；找不到 transcript 时返回 status=delivered、reply_receipt:none，此时回复只出现在目标会话里。另一台已配对设备上的会话：加 device=设备名称或设备 ID（先用 session_manage action=devices 看设备；action=pair 配对），to 用那台设备上的会话 ID/标题；请求用同一套跨会话语言送到对端并同步等待结果（expect_reply=true 时等到对端本地超时/答复；对端超时返回 accepted，不要重发）。files 与 device 一起用：文件会先经加密通道流式投递到目标会话工作区下的 session-manager-inbox/（自动创建、重名自动改名、不覆盖），消息里会带上远端文件路径。',
     parameters: {
       type: 'object',
       properties: {
@@ -3389,7 +3434,7 @@ export function apply(ctx) {
   }
 
   ctx.effect(() => ctx.tools.include(registry), 'session-manager: scoped session tools')
-  attachAccessRoutes(ctx, { ledger, getMainRecords, syncAll, lookupTitles: accessTitleHints, targetExists: accessTargetExists, getFabric: ensureFabric })
+  attachAccessRoutes(ctx, { ledger, getMainRecords, syncAll, lookupTitles: accessTitleHints, targetExists: accessTargetExists, getFabric: ensureFabric, setFabricPort })
 
   function captureAgentDisposer(id) {
     let live

@@ -6,7 +6,7 @@
 1. 从运行安装读版本（`DSH_INSTALL_DIR/package.json` 的 `@deepseek-ai/dsh`，或 dsh-doc 的 locate-docs 方法）。不要用 profile 里的副本。
 2. 读 `$DSH_INSTALL_DIR/docs/upgrade-guide/README.md`：一节 `vT` 是**升级前版本**；从旧版逐节读到当前版本前。先只抽 `guide.zh.md` 里与下面「用到的 API」相关的条目。
 3. 对照下面 API 清单和 `src/dsh-compat.js`，判断是 stale 声明还是 changed surface；能用旧/新双路就读能力探测，不能就改 compat 并加测试。
-4. `npm test`（Node 91）、`npm run test:claude`（18）、`npm run build`。
+4. `npm test`（Node 92）、`npm run test:claude`（18）、`npm run build`。
 5. 重新加载插件并做关键烟测：`list_workspaces.path` 非空、`search` 的 `search_mode`、`send_file`、微信收/回；再看日志有没有 compat warning。
 6. 只有在当前 minor 线验证过才保留 `engines.dsh` 范围；升级验证后先改 `engines` 再继续。被 `engines` 明确拒绝（incompatible-version）比静默加载后半坏更安全。
 

@@ -698,7 +698,6 @@ function register(on) {
     }
     const auth = await authz("contact");
     if (!auth) return fail("\u5F53\u524D Claude \u4F1A\u8BDD\u6CA1\u6709\u300C\u8054\u7EDC\u300D\u6216\u300C\u7BA1\u7406\u300D\u6388\u6743\uFF0C\u672A\u53D1\u9001\u3002");
-    if (sharedFiles.length) e = { ...e, message: e.message + "\n\n\u3010\u540C\u673A\u6587\u4EF6\u8DEF\u5F84 \xB7 \u672A\u590D\u5236\uFF0C\u53EF\u76F4\u63A5\u8BFB\u53D6\u3011\n" + sharedFiles.map((p) => "- " + p).join("\n") };
     if (e.device !== void 0) {
       if (typeof e.device !== "string" || !e.device.trim()) return fail("device \u5FC5\u987B\u662F\u53E6\u4E00\u53F0\u8BBE\u5907\u7684\u540D\u5B57\u6216\u8BBE\u5907 ID\u3002");
       let fromCwd = "";
@@ -714,6 +713,7 @@ function register(on) {
         return { status: "failed", reason: "\u7ECF DSH \u8DE8\u8BBE\u5907\u53D1\u9001\u5931\u8D25\uFF1A" + errorText(err) };
       }
     }
+    if (sharedFiles.length) e = { ...e, message: e.message + "\n\n\u3010\u540C\u673A\u6587\u4EF6\u8DEF\u5F84 \xB7 \u672A\u590D\u5236\uFF0C\u53EF\u76F4\u63A5\u8BFB\u53D6\u3011\n" + sharedFiles.map((p) => "- " + p).join("\n") };
     const target = await resolveTarget(e);
     if (!target.ok) return target.out;
     const rec = target.record;

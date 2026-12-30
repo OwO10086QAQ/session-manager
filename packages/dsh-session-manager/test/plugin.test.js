@@ -7,6 +7,7 @@ import { apply, settleStoppedRequests, cleanDesktopText } from '../src/index.js'
 import { Ledger } from '../../core/src/ledger.js'
 import { publishPresence, enqueue, listEnvelopes, readPresence } from '../../core/src/mailbox.js'
 import { createFabric } from '../../core/src/fabric.js'
+import net from 'node:net'
 import { ACCESS_TITLE_MARKS, stripAccessTitleMark } from '../../core/src/access-marks.js'
 import { workspaceMainDirectoryOf, optionalSessionSearch } from '../src/dsh-compat.js'
 
@@ -806,6 +807,16 @@ test('跨设备设置接口：fabric 禁用时 available=false；启用后可生
   assert.equal(out.error.code, 'invalid-op')
   out = await h.http('/session-manager/devices', { method: 'DELETE' })
   assert.equal(out.status, 405)
+  // 端口可修改：保存后设备服务在新端口监听，非法端口被拒绝
+  out = await h.http('/session-manager/devices', { method: 'POST', body: { op: 'set_port', port: 80 } })
+  assert.equal(out.status, 400)
+  assert.equal(out.error.code, 'invalid-port')
+  const freePort = await new Promise(resolve => { const srv = net.createServer(); srv.listen(0, '127.0.0.1', () => { const p = srv.address().port; srv.close(() => resolve(p)) }) })
+  out = await h.http('/session-manager/devices', { method: 'POST', body: { op: 'set_port', port: freePort } })
+  assert.equal(out.status, 200, JSON.stringify(out))
+  assert.equal(out.this_device.httpPort, freePort)
+  out = await h.http('/session-manager/devices')
+  assert.equal(out.this_device.httpPort, freePort)
   out = await h.http('/session-manager/devices', { headers: { 'x-test-deny': '1' } })
   assert.equal(out.status, 401)
 })
@@ -1333,9 +1344,11 @@ test('局域网跨设备：配对后 list/session_task 经加密设备通道路�
   const envB = { ...process.env, DSH_SESSION_MANAGER_LEDGER: join(dirB, 'ledger.json'), DSH_SESSION_MANAGER_FABRIC_PORT: '0', DSH_SESSION_MANAGER_FABRIC_DISCOVERY_PORT: '0', DSH_SESSION_MANAGER_DEVICE_NAME: 'Windows 主机' }
   delete envB.DSH_SESSION_MANAGER_DISABLE_FABRIC
   const calls = []
+  const inboxB = join(dirB, 'inbox')
   const fb = await createFabric({ env: envB, handlers: {
     manage: async (params, from) => { calls.push({ kind: 'manage', params, from }); return { status: 'completed', sessions: [{ id: 'dsh:x', title: '远程 Windows 会话' }], total: 1, remote_device: from.name } },
     task: async (params, from) => { calls.push({ kind: 'task', params, from }); return { status: 'completed', reply: '来自 Windows 的答复', to: params.args.to } },
+    file_offer: async (params, from) => { calls.push({ kind: 'file_offer', params, from }); return { status: 'completed', dir: inboxB, target: 'dsh:x' } },
   } })
   await fb.start()
   t.after(async () => { await fb.stop(); await rm(dirB, { recursive: true, force: true }) })
@@ -1358,6 +1371,21 @@ test('局域网跨设备：配对后 list/session_task 经加密设备通道路�
   assert.equal(task.reply, '来自 Windows 的答复')
   assert.equal(calls[1].kind, 'task')
   assert.equal(calls[1].params.sessionId, 'dsh:a')
+  // 带 files 的跨设备 session_task：文件流式投递到对端 inbox，任务消息附带远端路径
+  const localFile = join(h.dir, '给Windows.txt')
+  await writeFile(localFile, '跨设备文件内容 hello')
+  const withFile = await h.invoke(h.a, 'session_task', { device: fb.deviceId, to: 'dsh:x', message: '看这个文件', files: [localFile] })
+  assert.equal(withFile.status, 'completed', JSON.stringify(withFile))
+  const offerCall = calls.find(c => c.kind === 'file_offer')
+  assert.ok(offerCall, '文件先通过 file_offer 协商目标会话')
+  assert.equal(offerCall.params.to, 'dsh:x')
+  assert.equal(offerCall.params.name, '给Windows.txt')
+  const taskWithFile = calls.filter(c => c.kind === 'task').at(-1)
+  assert.equal(taskWithFile.params.args.files, undefined, '原始本地路径不下发给对端')
+  const remotePath = join(inboxB, '给Windows.txt')
+  assert.match(taskWithFile.params.args.message, /跨设备文件/ )
+  assert.ok(taskWithFile.params.args.message.includes(remotePath), '消息里带远端投递路径')
+  assert.equal(await (await import('node:fs/promises')).readFile(remotePath, 'utf8'), '跨设备文件内容 hello')
   // 对端也能通过设备通道管理本机（双向）
   const remoteList = await fb.request(dev.this_device.deviceId, 'manage', { args: { action: 'list' }, sessionId: 'b:1', title: 'Windows 会话' })
   assert.equal(remoteList.status, 'completed')

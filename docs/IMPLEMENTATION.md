@@ -379,3 +379,11 @@
 - **微信**：`/list`、`/switch`、`/back`、`/delete` 与 link 的 target/recent/history 永远只本机；当前微信目标带 `device` 被拒绝。
 - **文档**：新增 `docs/LAN_FABRIC.md`（拓扑、状态文件、配对流程、加密协议、工具用法、配置、排错、后续阶段 2）；README/DSH_COMPAT 更新。
 - **测试**：Node 90（`packages/core/test/fabric.test.js` 1 条 + `plugin.test.js` 跨设备 1 条；全部 Node 通过）、Claude mods 18（新增跨设备转发 1 条）；`npm run build` 成功。已知限制：服务端目前是 DSH 插件（Claude-only 设备暂不能作为服务端，阶段 2）；跨设备长任务超时返回 accepted 且不自动回执。
+
+## 2026-12-30：跨设备文件传输与端口可修改
+
+- **fabric 文件传输**：`POST /fabric/file?transferId=…`（Ed25519 签名头 `x-fabric-from/ts/sig` + `nonce||AES-256-GCM||tag` 流式 body，密钥由 X25519 共享密钥按 transferId 派生，AAD 绑定双方设备 ID）；`file_offer` RPC 由目标设备解析会话并给出工作区 `session-manager-inbox/` 目录（自动 mkdir）；pending transfer 10 分钟有效、绑定来源设备；重名自动改名、失败清理 `.part`、SHA-256 双端校验；全程 streams + pipeline 背压，不整文件进内存（2MB 测试约 32ms 含握手）。
+- **DSH 工具**：`session_task` 带 `device`+`files` 时先 `fabric.sendFile` 逐个投递到目标会话工作区 inbox，再发 task 且消息附远端路径（本地路径不下发）；`handleRemoteDeviceFileOffer` 解析目标会话 cwd；`session_task` 描述更新。
+- **Claude 侧**：跨设备 `files` 原样经 `relay.task` 透传给 DSH（不再把「同机文件路径」文本拼进消息），由 DSH 流式投递。
+- **端口设置**：`fabric/config.json` `{httpPort}`（`setFabricConfig`）；DSH `setFabricPort` 停旧服务→保存→在新端口重启；access-api `/session-manager/devices` 新增 `op:set_port`（1024–65535 或 null 恢复默认）；设置页「跨设备」底部新增 端口（可选）输入 + 保存端口；`DSH_SESSION_MANAGER_FABRIC_PORT` 显式 env 优先。
+- **测试**：Node 92（fabric 文件/端口 1 条、DSH files 与 set_port 断言并入跨设备/设置接口测试）、Claude 18（files 透传断言）；构建成功。

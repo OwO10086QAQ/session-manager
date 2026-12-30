@@ -130,6 +130,10 @@ window.__ModuleLoader__.load({
       'settings.devices.loading': '正在读取设备…',
       'settings.devices.refresh': '刷新',
       'settings.devices.enterCode': '请输入另一台设备上显示的 6 位配对码。',
+      'settings.devices.portLabel': '端口（可选）',
+      'settings.devices.portPlaceholder': '默认 45869',
+      'settings.devices.portSave': '保存端口',
+      'settings.devices.portHint': '只在与其他程序端口冲突时修改；留空恢复默认。对方设备会自动发现新端口。',
       'settings.createdPermission.full': '完全权限',
       'settings.createdPermission.full.desc': 'DSH：完全访问，无需审批 · Claude Code：bypassPermissions，跳过权限确认',
       'settings.createdPermission.workspace': '工作区可写',
@@ -239,6 +243,10 @@ window.__ModuleLoader__.load({
       'settings.devices.loading': 'Loading devices…',
       'settings.devices.refresh': 'Refresh',
       'settings.devices.enterCode': 'Enter the 6-digit code shown on the other device.',
+      'settings.devices.portLabel': 'Port (optional)',
+      'settings.devices.portPlaceholder': 'Default 45869',
+      'settings.devices.portSave': 'Save port',
+      'settings.devices.portHint': 'Only change it if another program uses the port; leave empty for the default. Peers discover the new port automatically.',
       'settings.createdPermission.full': 'Full access',
       'settings.createdPermission.full.desc': 'DSH: Danger full access, no approvals · Claude Code: bypassPermissions, skip permission prompts',
       'settings.createdPermission.workspace': 'Workspace writable',
@@ -693,6 +701,7 @@ window.__ModuleLoader__.load({
       const [pairCode, setPairCode] = React.useState('')
       const [pairAddress, setPairAddress] = React.useState('')
       const [codeBox, setCodeBox] = React.useState(null)
+      const [portInput, setPortInput] = React.useState(null)
       const sessions = overview.state.data ? overview.state.data.sessions.filter(function (session) { return session.effective_level !== 'none' }) : []
       const createdPermission = (overview.state.data && overview.state.data.settings && overview.state.data.settings.createdSessionPermission) || 'full'
       const secondary = 'var(--dsw-alias-label-secondary, #8a8a8a)'
@@ -734,6 +743,19 @@ window.__ModuleLoader__.load({
           const payload = await requestJson('POST', DEVICES_PATH, { op: 'pair', code: code, address: String(pairAddress || '').trim() || undefined })
           setDevices(payload); setPairCode(''); setPairAddress('')
           setDevicesNotice(t('settings.devices.pairedOk') + (payload.message ? '：' + payload.message : ''))
+        } catch (error) { setDevicesError(t('actionFailed') + ': ' + errorMessage(error)) }
+        finally { setDevicesBusy(false) }
+      }
+
+      const savePort = async function () {
+        if (devicesBusy) return
+        const raw = portInput === null ? '' : String(portInput).trim()
+        if (raw && !/^\d{4,5}$/.test(raw)) { setDevicesError(t('settings.devices.portLabel') + '：端口必须是 1024–65535 的整数，或留空恢复默认。'); return }
+        setDevicesBusy(true); setDevicesError(null); setDevicesNotice(null)
+        try {
+          const payload = await requestJson('POST', DEVICES_PATH, { op: 'set_port', port: raw === '' ? null : Number(raw) })
+          setDevices(payload); setPortInput(null)
+          setDevicesNotice(payload.message || t('settings.devices.portSave'))
         } catch (error) { setDevicesError(t('actionFailed') + ': ' + errorMessage(error)) }
         finally { setDevicesBusy(false) }
       }
@@ -863,6 +885,12 @@ window.__ModuleLoader__.load({
                     )
                   })
                 ),
+                h('div', { style: { display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center', paddingTop: 10, borderTop: border } },
+                  h('span', { style: { fontSize: 12, color: secondary } }, t('settings.devices.portLabel')),
+                  h('input', { type: 'text', inputMode: 'numeric', value: portInput !== null ? portInput : String((devices.this_device && devices.this_device.httpPort) || ''), placeholder: t('settings.devices.portPlaceholder'), 'aria-label': t('settings.devices.portLabel'), onChange: function (e) { setPortInput(e.target.value) }, style: Object.assign({}, inputStyle, { width: 110 }) }),
+                  h('button', { type: 'button', disabled: devicesBusy, onClick: function () { void savePort() }, style: smallButton }, t('settings.devices.portSave'))
+                ),
+                h('p', { style: { margin: 0, fontSize: 11, lineHeight: '17px', color: secondary } }, t('settings.devices.portHint')),
                 devicesNotice ? h('div', { role: 'status', 'aria-live': 'polite', style: { fontSize: 12, color: secondary } }, devicesNotice) : null
               )
           )

@@ -119,6 +119,10 @@
         "settings.devices.loading": "\u6B63\u5728\u8BFB\u53D6\u8BBE\u5907\u2026",
         "settings.devices.refresh": "\u5237\u65B0",
         "settings.devices.enterCode": "\u8BF7\u8F93\u5165\u53E6\u4E00\u53F0\u8BBE\u5907\u4E0A\u663E\u793A\u7684 6 \u4F4D\u914D\u5BF9\u7801\u3002",
+        "settings.devices.portLabel": "\u7AEF\u53E3\uFF08\u53EF\u9009\uFF09",
+        "settings.devices.portPlaceholder": "\u9ED8\u8BA4 45869",
+        "settings.devices.portSave": "\u4FDD\u5B58\u7AEF\u53E3",
+        "settings.devices.portHint": "\u53EA\u5728\u4E0E\u5176\u4ED6\u7A0B\u5E8F\u7AEF\u53E3\u51B2\u7A81\u65F6\u4FEE\u6539\uFF1B\u7559\u7A7A\u6062\u590D\u9ED8\u8BA4\u3002\u5BF9\u65B9\u8BBE\u5907\u4F1A\u81EA\u52A8\u53D1\u73B0\u65B0\u7AEF\u53E3\u3002",
         "settings.createdPermission.full": "\u5B8C\u5168\u6743\u9650",
         "settings.createdPermission.full.desc": "DSH\uFF1A\u5B8C\u5168\u8BBF\u95EE\uFF0C\u65E0\u9700\u5BA1\u6279 \xB7 Claude Code\uFF1AbypassPermissions\uFF0C\u8DF3\u8FC7\u6743\u9650\u786E\u8BA4",
         "settings.createdPermission.workspace": "\u5DE5\u4F5C\u533A\u53EF\u5199",
@@ -227,6 +231,10 @@
         "settings.devices.loading": "Loading devices\u2026",
         "settings.devices.refresh": "Refresh",
         "settings.devices.enterCode": "Enter the 6-digit code shown on the other device.",
+        "settings.devices.portLabel": "Port (optional)",
+        "settings.devices.portPlaceholder": "Default 45869",
+        "settings.devices.portSave": "Save port",
+        "settings.devices.portHint": "Only change it if another program uses the port; leave empty for the default. Peers discover the new port automatically.",
         "settings.createdPermission.full": "Full access",
         "settings.createdPermission.full.desc": "DSH: Danger full access, no approvals \xB7 Claude Code: bypassPermissions, skip permission prompts",
         "settings.createdPermission.workspace": "Workspace writable",
@@ -805,6 +813,7 @@
         const [pairCode, setPairCode] = React.useState("");
         const [pairAddress, setPairAddress] = React.useState("");
         const [codeBox, setCodeBox] = React.useState(null);
+        const [portInput, setPortInput] = React.useState(null);
         const sessions = overview.state.data ? overview.state.data.sessions.filter(function(session) {
           return session.effective_level !== "none";
         }) : [];
@@ -867,6 +876,27 @@
             setPairCode("");
             setPairAddress("");
             setDevicesNotice(t("settings.devices.pairedOk") + (payload.message ? "\uFF1A" + payload.message : ""));
+          } catch (error) {
+            setDevicesError(t("actionFailed") + ": " + errorMessage(error));
+          } finally {
+            setDevicesBusy(false);
+          }
+        };
+        const savePort = async function() {
+          if (devicesBusy) return;
+          const raw = portInput === null ? "" : String(portInput).trim();
+          if (raw && !/^\d{4,5}$/.test(raw)) {
+            setDevicesError(t("settings.devices.portLabel") + "\uFF1A\u7AEF\u53E3\u5FC5\u987B\u662F 1024\u201365535 \u7684\u6574\u6570\uFF0C\u6216\u7559\u7A7A\u6062\u590D\u9ED8\u8BA4\u3002");
+            return;
+          }
+          setDevicesBusy(true);
+          setDevicesError(null);
+          setDevicesNotice(null);
+          try {
+            const payload = await requestJson("POST", DEVICES_PATH, { op: "set_port", port: raw === "" ? null : Number(raw) });
+            setDevices(payload);
+            setPortInput(null);
+            setDevicesNotice(payload.message || t("settings.devices.portSave"));
           } catch (error) {
             setDevicesError(t("actionFailed") + ": " + errorMessage(error));
           } finally {
@@ -1065,6 +1095,18 @@
                   );
                 })
               ),
+              h(
+                "div",
+                { style: { display: "flex", flexWrap: "wrap", gap: 8, alignItems: "center", paddingTop: 10, borderTop: border } },
+                h("span", { style: { fontSize: 12, color: secondary } }, t("settings.devices.portLabel")),
+                h("input", { type: "text", inputMode: "numeric", value: portInput !== null ? portInput : String(devices.this_device && devices.this_device.httpPort || ""), placeholder: t("settings.devices.portPlaceholder"), "aria-label": t("settings.devices.portLabel"), onChange: function(e) {
+                  setPortInput(e.target.value);
+                }, style: Object.assign({}, inputStyle, { width: 110 }) }),
+                h("button", { type: "button", disabled: devicesBusy, onClick: function() {
+                  void savePort();
+                }, style: smallButton }, t("settings.devices.portSave"))
+              ),
+              h("p", { style: { margin: 0, fontSize: 11, lineHeight: "17px", color: secondary } }, t("settings.devices.portHint")),
               devicesNotice ? h("div", { role: "status", "aria-live": "polite", style: { fontSize: 12, color: secondary } }, devicesNotice) : null
             )
           ));

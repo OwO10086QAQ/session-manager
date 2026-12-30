@@ -110,7 +110,7 @@ function levelOrThrow(value) {
   return value
 }
 
-export function createAccessService({ ledger, getMainRecords, syncAll, lookupTitles, targetExists, getFabric }) {
+export function createAccessService({ ledger, getMainRecords, syncAll, lookupTitles, targetExists, getFabric, setFabricPort }) {
   // The access snapshot is on the hot path for the composer menu. It must not
   // enumerate every session or launch the Claude session-index helper. Callers
   // inject a targeted lookup; the old full-list fallback keeps direct users of
@@ -179,6 +179,19 @@ export function createAccessService({ ledger, getMainRecords, syncAll, lookupTit
       const out = await service.pairWithCode({ code, address: address || undefined })
       if (!out || out.status !== 'completed') throw httpError(400, 'pair-failed', out?.reason || '配对失败。')
       return { ok: true, message: out.message || '配对成功', ...(await devicesPayload()) }
+    }
+    if (op === 'set_port') {
+      if (typeof setFabricPort !== 'function') throw httpError(500, 'unavailable', '当前环境不支持修改端口。')
+      const raw = body.port
+      let port = null
+      if (raw !== null && raw !== undefined && raw !== '') {
+        const n = Number(raw)
+        if (!Number.isInteger(n) || n < 1024 || n > 65535) throw httpError(400, 'invalid-port', '端口必须是 1024–65535 的整数；留空恢复默认 45869。')
+        port = n
+      }
+      const out = await setFabricPort(port)
+      if (!out || out.status !== 'completed') throw httpError(400, 'port-failed', out?.reason || '端口修改失败。')
+      return { ok: true, message: '端口已设为 ' + out.port + '；对端设备会在广播后自动使用新端口。', ...(await devicesPayload()) }
     }
     if (op === 'unpair') {
       const to = typeof body.to === 'string' ? body.to.trim() : ''

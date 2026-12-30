@@ -1,6 +1,6 @@
 // packages/dsh-session-manager/src/index.js
 import { randomUUID as randomUUID4 } from "node:crypto";
-import { basename, dirname as dirname4, isAbsolute, join as join4, resolve, sep } from "node:path";
+import { basename as basename2, dirname as dirname4, isAbsolute, join as join4, resolve, sep } from "node:path";
 import { execFile } from "node:child_process";
 import { mkdir, open, readdir, rm, stat } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
@@ -391,8 +391,9 @@ var Ledger = class {
 };
 
 // packages/core/src/fabric.js
-import { promises as fs3 } from "node:fs";
-import { join as join3, dirname as dirname3 } from "node:path";
+import { promises as fs3, createReadStream, createWriteStream } from "node:fs";
+import { join as join3, dirname as dirname3, basename } from "node:path";
+import { Transform, Readable, pipeline } from "node:stream";
 import { createServer, request as httpRequest } from "node:http";
 import { createSocket } from "node:dgram";
 import { hostname } from "node:os";
@@ -507,6 +508,67 @@ var OFFER_WAIT_MS = 2500;
 var MAX_BODY = 1024 * 1024;
 function fabricDir(env = process.env) {
   return join3(dirname3(defaultLedgerPath(env)), "fabric");
+}
+var INBOX_DIR_NAME = "session-manager-inbox";
+async function setFabricConfig(env, patch = {}) {
+  const dir = fabricDir(env);
+  await fs3.mkdir(dir, { recursive: true, mode: 448 });
+  let current = {};
+  try {
+    current = JSON.parse(await fs3.readFile(join3(dir, "config.json"), "utf8")) || {};
+  } catch {
+  }
+  const next = { ...current, ...patch };
+  if (next.httpPort === null || next.httpPort === void 0) delete next.httpPort;
+  await atomicWrite(join3(dir, "config.json"), next);
+  return next;
+}
+async function readFabricConfig(env) {
+  try {
+    return JSON.parse(await fs3.readFile(join3(fabricDir(env), "config.json"), "utf8")) || {};
+  } catch {
+    return {};
+  }
+}
+function safeFilename(value) {
+  let name2 = basename(String(value || "").replace(/\\/g, "/")).replace(/[\u0000-\u001f]/g, "").trim();
+  if (!name2 || name2 === "." || name2 === "..") name2 = "file";
+  if (name2.length > 200) {
+    const ext = name2.slice(name2.lastIndexOf("."));
+    name2 = name2.slice(0, 200 - Math.min(20, ext.length)) + (ext.length <= 20 ? ext : "");
+  }
+  return name2;
+}
+async function uniqueFilePath(dir, name2) {
+  const dot = name2.lastIndexOf(".");
+  const stem = dot > 0 ? name2.slice(0, dot) : name2;
+  const ext = dot > 0 ? name2.slice(dot) : "";
+  for (let i = 0; i < 1e3; i += 1) {
+    const candidate = i === 0 ? name2 : stem + " (" + i + ")" + ext;
+    const full = join3(dir, candidate);
+    let exists = true;
+    try {
+      await fs3.stat(full);
+    } catch (error) {
+      if (error?.code === "ENOENT") exists = false;
+      else throw error;
+    }
+    if (!exists) return { filename: candidate, path: full };
+  }
+  const fallback = stem + "-" + Date.now() + ext;
+  return { filename: fallback, path: join3(dir, fallback) };
+}
+function fileSharedKey(identity, peer, transferId) {
+  const secret = diffieHellman({
+    privateKey: createPrivateKey(identity.x25519.privateKey),
+    publicKey: createPublicKey(peer.xPublicKey)
+  });
+  const info = [identity.deviceId, peer.id].sort().join("|");
+  return Buffer.from(hkdfSync("sha256", secret, Buffer.from(FABRIC_PROTOCOL + "|file|" + transferId), Buffer.from(info + "|file"), 32));
+}
+function headerOf(req, name2) {
+  const raw = req.headers?.[name2];
+  return Array.isArray(raw) ? String(raw[0] ?? "") : String(raw ?? "");
 }
 function portFromEnv(value, fallback) {
   const n = Number(value);
@@ -706,12 +768,18 @@ function parseAddress(value) {
   if (!Number.isInteger(port) || port < 1 || port > 65535) return null;
   return { host: m[1], port };
 }
-async function createFabric({ env = process.env, handlers = {} } = {}) {
+async function createFabric({ env = process.env, handlers = {}, httpPort: httpPortOpt } = {}) {
   const dir = fabricDir(env);
   await fs3.mkdir(dir, { recursive: true, mode: 448 });
   const identity = await loadOrCreateIdentity(dir, env);
   let trusted = await loadTrusted(dir);
   const replay = /* @__PURE__ */ new Map();
+  const pendingFiles = /* @__PURE__ */ new Map();
+  const cfg = await readFabricConfig(env);
+  let chosenPort = null;
+  if (httpPortOpt !== void 0 && httpPortOpt !== null) chosenPort = Number(httpPortOpt);
+  else if (env.DSH_SESSION_MANAGER_FABRIC_PORT !== void 0 && env.DSH_SESSION_MANAGER_FABRIC_PORT !== "") chosenPort = Number(env.DSH_SESSION_MANAGER_FABRIC_PORT);
+  else if (Number.isInteger(cfg.httpPort) && cfg.httpPort > 0 && cfg.httpPort < 65536) chosenPort = cfg.httpPort;
   let pairing = null;
   let httpServer = null;
   let udpSocket = null;
@@ -840,6 +908,22 @@ async function createFabric({ env = process.env, handlers = {} } = {}) {
         result = await handler(message.params || {}, { id: found.id, name: found.name, platform: found.platform });
       } catch (error) {
         errorText2 = String(error?.message || error);
+      }
+    }
+    if (!errorText2 && message.method === "file_offer" && result && result.status === "completed" && typeof result.dir === "string") {
+      const params = message.params || {};
+      const size = Number(params.size);
+      if (!Number.isFinite(size) || size < 0) {
+        result = { status: "failed", reason: "\u6587\u4EF6\u5927\u5C0F\u65E0\u6548\u3002" };
+      } else {
+        const now = Date.now();
+        for (const [k, v] of pendingFiles) {
+          if (v.expiresAt < now) pendingFiles.delete(k);
+        }
+        const transferId = "tr-" + randomUUID3();
+        const filename = safeFilename(params.name || result.filename || "file");
+        pendingFiles.set(transferId, { dir: result.dir, filename, size, fromId: found.id, createdAt: now, expiresAt: now + 10 * 60 * 1e3 });
+        result = { ...result, transfer_id: transferId, filename };
       }
     }
     let reply;
@@ -1020,6 +1104,133 @@ async function createFabric({ env = process.env, handlers = {} } = {}) {
   function dropStalePeers() {
     trusted = trusted.filter((d) => d && d.id && d.edPublicKey && d.xPublicKey);
   }
+  async function handleFileUpload(req, res) {
+    const url = new URL(req.url, "http://localhost");
+    const transferId = url.searchParams.get("transferId") || "";
+    const fromId = headerOf(req, "x-fabric-from");
+    const ts = Number(headerOf(req, "x-fabric-ts"));
+    const sig = headerOf(req, "x-fabric-sig");
+    const peer = trusted.find((d) => d.id === fromId);
+    if (!peer) {
+      sendJson(res, 403, { ok: false, error: "\u8BBE\u5907\u672A\u914D\u5BF9\u3002" });
+      return;
+    }
+    if (!transferId || !Number.isFinite(ts) || Math.abs(Date.now() - ts) > 5 * 60 * 1e3) {
+      sendJson(res, 403, { ok: false, error: "\u6587\u4EF6\u4F20\u8F93\u51ED\u636E\u65E0\u6548\u6216\u5DF2\u8FC7\u671F\u3002" });
+      return;
+    }
+    let verified = false;
+    try {
+      verified = cryptoVerify(null, Buffer.from(FABRIC_PROTOCOL + "|file|" + fromId + "|" + transferId + "|" + String(ts)), createPublicKey(peer.edPublicKey), Buffer.from(sig, "base64"));
+    } catch {
+    }
+    if (!verified) {
+      sendJson(res, 403, { ok: false, error: "\u6587\u4EF6\u4F20\u8F93\u7B7E\u540D\u6821\u9A8C\u5931\u8D25\u3002" });
+      return;
+    }
+    const pending = pendingFiles.get(transferId);
+    if (!pending || pending.fromId !== fromId || pending.expiresAt < Date.now()) {
+      sendJson(res, 404, { ok: false, error: "\u4F20\u8F93\u4E0D\u5B58\u5728\u6216\u5DF2\u8FC7\u671F\u3002" });
+      return;
+    }
+    pendingFiles.delete(transferId);
+    peer.lastSeenAt = Date.now();
+    void persistSafe();
+    try {
+      req.setTimeout(0);
+    } catch {
+    }
+    let target = null;
+    let tmpPath = "";
+    try {
+      await fs3.mkdir(pending.dir, { recursive: true });
+      target = await uniqueFilePath(pending.dir, pending.filename);
+      tmpPath = join3(pending.dir, "." + target.filename + ".part-" + randomUUID3());
+      const iterator = req[Symbol.asyncIterator]();
+      let head = Buffer.alloc(0);
+      while (head.length < 12) {
+        const part = await iterator.next();
+        if (part.done) break;
+        head = Buffer.concat([head, part.value]);
+      }
+      if (head.length < 12) {
+        sendJson(res, 400, { ok: false, error: "\u6587\u4EF6\u6D41\u7F3A\u5C11 nonce\u3002" });
+        try {
+          await fs3.unlink(tmpPath);
+        } catch {
+        }
+        ;
+        return;
+      }
+      const nonce = head.subarray(0, 12);
+      const leftover = head.subarray(12);
+      const key = fileSharedKey(identity, peer, transferId);
+      const decipher = createDecipheriv("aes-256-gcm", key, nonce);
+      decipher.setAAD(Buffer.from(FABRIC_PROTOCOL + "|file|" + fromId + "|" + identity.deviceId + "|" + transferId));
+      const hash = createHash("sha256");
+      let total = 0;
+      const tag = Buffer.alloc(0);
+      const decryptTap = new Transform({
+        transform(chunk, _enc, cb) {
+          try {
+            let buf = this._tag.length ? Buffer.concat([this._tag, chunk]) : chunk;
+            if (buf.length <= 16) {
+              this._tag = buf;
+              cb();
+              return;
+            }
+            const body = buf.subarray(0, buf.length - 16);
+            this._tag = buf.subarray(buf.length - 16);
+            const out = this._dec.update(body);
+            if (out.length) {
+              hash.update(out);
+              total += out.length;
+              this.push(out);
+            }
+            cb();
+          } catch (error) {
+            cb(error);
+          }
+        },
+        flush(cb) {
+          try {
+            this._dec.setAuthTag(this._tag);
+            const out = this._dec.final();
+            if (out.length) {
+              hash.update(out);
+              total += out.length;
+              this.push(out);
+            }
+            cb();
+          } catch (error) {
+            cb(error);
+          }
+        }
+      });
+      decryptTap._dec = decipher;
+      decryptTap._tag = tag;
+      const source = Readable.from((async function* () {
+        if (leftover.length) yield leftover;
+        for await (const chunk of iterator) yield chunk;
+      })());
+      await new Promise((resolve2, reject) => {
+        pipeline(source, decryptTap, createWriteStream(tmpPath), (error) => error ? reject(error) : resolve2());
+      });
+      if (pending.size > 0 && total !== pending.size) throw Object.assign(new Error("\u6587\u4EF6\u5927\u5C0F\u4E0D\u7B26\uFF1A\u671F\u671B " + pending.size + "\uFF0C\u6536\u5230 " + total), { code: "FABRIC_SIZE" });
+      await fs3.rename(tmpPath, target.path);
+      tmpPath = "";
+      const digest = hash.digest("hex");
+      sendJson(res, 200, { ok: true, path: target.path, filename: target.filename, dir: pending.dir, sha256: digest, size: total });
+    } catch (error) {
+      if (tmpPath) {
+        try {
+          await fs3.unlink(tmpPath);
+        } catch {
+        }
+      }
+      sendJson(res, 400, { ok: false, error: "\u6587\u4EF6\u63A5\u6536\u5931\u8D25\uFF1A" + String(error?.message || error) });
+    }
+  }
   async function start() {
     if (stopping) return;
     httpServer = createServer((req, res) => {
@@ -1027,6 +1238,7 @@ async function createFabric({ env = process.env, handlers = {} } = {}) {
         try {
           if (req.method === "POST" && req.url === "/fabric/pair") return await handlePairSecure(req, res);
           if (req.method === "POST" && req.url === "/fabric/rpc") return await handleRpc(req, res);
+          if (req.method === "POST" && String(req.url).startsWith("/fabric/file")) return await handleFileUpload(req, res);
           if (req.method === "GET" && req.url === "/fabric/info") return sendJson(res, 200, { protocol: FABRIC_PROTOCOL, device: publicIdentity(identity, httpPort), pairing: Boolean(pairing && Date.now() <= pairing.expiresAt) });
           sendJson(res, 404, { error: "not found" });
         } catch (error) {
@@ -1039,8 +1251,9 @@ async function createFabric({ env = process.env, handlers = {} } = {}) {
     });
     await new Promise((resolve2, reject) => {
       httpServer.once("error", reject);
-      httpServer.listen(portFromEnv(env.DSH_SESSION_MANAGER_FABRIC_PORT, DEFAULT_HTTP_PORT), "0.0.0.0", resolve2);
+      httpServer.listen(Number.isInteger(chosenPort) && chosenPort >= 0 && chosenPort < 65536 ? chosenPort : DEFAULT_HTTP_PORT, "0.0.0.0", resolve2);
     });
+    httpServer.requestTimeout = 0;
     httpPort = httpServer.address().port;
     const discoveryPort = portFromEnv(env.DSH_SESSION_MANAGER_FABRIC_DISCOVERY_PORT, DEFAULT_DISCOVERY_PORT);
     udpSocket = createSocket({ type: "udp4", reuseAddr: true });
@@ -1066,6 +1279,7 @@ async function createFabric({ env = process.env, handlers = {} } = {}) {
   }
   async function stop() {
     stopping = true;
+    pendingFiles.clear();
     if (announceTimer) {
       clearInterval(announceTimer);
       announceTimer = null;
@@ -1107,6 +1321,123 @@ async function createFabric({ env = process.env, handlers = {} } = {}) {
     await persistSafe();
     return { status: "completed", removed: found.device.id, name: found.device.name };
   }
+  async function sendFile(ref, options = {}) {
+    const found = findTrusted(ref);
+    if (!found.ok) return { status: "unreachable", reason: found.reason };
+    const device = found.device;
+    if (!device.host || !device.port) return { status: "unreachable", reason: "\u8FD8\u4E0D\u77E5\u9053\u8BBE\u5907 " + (device.name || device.id) + " \u7684\u5730\u5740\uFF1B\u8BF7\u8BA9\u5B83\u5728\u5C40\u57DF\u7F51\u91CC\u5E7F\u64AD\u4E00\u6B21\uFF08\u6216\u91CD\u65B0\u914D\u5BF9\uFF09\u3002" };
+    const localPath = String(options.localPath || "");
+    let st;
+    try {
+      st = await fs3.stat(localPath);
+    } catch {
+      return { status: "failed", reason: "\u627E\u4E0D\u5230\u8981\u6295\u9012\u7684\u6587\u4EF6\uFF1A" + localPath };
+    }
+    if (!st.isFile()) return { status: "failed", reason: "\u4E0D\u662F\u666E\u901A\u6587\u4EF6\uFF1A" + localPath };
+    const name2 = safeFilename(options.name || basename(localPath));
+    const offer = await request(ref, "file_offer", {
+      name: name2,
+      size: st.size,
+      to: options.to,
+      workspace: options.workspace,
+      sessionId: options.sessionId || "",
+      title: options.title || ""
+    });
+    if (!offer || offer.status !== "completed" || !offer.transfer_id) {
+      return { ...offer || { status: "failed", reason: "\u5BF9\u7AEF\u6CA1\u6709\u63A5\u53D7\u6587\u4EF6\u6295\u9012\u3002" }, to: offer?.to || options.to || "" };
+    }
+    const transferId = offer.transfer_id;
+    const ts = Date.now();
+    let sig = "";
+    try {
+      sig = cryptoSign(null, Buffer.from(FABRIC_PROTOCOL + "|file|" + identity.deviceId + "|" + transferId + "|" + String(ts)), createPrivateKey(identity.ed25519.privateKey)).toString("base64");
+    } catch (error) {
+      return { status: "failed", reason: "\u7B7E\u540D\u6587\u4EF6\u4F20\u8F93\u51ED\u636E\u5931\u8D25\uFF1A" + String(error?.message || error) };
+    }
+    const key = fileSharedKey(identity, device, transferId);
+    const nonce = randomBytes(12);
+    const cipher = createCipheriv("aes-256-gcm", key, nonce);
+    cipher.setAAD(Buffer.from(FABRIC_PROTOCOL + "|file|" + identity.deviceId + "|" + device.id + "|" + transferId));
+    const hash = createHash("sha256");
+    const result = await new Promise((resolve2) => {
+      let settled = false;
+      const done = (value) => {
+        if (settled) return;
+        settled = true;
+        resolve2(value);
+      };
+      const req = httpRequest({
+        hostname: device.host,
+        port: device.port,
+        path: "/fabric/file?transferId=" + encodeURIComponent(transferId),
+        method: "POST",
+        headers: {
+          "content-type": "application/octet-stream",
+          "content-length": String(st.size + 12 + 16),
+          "x-fabric-from": identity.deviceId,
+          "x-fabric-ts": String(ts),
+          "x-fabric-sig": sig
+        }
+      }, (res) => {
+        const chunks = [];
+        res.on("data", (chunk) => chunks.push(chunk));
+        res.on("end", () => {
+          let json = null;
+          try {
+            json = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+          } catch {
+          }
+          if (res.statusCode < 200 || res.statusCode >= 300 || !json?.ok) {
+            done({ status: "failed", reason: "\u5BF9\u7AEF\u672A\u63A5\u53D7\u6587\u4EF6\uFF1A" + (json?.error || "HTTP " + res.statusCode) });
+            return;
+          }
+          const localHash = hash.digest("hex");
+          if (json.sha256 && json.sha256 !== localHash) {
+            done({ status: "failed", reason: "\u6587\u4EF6\u6821\u9A8C\u5931\u8D25\uFF1A\u63A5\u6536\u7AEF SHA-256 \u4E0E\u672C\u5730\u4E0D\u4E00\u81F4\uFF0C\u6587\u4EF6\u53EF\u80FD\u635F\u574F\u3002" });
+            return;
+          }
+          device.lastSeenAt = Date.now();
+          void persistSafe();
+          done({ status: "completed", filename: json.filename, path: json.path, dir: json.dir, size: json.size, sha256: localHash });
+        });
+        res.on("error", (error) => done({ status: "failed", reason: "\u8BFB\u53D6\u6587\u4EF6\u6295\u9012\u54CD\u5E94\u5931\u8D25\uFF1A" + String(error?.message || error) }));
+      });
+      req.setTimeout(30 * 60 * 1e3, () => {
+        req.destroy(Object.assign(new Error("\u6587\u4EF6\u4F20\u8F93\u8D85\u65F6\u3002"), { code: "FABRIC_FILE_TIMEOUT" }));
+      });
+      req.on("error", (error) => done({ status: error?.code === "FABRIC_FILE_TIMEOUT" ? "failed" : "unreachable", reason: "\u6587\u4EF6\u4F20\u8F93\u5931\u8D25\uFF1A" + String(error?.message || error) }));
+      req.write(nonce);
+      const read = createReadStream(localPath, { highWaterMark: 1 << 20 });
+      const taps = new Transform({
+        transform(chunk, _enc, cb) {
+          hash.update(chunk);
+          cb(null, chunk);
+        }
+      });
+      pipeline(read, taps, cipher, (error) => {
+        if (error) {
+          try {
+            req.destroy(error);
+          } catch {
+          }
+          done({ status: "failed", reason: "\u8BFB\u53D6\u672C\u5730\u6587\u4EF6\u5931\u8D25\uFF1A" + String(error?.message || error) });
+        }
+      });
+      cipher.on("end", () => {
+        try {
+          req.end(cipher.getAuthTag());
+        } catch (error) {
+          try {
+            req.destroy(error);
+          } catch {
+          }
+          done({ status: "failed", reason: "\u53D1\u9001\u6587\u4EF6\u5931\u8D25\uFF1A" + String(error?.message || error) });
+        }
+      });
+      cipher.pipe(req, { end: false });
+    });
+    return { ...result, to: offer.target || options.to || "", device: publicDevice(device) };
+  }
   return {
     dir,
     identity,
@@ -1121,6 +1452,7 @@ async function createFabric({ env = process.env, handlers = {} } = {}) {
     pairWithCode,
     unpair,
     request,
+    sendFile,
     start,
     stop,
     _debug: { dir, get trusted() {
@@ -1137,7 +1469,7 @@ var DEVICES_ROUTE_PATH = "/session-manager/devices";
 var MAX_BODY_BYTES = 4096;
 var RANK = { none: 0, contact: 1, manage: 2 };
 var CHOICES = ["none", ...LEVELS];
-function headerOf(req, name2) {
+function headerOf2(req, name2) {
   const raw = req.headers?.[name2];
   return Array.isArray(raw) ? raw[0] ?? "" : raw ?? "";
 }
@@ -1219,7 +1551,7 @@ function levelOrThrow(value) {
   if (!CHOICES.includes(value)) throw httpError(400, "invalid-level", "level \u53EA\u80FD\u662F none\u3001contact \u6216 manage\u3002");
   return value;
 }
-function createAccessService({ ledger, getMainRecords, syncAll, lookupTitles, targetExists, getFabric }) {
+function createAccessService({ ledger, getMainRecords, syncAll, lookupTitles, targetExists, getFabric, setFabricPort }) {
   async function titlesFor(ids) {
     const wanted = Array.from(new Set(ids.filter(Boolean)));
     if (wanted.length === 0) return /* @__PURE__ */ new Map();
@@ -1281,6 +1613,19 @@ function createAccessService({ ledger, getMainRecords, syncAll, lookupTitles, ta
       if (!out || out.status !== "completed") throw httpError(400, "pair-failed", out?.reason || "\u914D\u5BF9\u5931\u8D25\u3002");
       return { ok: true, message: out.message || "\u914D\u5BF9\u6210\u529F", ...await devicesPayload() };
     }
+    if (op === "set_port") {
+      if (typeof setFabricPort !== "function") throw httpError(500, "unavailable", "\u5F53\u524D\u73AF\u5883\u4E0D\u652F\u6301\u4FEE\u6539\u7AEF\u53E3\u3002");
+      const raw = body.port;
+      let port = null;
+      if (raw !== null && raw !== void 0 && raw !== "") {
+        const n = Number(raw);
+        if (!Number.isInteger(n) || n < 1024 || n > 65535) throw httpError(400, "invalid-port", "\u7AEF\u53E3\u5FC5\u987B\u662F 1024\u201365535 \u7684\u6574\u6570\uFF1B\u7559\u7A7A\u6062\u590D\u9ED8\u8BA4 45869\u3002");
+        port = n;
+      }
+      const out = await setFabricPort(port);
+      if (!out || out.status !== "completed") throw httpError(400, "port-failed", out?.reason || "\u7AEF\u53E3\u4FEE\u6539\u5931\u8D25\u3002");
+      return { ok: true, message: "\u7AEF\u53E3\u5DF2\u8BBE\u4E3A " + out.port + "\uFF1B\u5BF9\u7AEF\u8BBE\u5907\u4F1A\u5728\u5E7F\u64AD\u540E\u81EA\u52A8\u4F7F\u7528\u65B0\u7AEF\u53E3\u3002", ...await devicesPayload() };
+    }
     if (op === "unpair") {
       const to = typeof body.to === "string" ? body.to.trim() : "";
       if (!to) throw httpError(400, "invalid-device", "\u7F3A\u5C11\u8981\u89E3\u9664\u914D\u5BF9\u7684\u8BBE\u5907\u3002");
@@ -1308,7 +1653,7 @@ function createAccessService({ ledger, getMainRecords, syncAll, lookupTitles, ta
       res.end();
       return 405;
     }
-    const contentType = headerOf(req, "content-type").split(";", 1)[0]?.trim().toLowerCase();
+    const contentType = headerOf2(req, "content-type").split(";", 1)[0]?.trim().toLowerCase();
     if (contentType !== "application/json") return sendJson2(res, 415, { ok: false, error: { code: "unsupported-media-type", message: "content-type \u5FC5\u987B\u662F application/json\u3002" } });
     try {
       return sendJson2(res, 200, await changeDevices(await readJsonBody(req)));
@@ -1459,7 +1804,7 @@ function createAccessService({ ledger, getMainRecords, syncAll, lookupTitles, ta
       res.end();
       return 405;
     }
-    const contentType = headerOf(req, "content-type").split(";", 1)[0]?.trim().toLowerCase();
+    const contentType = headerOf2(req, "content-type").split(";", 1)[0]?.trim().toLowerCase();
     if (contentType !== "application/json") return sendJson2(res, 415, { ok: false, error: { code: "unsupported-media-type", message: "content-type \u5FC5\u987B\u662F application/json\u3002" } });
     try {
       const result = await change(await readJsonBody(req));
@@ -1506,7 +1851,7 @@ function createAccessService({ ledger, getMainRecords, syncAll, lookupTitles, ta
       res.end();
       return 405;
     }
-    const contentType = headerOf(req, "content-type").split(";", 1)[0]?.trim().toLowerCase();
+    const contentType = headerOf2(req, "content-type").split(";", 1)[0]?.trim().toLowerCase();
     if (contentType !== "application/json") return sendJson2(res, 415, { ok: false, error: { code: "unsupported-media-type", message: "content-type \u5FC5\u987B\u662F application/json\u3002" } });
     try {
       return sendJson2(res, 200, await changeSettings(await readJsonBody(req)));
@@ -2093,27 +2438,33 @@ function apply(ctx) {
   const ledger = new Ledger({ path: defaultLedgerPath(process.env) });
   let fabric = null;
   let fabricStarting = null;
-  if (!process.env.DSH_SESSION_MANAGER_DISABLE_FABRIC) {
-    fabricStarting = (async () => {
-      const created = await createFabric({
-        env: process.env,
-        handlers: {
-          manage: async (params, from) => await handleRemoteDeviceManage(params, from),
-          task: async (params, from) => await handleRemoteDeviceTask(params, from)
-        }
-      });
+  let fabricError = "";
+  const fabricHandlers = {
+    manage: async (params, from) => await handleRemoteDeviceManage(params, from),
+    task: async (params, from) => await handleRemoteDeviceTask(params, from),
+    file_offer: async (params, from) => await handleRemoteDeviceFileOffer(params, from)
+  };
+  function startFabric(httpPort) {
+    return (async () => {
+      const options = { env: process.env, handlers: fabricHandlers };
+      if (httpPort !== void 0 && httpPort !== null) options.httpPort = httpPort;
+      const created = await createFabric(options);
       await created.start();
       fabric = created;
+      fabricError = "";
       try {
         if (typeof ctx.provide === "function") ctx.provide("sessionManagerFabric", created);
       } catch {
       }
       return created;
     })().catch((error) => {
+      fabricError = errorText(error);
       logWarn("session-manager: \u542F\u52A8\u5C40\u57DF\u7F51\u8BBE\u5907\u670D\u52A1\u5931\u8D25\uFF08\u8BBE\u5907\u76F8\u5173\u529F\u80FD\u4E0D\u53EF\u7528\uFF09", error);
+      fabric = null;
       return null;
     });
   }
+  if (!process.env.DSH_SESSION_MANAGER_DISABLE_FABRIC) fabricStarting = startFabric();
   async function ensureFabric() {
     if (fabric) return fabric;
     if (fabricStarting) {
@@ -2123,6 +2474,27 @@ function apply(ctx) {
       }
     }
     return fabric;
+  }
+  async function setFabricPort(port) {
+    if (process.env.DSH_SESSION_MANAGER_DISABLE_FABRIC) return fail("\u8BBE\u5907\u670D\u52A1\u5DF2\u88AB\u7981\u7528\uFF0C\u4E0D\u80FD\u4FEE\u6539\u7AEF\u53E3\u3002");
+    const previous = fabric;
+    if (previous) {
+      try {
+        await previous.stop();
+      } catch {
+      }
+    }
+    fabric = null;
+    fabricStarting = null;
+    try {
+      await setFabricConfig(process.env, { httpPort: port === null || port === void 0 ? null : port });
+    } catch (error) {
+      return fail("\u4FDD\u5B58\u7AEF\u53E3\u8BBE\u7F6E\u5931\u8D25\uFF1A" + errorText(error));
+    }
+    fabricStarting = startFabric(port === null || port === void 0 ? void 0 : port);
+    const started = await fabricStarting;
+    if (!started) return fail("\u8BBE\u5907\u670D\u52A1\u542F\u52A8\u5931\u8D25\uFF08\u7AEF\u53E3\u53EF\u80FD\u88AB\u5176\u4ED6\u7A0B\u5E8F\u5360\u7528\uFF09\uFF1A" + (fabricError || "\u672A\u77E5\u539F\u56E0"));
+    return { status: "completed", port: started.publicIdentity().httpPort };
   }
   const visible = /* @__PURE__ */ new WeakMap();
   const toolMap = /* @__PURE__ */ new Map();
@@ -2236,7 +2608,7 @@ function apply(ctx) {
         cwd: header.cwd || "",
         runtime: "dsh",
         workspaceId: workspace?.id ? String(workspace.id) : "",
-        workspace: workspace?.title || (header.cwd ? basename(header.cwd) : ""),
+        workspace: workspace?.title || (header.cwd ? basename2(header.cwd) : ""),
         workspacePath: workspaceMainDirectory(workspace) || header.cwd || "",
         // The real agent registry is authoritative; sessionQuery raw.live can
         // outlive the agent after a plugin reload (stale ghost).
@@ -2258,7 +2630,7 @@ function apply(ctx) {
           cwd,
           runtime: "claude",
           workspaceId: "",
-          workspace: cwd ? basename(cwd) : "",
+          workspace: cwd ? basename2(cwd) : "",
           workspacePath: cwd,
           live: presence.live !== false,
           running: false,
@@ -2283,7 +2655,7 @@ function apply(ctx) {
         cwd,
         runtime: "claude",
         workspaceId: "",
-        workspace: row.workspace || (cwd ? basename(cwd) : ""),
+        workspace: row.workspace || (cwd ? basename2(cwd) : ""),
         workspacePath: row.workspacePath || cwd,
         live: Boolean(row.live || prior?.live),
         running: Boolean(row.running || prior?.running),
@@ -2348,7 +2720,7 @@ function apply(ctx) {
   function workspaceMatches(record, query) {
     const q = norm(query);
     if (!q) return true;
-    return [record.workspaceId, record.workspace, record.workspacePath, record.cwd, basename(record.workspacePath || "")].some((value) => norm(value).includes(q));
+    return [record.workspaceId, record.workspace, record.workspacePath, record.cwd, basename2(record.workspacePath || "")].some((value) => norm(value).includes(q));
   }
   async function resolveTarget({ to, workspace }) {
     if (typeof to !== "string" || !to.trim()) return { ok: false, out: fail("\u7F3A\u5C11 to\uFF1A\u8BF7\u7ED9\u76EE\u6807\u4E3B\u4F1A\u8BDD\u7684\u7A33\u5B9A ID \u6216\u552F\u4E00\u6807\u9898\u3002") };
@@ -2392,7 +2764,7 @@ function apply(ctx) {
         if (isAbsolute(workspaceArg)) {
           try {
             await mkdir(workspaceArg, { recursive: true });
-            const created = await ctx.workspaceRegistry.create(workspaceArg, basename(workspaceArg));
+            const created = await ctx.workspaceRegistry.create(workspaceArg, basename2(workspaceArg));
             if (created && created.id !== void 0) return { ok: true, workspace: created };
           } catch (error) {
             return { ok: false, out: fail("\u6CA1\u6709\u627E\u5230\u5DE5\u4F5C\u533A\uFF0C\u4E5F\u65E0\u6CD5\u628A\u8FD9\u4E2A\u7EDD\u5BF9\u76EE\u5F55\u6CE8\u518C\u4E3A DSH \u5DE5\u4F5C\u533A\uFF1A" + errorText(error)) };
@@ -3407,8 +3779,6 @@ function apply(ctx) {
       if (auth.remote?.deviceTrusted) return fail("\u4E0D\u652F\u6301\u94FE\u5F0F\u8DE8\u8BBE\u5907\u8F6C\u53D1\u3002");
       const service = await ensureFabric();
       if (!service) return { status: "unsupported", reason: "\u672C\u673A\u5C40\u57DF\u7F51\u8BBE\u5907\u670D\u52A1\u6CA1\u6709\u542F\u52A8\uFF08\u53EF\u80FD\u88AB\u7981\u7528\uFF09\uFF1B\u4E0D\u80FD\u8DE8\u8BBE\u5907\u53D1\u9001\u3002" };
-      const rest = { ...args };
-      delete rest.device;
       let title = auth.remote?.fromTitle || "";
       if (!title && auth.agent?.session?.id) {
         try {
@@ -3416,6 +3786,20 @@ function apply(ctx) {
         } catch {
         }
       }
+      let message2 = args.message;
+      const localFiles = Array.isArray(fileCheck.paths) ? fileCheck.paths : [];
+      const delivered = [];
+      for (const localPath of localFiles) {
+        const sent = await service.sendFile(args.device, { localPath, to: args.to, workspace: args.workspace, sessionId: auth.actorKey, title });
+        if (sent.status !== "completed") return { status: sent.status || "failed", reason: "\u8DE8\u8BBE\u5907\u6295\u9012\u6587\u4EF6\u5931\u8D25\uFF08" + localPath + "\uFF09\uFF1A" + (sent.reason || sent.status || "\u672A\u77E5\u539F\u56E0"), to: args.to };
+        delivered.push(sent);
+      }
+      if (delivered.length) {
+        message2 += "\n\n\u3010\u8DE8\u8BBE\u5907\u6587\u4EF6 \xB7 \u5DF2\u6295\u9012\u5230\u76EE\u6807\u4F1A\u8BDD\u5DE5\u4F5C\u533A\uFF08" + INBOX_DIR_NAME + "\uFF09\u3011\n" + delivered.map((item) => "- " + item.path).join("\n") + "\n\u53EF\u4EE5\u76F4\u63A5\u8BFB\u53D6\u8FD9\u4E9B\u8DEF\u5F84\u3002";
+      }
+      const rest = { ...args, message: message2 };
+      delete rest.device;
+      delete rest.files;
       return await service.request(args.device, "task", { args: rest, sessionId: auth.actorKey, title });
     }
     const resolved = await resolveTarget({ to: args.to, workspace: args.workspace });
@@ -3775,7 +4159,7 @@ function apply(ctx) {
         const dir = workspaceMainDirectory(workspace);
         return {
           id: String(workspace.id),
-          title: workspace.title || (dir ? basename(dir) : ""),
+          title: workspace.title || (dir ? basename2(dir) : ""),
           path: dir,
           updated_at: workspace.updatedAt ?? null,
           session_count: list.length,
@@ -3785,7 +4169,7 @@ function apply(ctx) {
         };
       }),
       claude_workspaces: [...claudeGroups].map(([path5, list]) => ({
-        title: path5 ? basename(path5) : "",
+        title: path5 ? basename2(path5) : "",
         path: path5,
         runtime: "claude",
         session_count: list.length,
@@ -3795,7 +4179,7 @@ function apply(ctx) {
         sessions: list.map(pub)
       })),
       claude_desktop_workspaces: [...desktopGroups].map(([path5, list]) => ({
-        title: path5 ? basename(path5) : "",
+        title: path5 ? basename2(path5) : "",
         path: path5,
         runtime: "claude",
         source: "claude-desktop-local-index",
@@ -3858,7 +4242,7 @@ function apply(ctx) {
       } catch (error) {
         if (error?.code !== "ENOENT") return { ok: false, out: fail("workspace \u8DEF\u5F84\u4E0D\u53EF\u7528\uFF1A" + cwd + "\uFF1A" + errorText(error)) };
       }
-      return { ok: true, cwd, workspaceTitle: basename(cwd), workspaceId: "" };
+      return { ok: true, cwd, workspaceTitle: basename2(cwd), workspaceId: "" };
     }
     const resolved = await resolveWorkspaceForCreate(workspaceArg, agent);
     if (!resolved.ok) return resolved;
@@ -3866,7 +4250,7 @@ function apply(ctx) {
     return {
       ok: true,
       cwd: dir,
-      workspaceTitle: resolved.workspace.title || basename(dir),
+      workspaceTitle: resolved.workspace.title || basename2(dir),
       workspaceId: String(resolved.workspace.id)
     };
   }
@@ -4100,7 +4484,7 @@ function apply(ctx) {
         id: targetId,
         title: actual.title || "",
         runtime: "dsh",
-        workspace: workspace.title || basename(workspaceDir),
+        workspace: workspace.title || basename2(workspaceDir),
         workspaceId: String(workspace.id),
         workspacePath: workspaceDir,
         live: true,
@@ -4667,7 +5051,7 @@ function apply(ctx) {
     claudeRowsAt = 0;
     const rec = await mainRecordById(created.session.id);
     if (rec) return rec;
-    return { id: created.session.id, rawId: created.session.rawId || created.session.id.slice(7), runtime: "claude", title: title || "", cwd, workspace: basename(cwd), workspaceId: "", workspacePath: cwd };
+    return { id: created.session.id, rawId: created.session.rawId || created.session.id.slice(7), runtime: "claude", title: title || "", cwd, workspace: basename2(cwd), workspaceId: "", workspacePath: cwd };
   }
   async function waitClaudeTranscriptReply({ file, requestId, offset, anyUser = false, timeoutMs }) {
     let seen = false;
@@ -4916,7 +5300,7 @@ function apply(ctx) {
             cwd: presence.cwd || "",
             runtime: "claude",
             workspaceId: "",
-            workspace: presence.cwd ? basename(presence.cwd) : "",
+            workspace: presence.cwd ? basename2(presence.cwd) : "",
             workspacePath: presence.cwd || "",
             live: presence.live !== false,
             running: false,
@@ -4933,7 +5317,7 @@ function apply(ctx) {
             cwd,
             runtime: "claude",
             workspaceId: row?.workspaceId ?? "",
-            workspace: row?.workspace || prior?.workspace || (cwd ? basename(cwd) : ""),
+            workspace: row?.workspace || prior?.workspace || (cwd ? basename2(cwd) : ""),
             workspacePath: row?.workspacePath || prior?.workspacePath || cwd,
             live: Boolean(row?.live || prior?.live),
             running: Boolean(row?.running || prior?.running),
@@ -5283,6 +5667,27 @@ function apply(ctx) {
     const fromTitle = String(params.title || fromDevice.name || "\u8FDC\u7A0B\u8BBE\u5907\u4F1A\u8BDD");
     return await manageHandler(a, { remote: { fromId, fromTitle, deviceTrusted: true, device: { id: fromDevice.id, name: fromDevice.name } } });
   }
+  async function handleRemoteDeviceFileOffer(params, fromDevice) {
+    if (!isPlainObject2(params) || typeof params.to !== "string" || !params.to.trim()) return fail("\u8DE8\u8BBE\u5907\u6587\u4EF6\u7F3A\u5C11\u76EE\u6807\u4F1A\u8BDD to\u3002");
+    const resolved = await resolveTarget({ to: params.to, workspace: params.workspace });
+    if (!resolved.ok) return resolved.out;
+    const target = resolved.record;
+    let cwd = String(target.cwd || "");
+    if (!cwd) {
+      try {
+        cwd = String(ctx.agents.get(target.rawId)?.session?.header?.cwd || "");
+      } catch {
+      }
+    }
+    if (!cwd || !isAbsolute(cwd)) return fail("\u76EE\u6807\u4F1A\u8BDD\u6CA1\u6709\u53EF\u7528\u7684\u5DE5\u4F5C\u533A\u76EE\u5F55\uFF0C\u65E0\u6CD5\u6295\u9012\u6587\u4EF6\u3002");
+    try {
+      const st = await stat(cwd);
+      if (!st.isDirectory()) return fail("\u76EE\u6807\u4F1A\u8BDD\u7684\u5DE5\u4F5C\u533A\u8DEF\u5F84\u4E0D\u662F\u6587\u4EF6\u5939\uFF1A" + cwd);
+    } catch {
+      return fail("\u76EE\u6807\u4F1A\u8BDD\u7684\u5DE5\u4F5C\u533A\u76EE\u5F55\u4E0D\u5B58\u5728\uFF1A" + cwd);
+    }
+    return { status: "completed", dir: join4(cwd, INBOX_DIR_NAME), target: target.id, target_title: target.title || "" };
+  }
   async function handleRemoteDeviceTask(params, fromDevice) {
     const a = params?.args;
     if (!isPlainObject2(a) || typeof a.to !== "string" || typeof a.message !== "string") return fail("\u8FDC\u7A0B\u4EFB\u52A1\u7F3A\u5C11\u6709\u6548\u7684 to/message\u3002");
@@ -5399,7 +5804,7 @@ function apply(ctx) {
   };
   const sessionTask = {
     name: "session_task",
-    description: "\u5411\u53E6\u4E00\u4E2A\u4E3B\u4F1A\u8BDD\uFF08DSH \u6216\u5DF2\u63A5\u5165\u7684 Claude Code\uFF0C\u53EF\u8DE8\u5DE5\u4F5C\u533A\uFF09\u53D1\u4E00\u6761\u5177\u4F53\u8BF7\u6C42\u6216\u544A\u77E5\u3002files \u53EF\u9009\uFF1A\u9644\u4E0A\u540C\u673A\u7EDD\u5BF9\u8DEF\u5F84\u6570\u7EC4\uFF08\u6700\u591A 20 \u4E2A\uFF09\uFF0C\u53EA\u4F20\u5730\u5740\u4E0D\u590D\u5236\u6587\u4EF6\uFF0C\u8BA9\u76EE\u6807\u76F4\u63A5\u8BFB\u3002to \u7528\u7A33\u5B9A ID \u6216\u552F\u4E00\u6807\u9898\uFF1B\u7ED3\u679C\u6A21\u7CCA\u4F1A\u8FD4\u56DE candidates \u4E14\u4E0D\u53D1\u9001\u3002expect_reply \u9ED8\u8BA4 true\uFF1ADSH \u76EE\u6807\u672C\u8F6E\u7ED3\u675F\u53EF\u76F4\u63A5\u8FD4\u56DE\u6700\u7EC8\u7B54\u590D\uFF1B\u8D85\u65F6\u6216\u8DE8\u5BBF\u4E3B\u65F6\u8FD4\u56DE accepted \u548C request_id\uFF0C\u4E0D\u7528\u8F6E\u8BE2\u6216\u91CD\u53D1\uFF0C\u5BBF\u4E3B\u4F1A\u9001\u4E00\u6B21\u53EF\u89C1\u56DE\u6267\u3002\u6536\u5230 accepted \u540E\u8BF7\u5148\u7ED3\u675F\u672C\u8F6E\uFF0C\u7B49\u5BBF\u4E3B\u628A\u56DE\u6267\u4F5C\u4E3A\u4E0B\u4E00\u6761\u6D88\u606F\u9001\u6765\u518D\u7EE7\u7EED\uFF0C\u4E0D\u8981\u5728\u540C\u4E00\u56DE\u5408 sleep \u7B49\u3002expect_reply=false \u6295\u9012\u6210\u529F\u5373 delivered\u3002\u82E5\u76EE\u6807\u662F\u88AB Claude Code \u684C\u9762\u7AEF\u7B49\u5916\u90E8\u8FDB\u7A0B\u5360\u7528\u3001live:false \u7684 Claude \u4F1A\u8BDD\uFF0C\u4F1A\u81EA\u52A8\u901A\u8FC7 Claude Code \u539F\u751F peer socket \u6295\u9012\uFF1A\u6709\u53EF\u8DDF\u8E2A transcript \u65F6\u8FD4\u56DE status=accepted\u3001via=claude-peer-socket\u3001reply_receipt:auto\uFF08\u6B63\u5E38\u7ED3\u675F\u672C\u8F6E\u7B49\u56DE\u6267\uFF09\uFF1B\u627E\u4E0D\u5230 transcript \u65F6\u8FD4\u56DE status=delivered\u3001reply_receipt:none\uFF0C\u6B64\u65F6\u56DE\u590D\u53EA\u51FA\u73B0\u5728\u76EE\u6807\u4F1A\u8BDD\u91CC\u3002\u53E6\u4E00\u53F0\u5DF2\u914D\u5BF9\u8BBE\u5907\u4E0A\u7684\u4F1A\u8BDD\uFF1A\u52A0 device=\u8BBE\u5907\u540D\u79F0\u6216\u8BBE\u5907 ID\uFF08\u5148\u7528 session_manage action=devices \u770B\u8BBE\u5907\uFF1Baction=pair \u914D\u5BF9\uFF09\uFF0Cto \u7528\u90A3\u53F0\u8BBE\u5907\u4E0A\u7684\u4F1A\u8BDD ID/\u6807\u9898\uFF1B\u8BF7\u6C42\u7528\u540C\u4E00\u5957\u8DE8\u4F1A\u8BDD\u8BED\u8A00\u9001\u5230\u5BF9\u7AEF\u5E76\u540C\u6B65\u7B49\u5F85\u7ED3\u679C\uFF08expect_reply=true \u65F6\u7B49\u5230\u5BF9\u7AEF\u672C\u5730\u8D85\u65F6/\u7B54\u590D\uFF1B\u5BF9\u7AEF\u8D85\u65F6\u8FD4\u56DE accepted\uFF0C\u4E0D\u8981\u91CD\u53D1\uFF09\u3002",
+    description: "\u5411\u53E6\u4E00\u4E2A\u4E3B\u4F1A\u8BDD\uFF08DSH \u6216\u5DF2\u63A5\u5165\u7684 Claude Code\uFF0C\u53EF\u8DE8\u5DE5\u4F5C\u533A\uFF09\u53D1\u4E00\u6761\u5177\u4F53\u8BF7\u6C42\u6216\u544A\u77E5\u3002files \u53EF\u9009\uFF1A\u9644\u4E0A\u540C\u673A\u7EDD\u5BF9\u8DEF\u5F84\u6570\u7EC4\uFF08\u6700\u591A 20 \u4E2A\uFF09\uFF0C\u53EA\u4F20\u5730\u5740\u4E0D\u590D\u5236\u6587\u4EF6\uFF0C\u8BA9\u76EE\u6807\u76F4\u63A5\u8BFB\u3002to \u7528\u7A33\u5B9A ID \u6216\u552F\u4E00\u6807\u9898\uFF1B\u7ED3\u679C\u6A21\u7CCA\u4F1A\u8FD4\u56DE candidates \u4E14\u4E0D\u53D1\u9001\u3002expect_reply \u9ED8\u8BA4 true\uFF1ADSH \u76EE\u6807\u672C\u8F6E\u7ED3\u675F\u53EF\u76F4\u63A5\u8FD4\u56DE\u6700\u7EC8\u7B54\u590D\uFF1B\u8D85\u65F6\u6216\u8DE8\u5BBF\u4E3B\u65F6\u8FD4\u56DE accepted \u548C request_id\uFF0C\u4E0D\u7528\u8F6E\u8BE2\u6216\u91CD\u53D1\uFF0C\u5BBF\u4E3B\u4F1A\u9001\u4E00\u6B21\u53EF\u89C1\u56DE\u6267\u3002\u6536\u5230 accepted \u540E\u8BF7\u5148\u7ED3\u675F\u672C\u8F6E\uFF0C\u7B49\u5BBF\u4E3B\u628A\u56DE\u6267\u4F5C\u4E3A\u4E0B\u4E00\u6761\u6D88\u606F\u9001\u6765\u518D\u7EE7\u7EED\uFF0C\u4E0D\u8981\u5728\u540C\u4E00\u56DE\u5408 sleep \u7B49\u3002expect_reply=false \u6295\u9012\u6210\u529F\u5373 delivered\u3002\u82E5\u76EE\u6807\u662F\u88AB Claude Code \u684C\u9762\u7AEF\u7B49\u5916\u90E8\u8FDB\u7A0B\u5360\u7528\u3001live:false \u7684 Claude \u4F1A\u8BDD\uFF0C\u4F1A\u81EA\u52A8\u901A\u8FC7 Claude Code \u539F\u751F peer socket \u6295\u9012\uFF1A\u6709\u53EF\u8DDF\u8E2A transcript \u65F6\u8FD4\u56DE status=accepted\u3001via=claude-peer-socket\u3001reply_receipt:auto\uFF08\u6B63\u5E38\u7ED3\u675F\u672C\u8F6E\u7B49\u56DE\u6267\uFF09\uFF1B\u627E\u4E0D\u5230 transcript \u65F6\u8FD4\u56DE status=delivered\u3001reply_receipt:none\uFF0C\u6B64\u65F6\u56DE\u590D\u53EA\u51FA\u73B0\u5728\u76EE\u6807\u4F1A\u8BDD\u91CC\u3002\u53E6\u4E00\u53F0\u5DF2\u914D\u5BF9\u8BBE\u5907\u4E0A\u7684\u4F1A\u8BDD\uFF1A\u52A0 device=\u8BBE\u5907\u540D\u79F0\u6216\u8BBE\u5907 ID\uFF08\u5148\u7528 session_manage action=devices \u770B\u8BBE\u5907\uFF1Baction=pair \u914D\u5BF9\uFF09\uFF0Cto \u7528\u90A3\u53F0\u8BBE\u5907\u4E0A\u7684\u4F1A\u8BDD ID/\u6807\u9898\uFF1B\u8BF7\u6C42\u7528\u540C\u4E00\u5957\u8DE8\u4F1A\u8BDD\u8BED\u8A00\u9001\u5230\u5BF9\u7AEF\u5E76\u540C\u6B65\u7B49\u5F85\u7ED3\u679C\uFF08expect_reply=true \u65F6\u7B49\u5230\u5BF9\u7AEF\u672C\u5730\u8D85\u65F6/\u7B54\u590D\uFF1B\u5BF9\u7AEF\u8D85\u65F6\u8FD4\u56DE accepted\uFF0C\u4E0D\u8981\u91CD\u53D1\uFF09\u3002files \u4E0E device \u4E00\u8D77\u7528\uFF1A\u6587\u4EF6\u4F1A\u5148\u7ECF\u52A0\u5BC6\u901A\u9053\u6D41\u5F0F\u6295\u9012\u5230\u76EE\u6807\u4F1A\u8BDD\u5DE5\u4F5C\u533A\u4E0B\u7684 session-manager-inbox/\uFF08\u81EA\u52A8\u521B\u5EFA\u3001\u91CD\u540D\u81EA\u52A8\u6539\u540D\u3001\u4E0D\u8986\u76D6\uFF09\uFF0C\u6D88\u606F\u91CC\u4F1A\u5E26\u4E0A\u8FDC\u7AEF\u6587\u4EF6\u8DEF\u5F84\u3002",
     parameters: {
       type: "object",
       properties: {
@@ -5504,7 +5909,7 @@ function apply(ctx) {
     }
   };
   ctx.effect(() => ctx.tools.include(registry), "session-manager: scoped session tools");
-  attachAccessRoutes(ctx, { ledger, getMainRecords, syncAll, lookupTitles: accessTitleHints, targetExists: accessTargetExists, getFabric: ensureFabric });
+  attachAccessRoutes(ctx, { ledger, getMainRecords, syncAll, lookupTitles: accessTitleHints, targetExists: accessTargetExists, getFabric: ensureFabric, setFabricPort });
   function captureAgentDisposer(id) {
     let live;
     try {

@@ -1,9 +1,11 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtemp, rm } from 'node:fs/promises'
+import { mkdtemp, rm, writeFile, readFile, stat } from 'node:fs/promises'
+import { createHash, randomBytes } from 'node:crypto'
+import net from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { createFabric } from '../src/fabric.js'
+import { createFabric, setFabricConfig } from '../src/fabric.js'
 
 async function makeEnv(name) {
   const dir = await mkdtemp(join(tmpdir(), 'sm-fabric-' + name + '-'))
@@ -54,3 +56,56 @@ test('局域网设备：配对码配对、双向加密 RPC、信任持久化、�
   assert.equal(un.status, 'completed')
   assert.equal(fb.listDevices().length, 0)
 })
+
+test('跨设备文件：流式投递到目标会话工作区的 inbox，重名不覆盖，SHA-256 校验一致；端口可配置', async t => {
+  const a = await makeEnv('文件甲')
+  const b = await makeEnv('文件乙')
+  const inboxA = join(a.dir, 'inboxA')
+  const inboxB = join(b.dir, 'inboxB')
+  const handlersA = { file_offer: async params => params.to === 'dsh:x' ? ({ status: 'completed', dir: inboxA, target: 'dsh:x', filename: params.name }) : ({ status: 'failed', reason: '没有找到匹配的主会话：' + params.to }) }
+  const handlersB = { file_offer: async params => ({ status: 'completed', dir: inboxB, target: 'dsh:y', filename: params.name }) }
+  const fa = await createFabric({ env: a.env, handlers: handlersA })
+  const fb = await createFabric({ env: b.env, handlers: handlersB })
+  await fa.start(); await fb.start()
+  t.after(async () => { await fa.stop(); await fb.stop(); await rm(a.dir, { recursive: true, force: true }); await rm(b.dir, { recursive: true, force: true }) })
+  const code = fa.createPairingCode().code
+  const paired = await fb.pairWithCode({ code, address: '127.0.0.1:' + fa.port })
+  assert.equal(paired.status, 'completed')
+  const srcDir = join(a.dir, 'src'); await mkdirp(srcDir)
+  const src = join(srcDir, '报告.bin')
+  const payload = randomBytes(2 * 1024 * 1024 + 12345)
+  await writeFile(src, payload)
+  const expected = createHash('sha256').update(payload).digest('hex')
+  const out = await fb.sendFile(fa.deviceId, { localPath: src, to: 'dsh:x', workspace: '', sessionId: 'dsh:b', title: '乙' })
+  assert.equal(out.status, 'completed', JSON.stringify(out))
+  assert.equal(out.sha256, expected)
+  assert.equal(out.filename, '报告.bin')
+  assert.equal(out.dir, inboxA)
+  const got = await readFile(out.path)
+  assert.equal(got.length, payload.length)
+  assert.equal(createHash('sha256').update(got).digest('hex'), expected)
+  // 同名再传：不覆盖旧文件，自动改名
+  const out2 = await fb.sendFile(fa.deviceId, { localPath: src, to: 'dsh:x' })
+  assert.equal(out2.status, 'completed')
+  assert.notEqual(out2.filename, out.filename)
+  assert.match(out2.filename, /\(1\)/)
+  assert.equal((await stat(out.path)).size, payload.length)
+  assert.equal((await stat(out2.path)).size, payload.length)
+  // 缺文件失败
+  const missing = await fb.sendFile(fa.deviceId, { localPath: join(srcDir, 'nope.bin'), to: 'dsh:x' })
+  assert.equal(missing.status, 'failed')
+  // 未配对设备/不存在的目标：offer 失败
+  const noTarget = await fb.sendFile(fa.deviceId, { localPath: src, to: 'dsh:nope' })
+  assert.equal(noTarget.status, 'failed')
+  // 端口配置：config.httpPort 生效（env 未指定时）
+  const freePort = await new Promise(resolve => { const srv = net.createServer(); srv.listen(0, '127.0.0.1', () => { const p = srv.address().port; srv.close(() => resolve(p)) }) })
+  const envA2 = { ...a.env }; delete envA2.DSH_SESSION_MANAGER_FABRIC_PORT
+  await setFabricConfig(envA2, { httpPort: freePort })
+  await fa.stop()
+  const fa2 = await createFabric({ env: envA2, handlers: handlersA })
+  await fa2.start()
+  t.after(async () => { await fa2.stop() })
+  assert.equal(fa2.port, freePort)
+})
+
+async function mkdirp(dir) { await (await import('node:fs/promises')).mkdir(dir, { recursive: true }) }

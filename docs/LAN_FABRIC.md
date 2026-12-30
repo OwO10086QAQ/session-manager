@@ -67,6 +67,7 @@
 - **加密**：`body = base64( nonce(12) || AES-256-GCM(ciphertext, aad='session-manager-fabric/1|发送方|接收方') || tag(16) )`；明文是 JSON `{ id, method, params, ts }`。
 - **签名**：`sig = Ed25519.Sign('session-manager-fabric/1|from|body')`，接收方用 `trusted.json` 中对方的 Ed25519 公钥验签；`from` 必须等于已配对设备 ID。
 - **重放/过期**：`ts` 与当前时间相差超过 5 分钟拒绝；以 `sha256(body)` 为键的去重窗口 5 分钟。
+- **文件传输（/fabric/file）**：`session_task` 带 `device` 和 `files` 时，先 `file_offer` RPC 让对端解析目标会话并返回投递目录（目标会话工作区下的 `session-manager-inbox/`，自动创建），对端登记一次性 `transferId`（10 分钟有效、绑定来源设备）；随后发送端 `POST /fabric/file?transferId=…`，请求头 `x-fabric-from`、`x-fabric-ts`、`x-fabric-sig`（Ed25519 签名覆盖协议/来源/transferId/时间），body 为 `nonce(12) || AES-256-GCM(流水线) || tag(16)`，密钥由 X25519 共享密钥再按 transferId 派生（HKDF），AAD 绑定双方设备 ID。**全程流式**：读盘 1MB 高水位 → 加密 → HTTP，背压自动传递；接收端流式解密直写临时文件，成功后 `rename` 到 `session-manager-inbox/<文件名>`，返回 `{path, filename, dir, sha256, size}`，发送端用本地边读边算的 SHA-256 对比（并用响应大小/SHA 校验）。重名自动改 `name (1).ext`，不覆盖；失败/断开删除 `.part` 临时文件。不经内存整文件缓冲，也不占满事件循环，不影响本机上网速度。
 - **方法**：
   - `ping`：返回 `{ ok: true, time }`。
   - `manage`：`params = { args: {...session_manage 参数（不含 device）}, sessionId, title }`；对端用本地 `manageHandler` 执行，返回其原样结果（`sessions`、`status`、`reason` 等）。
@@ -84,6 +85,7 @@ DSH **设置 → 会话管理** 最下面新增「跨设备（局域网）」区
 2. 点 **生成配对码** → 显示 6 位大号数字（5 分钟有效、一次性）。
 3. 在另一台设备的同一区块里输入这 6 位码（自动发现失败时可填对方 `IP:端口`）→ 点 **配对**。
 4. 配对成功出现在「已配对设备」列表：在线/离线、名称、ID、地址；每行一个 **解除配对** 按钮。
+5. 最下面有 **端口（可选）** 输入框与「保存端口」：默认 45869，只有和其他程序冲突时才改；留空恢复默认；保存后本机设备服务立即在新端口重启，对端会通过广播自动发现新端口。
 
 后端路由：`GET /session-manager/devices`（本机信息 + 已配对列表 + 待配对状态，不含私钥）与 `POST /session-manager/devices`（`op: generate_code | pair {code, address?} | unpair {to}`），与授权接口一样只允许本机回环/宿主连接访问。
 
@@ -117,7 +119,10 @@ session_manage { action:'delete', device:'Windows 工作站', to:'dsh:…' }
 
 ```text
 session_task { device:'Windows 工作站', to:'dsh:会话ID或标题', message:'帮我构建并跑测试', expect_reply:true }
+session_task { device:'Windows 工作站', to:'dsh:会话ID或标题', message:'看这份报告', files:['/本地/报告.pdf'] }
 ```
+
+带 `files` 时：本地先逐个经加密通道流式投递到目标会话工作区的 `session-manager-inbox/`，任务消息末尾自动附上**远端文件路径**（`【跨设备文件 · 已投递到目标会话工作区（session-manager-inbox）】`）；本地原始路径不会下发给对端。文件大小不设上限（流式），SHA-256 不一致会返回失败并删除残留。
 
 `to` 是**那台设备上**的会话 ID 或唯一标题；任务带同样的「跨会话请求」头（`来自: <本机标题>`、`request_id`），对端按本地 `session_task` 语义投递给目标会话。返回对端的结果（`completed`+`reply` 等）；`expect_reply=false` 立即 `delivered`。目标在远端没有活进程时，对端会按其原有自动恢复逻辑处理（DSH `resolveAgent` / Claude `admin.resume`）。
 
@@ -135,12 +140,13 @@ session_task { device:'Windows 工作站', to:'dsh:会话ID或标题', message:'
 | 环境变量 | 默认 | 说明 |
 | --- | --- | --- |
 | `DSH_SESSION_MANAGER_DEVICE_NAME` | 主机名 | 设备显示名 |
-| `DSH_SESSION_MANAGER_FABRIC_PORT` | `45869` | fabric HTTP（RPC/配对）端口；`0` = 随机（测试用） |
+| `DSH_SESSION_MANAGER_FABRIC_PORT` | 未设置（配置优先级最高） | 显式指定 fabric HTTP（RPC/配对/文件）端口；设置后优先于设置页保存的端口，`0` = 随机（测试用） |
 | `DSH_SESSION_MANAGER_FABRIC_DISCOVERY_PORT` | `45870` | UDP 发现广播端口；`0` = 不广播（测试用） |
 | `DSH_SESSION_MANAGER_DISABLE_FABRIC` | 未设置 | 设为 `1` 关闭本机设备服务（本地功能不受影响） |
 
 ## 8. 排错
 
+- 端口被占用：设置页「跨设备 → 端口」改成空闲端口（如 45879）点保存；或在环境里设 `DSH_SESSION_MANAGER_FABRIC_PORT=45879` 后重启 DSH。设置页保存的端口存在 `fabric/config.json`（`{"httpPort":45879}`），留空保存会删掉该项恢复 45869。
 - `action=devices` 返回里 `this_device.httpPort` 为 0？→ 服务没启动/被禁用；看 DSH 日志里 `启动局域网设备服务失败`。
 - `pair` 说「没有找到使用这个配对码的设备」：确认两台在同一网段、对方刚生成的码未过期、防火墙放行 UDP 45870；或直接 `pair code=… address=<对方IP>:45869`。
 - `list device=…` 返回 `unreachable: 连不上设备…`：对方 DSH 没在运行、IP 变了、或防火墙未放行 TCP 45869；让对方重新打开 DSH 后等 30 秒广播，或 `unpair` 后重新 `pair`。
@@ -148,5 +154,5 @@ session_task { device:'Windows 工作站', to:'dsh:会话ID或标题', message:'
 
 ## 9. 测试与后续
 
-- 测试：`packages/core/test/fabric.test.js`（配对码、错误码拒绝、双向加密 RPC、未知方法、信任持久化、解除配对）、`packages/dsh-session-manager/test/plugin.test.js` 的「局域网跨设备」1 条（用假对端设备验证 DSH 的 pair/devices/list device/task device/反向 manage/switch 拒绝/微信不跨设备）与「跨设备设置接口」1 条（fabric 禁用/启用、生成码、非法码、未知 op、非本机 401）、`packages/claude-session-manager/tests/manager.test.ts` 的「跨设备」1 条（Claude 侧 device 经 relay.manage/relay.task 转发）。Node 91 / Claude 18。
+- 测试：`packages/core/test/fabric.test.js`（配对码、错误码拒绝、双向加密 RPC、未知方法、信任持久化、解除配对；**跨设备文件** 2MB 随机流、SHA-256 一致、重名改名、缺文件/无目标失败、端口 config 生效）、`packages/dsh-session-manager/test/plugin.test.js` 的「局域网跨设备」1 条（用假对端设备验证 DSH 的 pair/devices/list device/task device/反向 manage/switch 拒绝/微信不跨设备、session_task+files 投递到对端 inbox 并在消息中带远端路径）与「跨设备设置接口」1 条（fabric 禁用/启用、生成码、非法码、未知 op、非本机 401、set_port 非法/成功并立即生效）、`packages/claude-session-manager/tests/manager.test.ts` 的「跨设备」1 条（Claude 侧 device 经 relay.manage/relay.task 转发）。Node 92 / Claude 18。
 - 后续（阶段 2）：Claude helper 的 admin-daemon 启动同一 fabric 服务端（让仅装 Claude Code 的设备也能被配对/管理）；跨设备长任务回执（`accepted` 后由远端主动回执）；设备重命名；多设备信任列表 UI；可选 mDNS。
