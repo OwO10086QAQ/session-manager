@@ -101,7 +101,11 @@ export function apply(ctx) {
   const linkService = new Proxy({}, {
     get(_target, prop) {
       let svc = null
-      try { svc = (typeof ctx.get === 'function' ? ctx.get('sessionManagerWechatLink') : null) || ctx.sessionManagerWechatLink } catch { svc = ctx.sessionManagerWechatLink }
+      try {
+        svc = globalThis[Symbol.for('dsh.sessionManager.wechatLinkService')]
+          || (typeof ctx.get === 'function' ? ctx.get('sessionManagerWechatLink') : null)
+          || ctx.sessionManagerWechatLink
+      } catch { svc = ctx.sessionManagerWechatLink }
       const value = svc?.[prop]
       return typeof value === 'function' ? value.bind(svc) : value
     },
@@ -902,7 +906,9 @@ export function apply(ctx) {
     }
     // session-manager resolves this service on every push so a reload of
     // either plugin never breaks the channel.
-    try { if (typeof ctx.provide === 'function') ctx.provide('sessionManagerWechatPush', { push: sink }) } catch (error) { logWarn('微信插件：注册推送服务失败', error) }
+    const pushService = { push: sink }
+    try { if (typeof ctx.provide === 'function') ctx.provide('sessionManagerWechatPush', pushService) } catch (error) { logWarn('微信插件：注册推送服务失败', error) }
+    try { globalThis[Symbol.for('dsh.sessionManager.wechatPush')] = pushService } catch {}
     let disposeSink = null
     try { disposeSink = linkService.setSink(sink) } catch (error) { logWarn('微信插件：注册推送出口失败', error) }
     let disposeFileSink = null
@@ -926,6 +932,7 @@ export function apply(ctx) {
       if (debugTimer) { clearInterval(debugTimer); debugTimer = null }
       try { if (typeof disposeSink === 'function') disposeSink() } catch {}
       try { if (typeof disposeFileSink === 'function') disposeFileSink() } catch {}
+      try { if (globalThis[Symbol.for('dsh.sessionManager.wechatPush')] === pushService) delete globalThis[Symbol.for('dsh.sessionManager.wechatPush')] } catch {}
     })
   }
 }

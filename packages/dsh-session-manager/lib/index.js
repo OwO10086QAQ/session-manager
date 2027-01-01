@@ -5742,7 +5742,14 @@ function apply(ctx) {
       if (wechatPushSink === registered) wechatPushSink = null;
     };
   }
+  const WECHAT_PUSH_KEY = Symbol.for("dsh.sessionManager.wechatPush");
+  const WECHAT_LINK_KEY = Symbol.for("dsh.sessionManager.wechatLinkService");
   function currentWechatPush() {
+    try {
+      const shared = globalThis[WECHAT_PUSH_KEY];
+      if (shared && typeof shared.push === "function") return shared.push.bind(shared);
+    } catch {
+    }
     try {
       const service = typeof ctx.get === "function" ? ctx.get("sessionManagerWechatPush") : null;
       if (service && typeof service.push === "function") return service.push.bind(service);
@@ -6263,6 +6270,10 @@ function apply(ctx) {
   } catch (error) {
     logWarn("session-manager: \u6CE8\u518C\u5FAE\u4FE1 link service \u5931\u8D25", error);
   }
+  try {
+    globalThis[WECHAT_LINK_KEY] = wechatLinkService;
+  } catch {
+  }
   ctx.effect(() => {
     void syncAll();
     void tickBridge();
@@ -6294,6 +6305,10 @@ function apply(ctx) {
           void fabric.stop();
         } catch {
         }
+      }
+      try {
+        if (globalThis[WECHAT_LINK_KEY] === wechatLinkService) delete globalThis[WECHAT_LINK_KEY];
+      } catch {
       }
     };
   }, "session-manager: watcher");

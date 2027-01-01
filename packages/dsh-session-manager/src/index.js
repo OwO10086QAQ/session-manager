@@ -3214,7 +3214,13 @@ export function apply(ctx) {
   // `sessionManagerWechatPush`; falling back to the sink it registered through
   // setSink keeps older hosts working. Looking it up dynamically means a
   // plugin reload on either side never leaves this instance with a dead sink.
+  const WECHAT_PUSH_KEY = Symbol.for('dsh.sessionManager.wechatPush')
+  const WECHAT_LINK_KEY = Symbol.for('dsh.sessionManager.wechatLinkService')
   function currentWechatPush() {
+    try {
+      const shared = globalThis[WECHAT_PUSH_KEY]
+      if (shared && typeof shared.push === 'function') return shared.push.bind(shared)
+    } catch {}
     try {
       const service = typeof ctx.get === 'function' ? ctx.get('sessionManagerWechatPush') : null
       if (service && typeof service.push === 'function') return service.push.bind(service)
@@ -3666,6 +3672,10 @@ export function apply(ctx) {
   })
 
   try { if (typeof ctx.provide === 'function') ctx.provide('sessionManagerWechatLink', wechatLinkService) } catch (error) { logWarn('session-manager: 注册微信 link service 失败', error) }
+  // Process-wide fallback: Cordis service lookup may be scoped per plugin
+  // context, and a hot reload replaces this module. A Symbol.for entry on
+  // globalThis is shared by every plugin instance in this DSH process.
+  try { globalThis[WECHAT_LINK_KEY] = wechatLinkService } catch {}
 
   ctx.effect(() => {
     void syncAll()
@@ -3685,6 +3695,7 @@ export function apply(ctx) {
       for (const id of publishedDsh) { void removePresence('dsh', id, process.env).catch(() => {}) }
       publishedDsh.clear()
       if (fabric) { try { void fabric.stop() } catch {} }
+      try { if (globalThis[WECHAT_LINK_KEY] === wechatLinkService) delete globalThis[WECHAT_LINK_KEY] } catch {}
     }
   }, 'session-manager: watcher')
 }
