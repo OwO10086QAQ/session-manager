@@ -439,3 +439,17 @@
 - 修复：turn/end 完成时写 `reply`；`session_manage status` 增加 `recent_requests`（最近 30 分钟已结束请求，含截断的 reply）与按 runtime 区分的 stale 提示；`deliverReceiptEntries` 对 `device:` 来源解析 deviceId/会话，经 fabric RPC `receipt` 回传给发起设备；新增 fabric handler `handleRemoteDeviceReceipt`，把回执 followup 给本地 DSH 发起会话（`claude:` 发起方走 Claude mailbox）。
 - 测试：新增 DSH 超时完成后 `reply` 落账本断言；跨设备测试增加“对端推送回执到本机发起会话”与“远端发起长任务→超时→完成→reply 落账本 + 回执回传远端 + recent_requests 可查”；Node 94 / Claude 18 全过。已推 GitHub 与 Gitee（ab8172c），Mac 插件已重载。Windows 需更新到 ab8172c 并重启 DSH 后修复生效。
 - 历史请求 `req-e6c5045f…`：旧代码已把状态写 completed 但未保存 reply，账本无法补回；临时取回可让该 Windows 会话重述上一轮最终答复（或从会话事件日志读最后一条 assistant 文本）。
+
+## 2027-01-01：微信目标会话消息漏推修复
+
+- 现象：会话 dsh:session-f5d658ef… 连接微信后，11:58 之后其他回复、电脑端消息、其他会话发来的消息都没有推到微信；微信出站记录（state.json recentOutbound）最后一条停在 11:58:11。
+- 根因 1（通道）：微信 iLink 对主动推送有时间窗口——最后一条微信入站是 10:59；11:58 的推送仍在窗口内，之后（14:05 起）sendText 均被微信拒绝（send-rejected：微信服务拒绝了回复消息）。旧实现只 logWarn，不重试也不排队，消息直接丢失。
+- 根因 2（跨插件绑定）：session-manager 的推送 sink 由 wechat-link 在 apply 时通过 sessionManagerWechatLink.setSink() 注册一次；wechat-link 又缓存了 ctx.sessionManagerWechatLink 引用。任一插件重载后新实例没有 sink、或持有已释放的旧 link 服务，推送会静默落空。
+- 根因 3（同步范围）：DSH 只镜像 source.kind=user 且带 rpcId 的电脑端消息，且只在该电脑端消息触发的轮次结束时推回复；跨会话请求/回执（sessionManager request/receipt）与其回复完全不推。Claude 侧（tickClaudeDesktopPush）同样只推 human 输入及其轮次回复，跨会话消息/回复不推；微信轮次的回复由微信直答通道发送、不能在镜像里重复推。
+- 修复（193006a、ff13d15 及本次）：
+  - 推送出口改为动态获取：wechat-link 通过 ctx.provide('sessionManagerWechatPush') 和 globalThis[Symbol.for('dsh.sessionManager.wechatPush')] 暴露 push 服务；session-manager 每次推送按 globalThis → ctx.get → setSink 的顺序解析，会话服务也通过 globalThis[Symbol.for('dsh.sessionManager.wechatLinkService')] 动态解析，双方重载互不影响。
+  - 推送失败落盘到 state.json 的 pendingPushes（上限 30 条）；下一次微信入站刷新 context_token 后按顺序 flush（登录/启动也 flush）；send-rejected 先尝试一次不带 context_token 的兜底发送；设置页显示待补发数量（pending_push_count / last_push_error）。
+  - DSH 会话镜像：电脑端消息（不再依赖 rpcId）、跨会话请求（【会话消息 · 来自 X】，剥掉信封头）、跨会话回执（【会话回执】）都推；turn/end 时除微信来源轮次外，任何 completed 且有最终文字的轮次都推【电脑端回复】或【会话回复】。
+  - Claude transcript 镜像：同样分类 user 事件（微信标记 → 不推、忽略回复；跨会话请求/回执/消息 → 推并标记会话；human → 电脑端；未知注入 → 不推消息但仍推该轮回复），assistant 最终消息/stop_hook_summary 只推一次，微信发起轮次跳过。
+- 验证：Node 94 / Claude 18 全过；新增断言覆盖跨会话消息与回复推送、动态 push 服务优先于旧 sink、无 rpcId 的电脑端消息。真实链路诊断确认跨会话消息能进入推送出口；窗口期外微信服务端拒绝属平台限制，只能缓冲到下次入站后补发。
+- 说明：11:58–修复前未入队的旧消息不会自动补回；之后失败的推送会进队列补发。

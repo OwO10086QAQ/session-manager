@@ -122,7 +122,7 @@ export function apply(ctx) {
   let login = null
   let monitor = null
   let monitorIssue = ''
-  let store = { getUpdatesBuf: '', contextTokens: {}, seenMessageIds: [], recentOutbound: [], recentInbound: [] }
+  let store = { getUpdatesBuf: '', contextTokens: {}, seenMessageIds: [], recentOutbound: [], recentInbound: [], pendingPushes: [] }
   let storeWriteQueue = Promise.resolve()
   let disposed = false
 
@@ -272,6 +272,9 @@ export function apply(ctx) {
     try {
       const saved = await readJson(stateFile)
       if (saved && typeof saved === 'object') store = { getUpdatesBuf: typeof saved.getUpdatesBuf === 'string' ? saved.getUpdatesBuf : '', contextTokens: saved.contextTokens && typeof saved.contextTokens === 'object' ? saved.contextTokens : {}, seenMessageIds: Array.isArray(saved.seenMessageIds) ? saved.seenMessageIds.filter(x => typeof x === 'string').slice(-MAX_SEEN) : [], recentOutbound: Array.isArray(saved.recentOutbound) ? saved.recentOutbound.filter(e => e && typeof e === 'object' && typeof e.text === 'string' && Number.isFinite(e.sentAt)).slice(-MAX_RECENT_OUTBOUND) : [], recentInbound: Array.isArray(saved.recentInbound) ? saved.recentInbound.filter(e => e && typeof e === 'object' && typeof e.text === 'string' && typeof e.fromUserId === 'string').slice(-MAX_RECENT_INBOUND) : [] }
+      if (saved && typeof saved === 'object') {
+        store.pendingPushes = Array.isArray(saved.pendingPushes) ? saved.pendingPushes.filter(x => typeof x === 'string').slice(-30) : []
+      }
     } catch (error) { logWarn('微信插件：读取消息游标失败', error) }
     if (account) {
       mode = 'connected'
@@ -303,6 +306,8 @@ export function apply(ctx) {
       target: uiTarget(link),
       session_level: level,
       pendingDelete: Boolean(link?.pendingDelete),
+      pending_push_count: pendingPushList().length,
+      last_push_error: lastPushError || null,
     }
   }
 
@@ -362,8 +367,12 @@ export function apply(ctx) {
   // period; a provider rejection means nothing was delivered, so retry once
   // without the token and otherwise keep the text queued until the next
   // inbound message refreshes the token.
-  const pendingPushes = []
+  let lastPushError = ''
   let flushingPushes = false
+  function pendingPushList() {
+    if (!Array.isArray(store.pendingPushes)) store.pendingPushes = []
+    return store.pendingPushes
+  }
   async function sendPushText(toUserId, text) {
     try { await sendWechat(toUserId, text) }
     catch (error) {
@@ -377,18 +386,22 @@ export function apply(ctx) {
     }
   }
   function queuePush(text) {
-    pendingPushes.push(String(text))
-    if (pendingPushes.length > 30) pendingPushes.splice(0, pendingPushes.length - 30)
+    const list = pendingPushList()
+    list.push(String(text))
+    if (list.length > 30) list.splice(0, list.length - 30)
+    void saveStore()
   }
   async function flushPendingPushes() {
-    if (flushingPushes || !account || pendingPushes.length === 0) return
+    if (flushingPushes || !account || pendingPushList().length === 0) return
     flushingPushes = true
     try {
-      while (pendingPushes.length && account) {
-        await sendPushText(account.ownerUserId, pendingPushes[0])
-        pendingPushes.shift()
+      while (pendingPushList().length && account) {
+        await sendPushText(account.ownerUserId, pendingPushList()[0])
+        pendingPushList().shift()
+        await saveStore()
       }
-    } catch (error) { logWarn('微信插件：重试推送失败', error) } finally { flushingPushes = false }
+      lastPushError = ''
+    } catch (error) { lastPushError = String(error?.message || error); logWarn('微信插件：重试推送失败', error) } finally { flushingPushes = false }
   }
 
   function humanFileSize(bytes) {
@@ -900,9 +913,9 @@ export function apply(ctx) {
       const value = String(text ?? '')
       if (!value) return
       if (isDebugCaptureWindow()) { await appendDebugOutbox({ id: 'push', kind: 'push', text: value }); return }
-      if (!account) { queuePush(value); return }
-      try { await sendPushText(account.ownerUserId, value) }
-      catch (error) { logWarn('微信插件：推送消息失败', error); queuePush(value) }
+      if (!account) { lastPushError = '微信尚未连接'; queuePush(value); return }
+      try { await sendPushText(account.ownerUserId, value); lastPushError = '' }
+      catch (error) { lastPushError = String(error?.message || error); logWarn('微信插件：推送消息失败', error); queuePush(value) }
     }
     // session-manager resolves this service on every push so a reload of
     // either plugin never breaks the channel.
