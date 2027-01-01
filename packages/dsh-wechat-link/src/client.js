@@ -79,7 +79,7 @@ window.__ModuleLoader__.load({
             : h('div', null,
               h('div', { style: { fontSize: 14, fontWeight: 600, marginBottom: 6 } }, '还没有会话'),
               h('div', { style: { fontSize: 13, color: secondary, lineHeight: '21px' } }, '在微信里发一条消息，会自动新建一个 DSH 会话（未分组）。'))),
-          state.pending_push_count > 0 ? h('div', { role: 'status', style: { marginTop: 10, fontSize: 12, lineHeight: '19px', color: secondary } }, '有 ' + state.pending_push_count + ' 条消息待补发：超出微信允许的主动推送时间窗口后消息会被拒绝；在微信里随便发一条消息后会自动按顺序补发。') : null,
+          state.pending_push_count > 0 ? h('div', { role: 'status', style: { marginTop: 10, fontSize: 12, lineHeight: '19px', color: secondary } }, '有 ' + state.pending_push_count + ' 条消息待补发：微信限制了主动推送的时间窗口。在微信里发 /flush 可立即补发（不进入会话），发其他消息也会自动补发。') : null,
           commonError ? h('div', { style: { marginTop: 10 } }, commonError) : null,
           errorBox ? h('div', { style: { marginTop: 10 } }, errorBox) : null,
           h('div', { style: { marginTop: 14, display: 'flex', gap: 10 } },

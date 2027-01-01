@@ -358,17 +358,24 @@ export function apply(ctx) {
       await sleep(200)
     }
   }
+  // One outbound serializer for every WeChat text send: pushed mirror
+  // messages, backlog flushes and direct replies never interleave.
+  let outboundChain = Promise.resolve()
+  function withOutbound(fn) {
+    const run = outboundChain.then(fn, fn)
+    outboundChain = run.then(() => {}, () => {})
+    return run
+  }
   async function reply(message, text) {
-    try { await sendWechat(message.from_user_id, text, message) } catch (error) { logWarn('微信插件：发送回复失败', error) }
+    try { await withOutbound(() => sendWechat(message.from_user_id, text, message)) } catch (error) { logWarn('微信插件：发送回复失败', error) }
   }
 
-  // Proactive pushes (messages/replies mirrored from the linked session) use
-  // the stored context_token. That token can go stale during a long quiet
-  // period; a provider rejection means nothing was delivered, so retry once
-  // without the token and otherwise keep the text queued until the next
-  // inbound message refreshes the token.
+  // Proactive pushes (messages/replies mirrored from the linked session) are
+  // appended to one persisted FIFO and drained under the same outbound lock.
+  // The stored context_token only works inside WeChat's reply window; a
+  // rejected send stays queued until an inbound message refreshes the token.
   let lastPushError = ''
-  let flushingPushes = false
+  let flushingPushes = null
   function pendingPushList() {
     if (!Array.isArray(store.pendingPushes)) store.pendingPushes = []
     return store.pendingPushes
@@ -391,17 +398,42 @@ export function apply(ctx) {
     if (list.length > 30) list.splice(0, list.length - 30)
     void saveStore()
   }
-  async function flushPendingPushes() {
-    if (flushingPushes || !account || pendingPushList().length === 0) return
-    flushingPushes = true
-    try {
-      while (pendingPushList().length && account) {
-        await sendPushText(account.ownerUserId, pendingPushList()[0])
-        pendingPushList().shift()
-        await saveStore()
+  function flushPendingPushes() {
+    if (flushingPushes) return flushingPushes
+    if (!account || pendingPushList().length === 0 || isDebugCaptureWindow()) return Promise.resolve(0)
+    flushingPushes = withOutbound(async () => {
+      let sent = 0
+      try {
+        while (account && pendingPushList().length) {
+          await sendPushText(account.ownerUserId, pendingPushList()[0])
+          pendingPushList().shift()
+          sent += 1
+          await saveStore()
+        }
+        lastPushError = ''
+      } catch (error) {
+        lastPushError = String(error?.message || error)
+        logWarn('微信插件：推送/补发失败', error)
       }
-      lastPushError = ''
-    } catch (error) { lastPushError = String(error?.message || error); logWarn('微信插件：重试推送失败', error) } finally { flushingPushes = false }
+      return sent
+    }).finally(() => { flushingPushes = null })
+    return flushingPushes
+  }
+
+  // /flush: the token was refreshed by handleIncoming; drain the backlog
+  // without delivering the command to the session.
+  async function handleFlush(message) {
+    const before = pendingPushList().length
+    if (before === 0) {
+      let link = null
+      try { link = await linkService.get() } catch {}
+      await reply(message, link?.target?.id ? '没有待补发的消息。' : '会话还未生成，也没有待补发的消息。')
+      return
+    }
+    await flushPendingPushes()
+    const remain = pendingPushList().length
+    if (remain === 0) await reply(message, '已补发 ' + before + ' 条消息。')
+    else await reply(message, '已补发 ' + (before - remain) + ' 条，仍有 ' + remain + ' 条待补发' + (lastPushError ? '：' + lastPushError : '。'))
   }
 
   function humanFileSize(bytes) {
@@ -614,6 +646,7 @@ export function apply(ctx) {
   const WECHAT_HELP = [
     '微信指令：',
     '/help — 本说明',
+    '/flush — 立即补发积压消息（不进入会话）',
     '/list — 列出微信历史会话（带编号）',
     '/switch <编号或标题片段> — 切到指定会话（编号来自 /list；也可给会话标题/ID 里独有的片段）',
     '/back — 回到上一个会话（可连续回退）',
@@ -728,7 +761,7 @@ export function apply(ctx) {
     const id = weixinMessageId(message)
     tr.id = id
     if (!id || !rememberSeen(id)) return
-    if (message.context_token) { store.contextTokens[sender] = message.context_token; await saveStore(); void flushPendingPushes() }
+    if (message.context_token) { store.contextTokens[sender] = message.context_token; await saveStore() }
     let text = ''
     try { text = String(extractWeixinText(message) ?? '').trim() } catch {}
     let quoted = null
@@ -746,6 +779,10 @@ export function apply(ctx) {
       await reply(message, staged.errors.length ? ('文件接收失败：' + staged.errors.join('；') + '。请重新发送。') : '目前只支持文字消息。')
       await saveStore(); return
     }
+    if (!staged.entries.length && !quoted && /^\/flush(?:\s|$)/i.test(text)) { await handleFlush(message); await saveStore(); return }
+    // Any other inbound message refreshes the token: drain the backlog first
+    // so old messages always precede this message's reply or command output.
+    await flushPendingPushes()
     if (!staged.entries.length && !quoted && /^\/help(?:\s|$)/.test(text)) { await handleHelp(message); await saveStore(); return }
     if (!staged.entries.length && !quoted && /^\/list(?:\s|$)/.test(text)) { await handleList(message); await saveStore(); return }
     if (!staged.entries.length && !quoted && /^\/switch(?:\s|$)/.test(text)) { await handleSwitchCmd(text, message); await saveStore(); return }
@@ -913,9 +950,9 @@ export function apply(ctx) {
       const value = String(text ?? '')
       if (!value) return
       if (isDebugCaptureWindow()) { await appendDebugOutbox({ id: 'push', kind: 'push', text: value }); return }
-      if (!account) { lastPushError = '微信尚未连接'; queuePush(value); return }
-      try { await sendPushText(account.ownerUserId, value); lastPushError = '' }
-      catch (error) { lastPushError = String(error?.message || error); logWarn('微信插件：推送消息失败', error); queuePush(value) }
+      queuePush(value)
+      if (!account) { lastPushError = '微信尚未连接'; return }
+      await flushPendingPushes()
     }
     // session-manager resolves this service on every push so a reload of
     // either plugin never breaks the channel.
