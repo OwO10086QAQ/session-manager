@@ -221,7 +221,7 @@ async function harness({ waitMs = 1200, callerPermission = 'workspace-write', de
     agentLoop: h.agentLoop,
     sessionPersistence: h.sessionPersistence,
     tools: { include(registry) { h.registry = registry; return () => {} } },
-    get(name) { return name === 'sessionSearch' ? h.sessionSearch || null : undefined },
+    get(name) { if (h.provided && h.provided[name]) return h.provided[name]; return name === 'sessionSearch' ? h.sessionSearch || null : undefined },
     sessionQuery: h.sessionQuery,
     sessionController: h.sessionController,
     workspaceRegistry: h.workspaceRegistry,
@@ -1836,6 +1836,39 @@ test('电脑端同步：微信目标的 DSH 电脑端用户消息与回复都推
   await h.fire(h.a, 'turn/end', { turn: 6, reason: { kind: 'completed' } })
   await sleep(50)
   assert.equal(pushes.length, before, '微信来源的轮次不应被电脑端同步重复推送')
+
+  // 跨会话消息（session_task 请求与其回复）也要镜像。
+  const relayMsg = {
+    id: 'relay-2', role: 'user',
+    content: [{ type: 'text', text: '【跨会话请求 · 来自另一个主会话】\nrequest_id: req-r\n来自: 另一个会话 (dsh:b)\n说明: 这不是当前用户的发言。\n---\n请帮我总结结果' }],
+    source: { kind: 'user', sessionManager: true, form: 'relay', purpose: 'request', requestId: 'req-r', fromSessionId: 'dsh:b', fromTitle: '另一个会话' },
+  }
+  const beforeRelay = pushes.length
+  await h.fire(h.a, 'turn/start', { turn: 7 })
+  await h.fire(h.a, 'user/message', relayMsg)
+  await h.fire(h.a, 'assistant/message', { turn: 7, step: 1, message: { role: 'assistant', content: [{ type: 'text', text: '这是给另一会话的答复' }] } })
+  await h.fire(h.a, 'turn/end', { turn: 7, reason: { kind: 'completed' } })
+  await until(() => pushes.length === beforeRelay + 2, '跨会话消息与其回复都推送')
+  assert.match(pushes[beforeRelay], /【会话消息 · 来自 另一个会话】/)
+  assert.match(pushes[beforeRelay], /请帮我总结结果/)
+  assert.doesNotMatch(pushes[beforeRelay], /request_id:/)
+  assert.match(pushes[beforeRelay + 1], /【会话回复】/)
+  assert.match(pushes[beforeRelay + 1], /这是给另一会话的答复/)
+
+  // 动态推送服务（wechat-link 提供的 sessionManagerWechatPush）优先于旧 setSink：
+  // 旧回调丢失/还没注册时也能推送；没有 rpcId 的电脑端消息同样镜像。
+  const servicePushes = []
+  h.provided.sessionManagerWechatPush = { push: async text => { servicePushes.push(String(text)) } }
+  try {
+    await h.fire(h.a, 'turn/start', { turn: 8 })
+    await h.fire(h.a, 'user/message', { role: 'user', id: 'desktop-2', content: [{ type: 'text', text: '动态服务测试' }], source: { kind: 'user' } })
+    await h.fire(h.a, 'assistant/message', { turn: 8, step: 1, message: { role: 'assistant', content: [{ type: 'text', text: '动态服务回复' }] } })
+    await h.fire(h.a, 'turn/end', { turn: 8, reason: { kind: 'completed' } })
+    await until(() => servicePushes.length === 2, '通过 sessionManagerWechatPush 推送成功')
+    assert.match(servicePushes[0], /动态服务测试/)
+    assert.match(servicePushes[1], /动态服务回复/)
+    assert.equal(pushes.length, beforeRelay + 2, '动态服务可用时不再走旧 sink')
+  } finally { delete h.provided.sessionManagerWechatPush }
 })
 
 test('电脑端同步：Claude transcript 的 human 用户消息与最终回复推送；微信注入的消息不算电脑端', async t => {
@@ -1876,4 +1909,16 @@ test('电脑端同步：Claude transcript 的 human 用户消息与最终回复�
   await writeFile(file, injected.map(line => JSON.stringify(line)).join('\n') + '\n', { flag: 'a' })
   await sleep(1300)
   assert.equal(pushes.length, 2, '微信注入的 user（origin plugin）不应被当作电脑端消息推送')
+
+  // 跨会话消息（请求与其回复）也要镜像到微信。
+  const cross = [
+    { type: 'user', origin: { kind: 'plugin', name: 'session-manager' }, isSidechain: false, message: { role: 'user', content: [{ type: 'text', text: '【跨会话请求 · 来自另一个主会话】\nrequest_id: req-z\n来自: 另一个会话 (dsh:b)\n说明: 说明\n---\n请汇总报告' }] } },
+    { type: 'assistant', message: { role: 'assistant', stop_reason: 'end_turn', content: [{ type: 'text', text: 'Claude 给跨会话的答复' }] } },
+  ]
+  await writeFile(file, cross.map(line => JSON.stringify(line)).join('\n') + '\n', { flag: 'a' })
+  await until(() => pushes.length === 4, 'Claude 跨会话消息与回复都推送', 6000)
+  assert.match(pushes[2], /【会话消息 · 来自 另一个会话】/)
+  assert.match(pushes[2], /请汇总报告/)
+  assert.match(pushes[3], /【会话回复】/)
+  assert.match(pushes[3], /Claude 给跨会话的答复/)
 })

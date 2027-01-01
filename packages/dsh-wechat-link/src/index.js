@@ -95,7 +95,17 @@ async function readBody(req) {
 }
 
 export function apply(ctx) {
-  const linkService = ctx.sessionManagerWechatLink
+  // Resolve the live session-manager service on every call. Holding the object
+  // captured at apply time leaves this plugin talking to a disposed instance
+  // after the session-manager plugin is reloaded.
+  const linkService = new Proxy({}, {
+    get(_target, prop) {
+      let svc = null
+      try { svc = (typeof ctx.get === 'function' ? ctx.get('sessionManagerWechatLink') : null) || ctx.sessionManagerWechatLink } catch { svc = ctx.sessionManagerWechatLink }
+      const value = svc?.[prop]
+      return typeof value === 'function' ? value.bind(svc) : value
+    },
+  })
   const api = createWeixinApi()
   const logWarn = (message, error) => { try { ctx.logger?.warn?.(message, error) } catch {} }
   const dataDir = process.env.DSH_WECHAT_LINK_DIR || join(process.env.DSH_HOME || join(homedir(), '.dsh'), 'integrations', 'dsh-wechat-link')
@@ -341,6 +351,40 @@ export function apply(ctx) {
   }
   async function reply(message, text) {
     try { await sendWechat(message.from_user_id, text, message) } catch (error) { logWarn('微信插件：发送回复失败', error) }
+  }
+
+  // Proactive pushes (messages/replies mirrored from the linked session) use
+  // the stored context_token. That token can go stale during a long quiet
+  // period; a provider rejection means nothing was delivered, so retry once
+  // without the token and otherwise keep the text queued until the next
+  // inbound message refreshes the token.
+  const pendingPushes = []
+  let flushingPushes = false
+  async function sendPushText(toUserId, text) {
+    try { await sendWechat(toUserId, text) }
+    catch (error) {
+      if (error?.code !== 'send-rejected') throw error
+      for (const part of chunkText(text)) {
+        const sentAt = Date.now()
+        const sent = await api.sendText({ baseUrl: account.baseUrl, token: account.token, toUserId, text: part, signal: undefined })
+        rememberRecentOutbound(toUserId, part, sentAt, Date.now(), sent)
+        await sleep(200)
+      }
+    }
+  }
+  function queuePush(text) {
+    pendingPushes.push(String(text))
+    if (pendingPushes.length > 30) pendingPushes.splice(0, pendingPushes.length - 30)
+  }
+  async function flushPendingPushes() {
+    if (flushingPushes || !account || pendingPushes.length === 0) return
+    flushingPushes = true
+    try {
+      while (pendingPushes.length && account) {
+        await sendPushText(account.ownerUserId, pendingPushes[0])
+        pendingPushes.shift()
+      }
+    } catch (error) { logWarn('微信插件：重试推送失败', error) } finally { flushingPushes = false }
   }
 
   function humanFileSize(bytes) {
@@ -667,7 +711,7 @@ export function apply(ctx) {
     const id = weixinMessageId(message)
     tr.id = id
     if (!id || !rememberSeen(id)) return
-    if (message.context_token) { store.contextTokens[sender] = message.context_token; await saveStore() }
+    if (message.context_token) { store.contextTokens[sender] = message.context_token; await saveStore(); void flushPendingPushes() }
     let text = ''
     try { text = String(extractWeixinText(message) ?? '').trim() } catch {}
     let quoted = null
@@ -799,6 +843,7 @@ export function apply(ctx) {
           account = { token, ownerUserId, accountId: accountId || '', baseUrl: r?.baseurl || current.baseUrl, botId: r?.ilink_bot_id || accountId || '' }
           try { await saveAccount() } catch (error) { errorText = '保存微信连接失败：' + errText(error) }
           login = null; mode = 'connected'; errorText = ''
+          void flushPendingPushes()
           try { await linkService.ensure() } catch (error) { logWarn('微信插件：建立会话连接失败', error) }
           startMonitor()
           return
@@ -843,15 +888,21 @@ export function apply(ctx) {
     } catch (error) { replyJson(500, { ok: false, error: errText(error) }) }
   }
 
-  if (linkService) {
-    boot = load().catch(error => { logWarn('微信插件：初始化失败', error); mode = 'idle'; errorText = '初始化失败：' + errText(error) })
+  if (ctx.sessionManagerWechatLink) {
+    boot = load().catch(error => { logWarn('微信插件：初始化失败', error); mode = 'idle'; errorText = '初始化失败：' + errText(error) }).then(() => { void flushPendingPushes() })
     // 电脑端同步：session-manager 把电脑端的消息/回复推到微信，sink 负责
     // 真正发送（调试窗口内改为写调试出站，避免测试打扰真实微信聊天）。
     const sink = async (text) => {
-      if (isDebugCaptureWindow()) { await appendDebugOutbox({ id: 'push', kind: 'push', text: String(text ?? '') }); return }
-      if (!account) return
-      await sendWechat(account.ownerUserId, text)
+      const value = String(text ?? '')
+      if (!value) return
+      if (isDebugCaptureWindow()) { await appendDebugOutbox({ id: 'push', kind: 'push', text: value }); return }
+      if (!account) { queuePush(value); return }
+      try { await sendPushText(account.ownerUserId, value) }
+      catch (error) { logWarn('微信插件：推送消息失败', error); queuePush(value) }
     }
+    // session-manager resolves this service on every push so a reload of
+    // either plugin never breaks the channel.
+    try { if (typeof ctx.provide === 'function') ctx.provide('sessionManagerWechatPush', { push: sink }) } catch (error) { logWarn('微信插件：注册推送服务失败', error) }
     let disposeSink = null
     try { disposeSink = linkService.setSink(sink) } catch (error) { logWarn('微信插件：注册推送出口失败', error) }
     let disposeFileSink = null

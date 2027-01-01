@@ -2655,7 +2655,7 @@ function apply(ctx) {
   const waiters = /* @__PURE__ */ new Map();
   const currentTurns = /* @__PURE__ */ new Map();
   const lastText = /* @__PURE__ */ new Map();
-  const desktopTurnText = /* @__PURE__ */ new Map();
+  const turnPushKinds = /* @__PURE__ */ new Map();
   const wechatTurnKeys = /* @__PURE__ */ new Set();
   const agentDisposers = /* @__PURE__ */ new Map();
   let knownAgentDisposers = /* @__PURE__ */ new Set();
@@ -2667,7 +2667,7 @@ function apply(ctx) {
   let disposed = false;
   let wechatPushSink = null;
   let wechatFileSink = null;
-  const claudePushWatch = { rawId: null, file: null, offset: 0, wechatInFlight: false, desktopSeen: false, lastText: "", busy: false };
+  const claudePushWatch = { rawId: null, file: null, offset: 0, turnKind: null, turnText: "", turnPushed: false, wechatPending: false, busy: false };
   let peerWatchesResumed = false;
   let eventQueue = Promise.resolve();
   let lastLevels = null;
@@ -3191,17 +3191,46 @@ function apply(ctx) {
     if (typeof data === "string") return data;
     return "";
   }
+  function turnKeyOf(sid, turn) {
+    return turn !== void 0 && turn !== null ? sid + "\0" + String(turn) : null;
+  }
+  async function isWechatTarget(key) {
+    try {
+      const link = await ledger.getLink("wechat");
+      return Boolean(link?.target?.id && link.target.id === key);
+    } catch {
+      return false;
+    }
+  }
   async function pushDshDesktopUser(sid, key, event, turn) {
     try {
-      if (!wechatPushSink) return;
-      const link = await ledger.getLink("wechat");
-      if (!link?.target?.id || link.target.id !== key) return;
+      const tk = turnKeyOf(sid, turn);
+      if (tk && !wechatTurnKeys.has(tk)) turnPushKinds.set(tk, "desktop");
+      if (!await isWechatTarget(key)) return;
       const text = cleanDesktopText(eventSearchText(event));
       if (!text) return;
-      desktopTurnText.set(sid, { turn });
       await pushWechatText("\u3010\u7535\u8111\u7AEF\u6D88\u606F\u3011\n" + clipPushText(text, 4e3));
     } catch (error) {
       logWarn("session-manager: \u63A8\u9001\u7535\u8111\u7AEF\u6D88\u606F\u5931\u8D25", error);
+    }
+  }
+  async function pushDshSessionRelay(sid, key, event, source, turn) {
+    try {
+      const tk = turnKeyOf(sid, turn);
+      if (tk && !wechatTurnKeys.has(tk)) turnPushKinds.set(tk, "session");
+      if (!await isWechatTarget(key)) return;
+      const raw = cleanDesktopText(eventSearchText(event));
+      if (!raw) return;
+      if (source.purpose === "receipt") {
+        await pushWechatText("\u3010\u4F1A\u8BDD\u56DE\u6267\u3011\n" + clipPushText(raw, 6e3));
+        return;
+      }
+      const marker = raw.indexOf("\n---\n");
+      const body = marker >= 0 ? raw.slice(marker + 5).trim() : raw;
+      const fromTitle = String(source.fromTitle || "\u5176\u4ED6\u4F1A\u8BDD").trim() || "\u5176\u4ED6\u4F1A\u8BDD";
+      await pushWechatText("\u3010\u4F1A\u8BDD\u6D88\u606F \xB7 \u6765\u81EA " + fromTitle + "\u3011\n" + clipPushText(body, 4e3));
+    } catch (error) {
+      logWarn("session-manager: \u63A8\u9001\u8DE8\u4F1A\u8BDD\u6D88\u606F\u5931\u8D25", error);
     }
   }
   async function onSessionEvent(session, event) {
@@ -3219,25 +3248,30 @@ function apply(ctx) {
       return;
     }
     if (event.type === "user/message") {
-      const source = event.data?.source;
-      if ((source?.sessionManager === true || source?.kind === "session-manager") && (source.purpose === "request" || source.purpose === "wechat")) {
-        if (source.purpose === "wechat") {
-          const t = currentTurns.get(sid) ?? latestTurn(session);
-          if (t !== void 0) wechatTurnKeys.add(sid + "\0" + String(t));
-        }
+      const source = event.data?.source || {};
+      const managerMsg = source?.sessionManager === true || source?.kind === "session-manager";
+      const turn2 = currentTurns.get(sid) ?? latestTurn(session);
+      if (managerMsg && (source.purpose === "request" || source.purpose === "wechat")) {
+        const tk2 = turnKeyOf(sid, turn2);
+        if (source.purpose === "wechat" && tk2) wechatTurnKeys.add(tk2);
         const request = await ledger.getRequest(source.requestId);
-        if (!request || request.to !== key) return;
-        if (!ACTIVE_REQUEST.has(request.status)) return;
-        let turn2 = currentTurns.get(sid);
-        if (turn2 === void 0) turn2 = latestTurn(session);
-        if (turn2 === void 0) return;
-        currentTurns.set(sid, turn2);
-        if (request.status === "queued" || request.anchorTurn !== turn2) {
-          await ledger.updateRequest(request.id, { status: request.status === "queued" ? "anchored" : request.status, anchorTurn: turn2 });
+        if (request && request.to === key && ACTIVE_REQUEST.has(request.status) && turn2 !== void 0) {
+          currentTurns.set(sid, turn2);
+          if (request.status === "queued" || request.anchorTurn !== turn2) {
+            await ledger.updateRequest(request.id, { status: request.status === "queued" ? "anchored" : request.status, anchorTurn: turn2 });
+          }
         }
+        if (source.purpose === "wechat") return;
+        await pushDshSessionRelay(sid, key, event, source, turn2);
+        return;
       }
-      if (source?.kind === "user" && source?.sessionManager !== true && typeof source?.rpcId === "string") {
-        await pushDshDesktopUser(sid, key, event, currentTurns.get(sid) ?? latestTurn(session));
+      if (managerMsg && source.purpose === "receipt") {
+        await pushDshSessionRelay(sid, key, event, source, turn2);
+        return;
+      }
+      if (!managerMsg && (source?.kind === "user" || source?.kind === "human")) {
+        await pushDshDesktopUser(sid, key, event, turn2);
+        return;
       }
       return;
     }
@@ -3264,13 +3298,16 @@ function apply(ctx) {
     else summary = "\u76EE\u6807\u8F6E\u6B21\u672A\u6B63\u5E38\u5B8C\u6210\uFF08" + asText(reason.kind || "unknown") + "\uFF09";
     const requests = (await ledger.listRequests()).filter((request) => request.to === key && request.anchorTurn === turn && (request.status === "anchored" || request.status === "accepted"));
     const reply = status === "completed" ? lastText.get(sid + "\0" + String(turn)) || "" : void 0;
-    const desktopSeen = desktopTurnText.get(sid);
-    const desktopThisTurn = Boolean(desktopSeen && desktopSeen.turn === turn);
-    const wechatThisTurn = wechatTurnKeys.has(sid + "\0" + String(turn));
-    if (desktopThisTurn) desktopTurnText.delete(sid);
-    wechatTurnKeys.delete(sid + "\0" + String(turn));
-    if (desktopThisTurn && !wechatThisTurn && status === "completed" && reply) {
-      void pushWechatText("\u3010\u7535\u8111\u7AEF\u56DE\u590D\u3011\n" + clipPushText(reply, 6e3));
+    const tk = turnKeyOf(sid, turn);
+    const wechatThisTurn = Boolean(tk && wechatTurnKeys.has(tk));
+    const turnKind = tk ? turnPushKinds.get(tk) : null;
+    if (tk) {
+      turnPushKinds.delete(tk);
+      wechatTurnKeys.delete(tk);
+    }
+    if (!wechatThisTurn && status === "completed" && reply && await isWechatTarget(key)) {
+      const label = turnKind === "desktop" ? "\u7535\u8111\u7AEF\u56DE\u590D" : "\u4F1A\u8BDD\u56DE\u590D";
+      void pushWechatText("\u3010" + label + "\u3011\n" + clipPushText(reply, 6e3));
     }
     const pendingReceipts = [];
     for (const request of requests) {
@@ -3298,9 +3335,17 @@ function apply(ctx) {
     if (!Array.isArray(content)) return "";
     return content.filter((block) => block && block.type === "text" && typeof block.text === "string").map((block) => block.text).join("\n");
   }
+  function claudeSessionMirrorText(text) {
+    if (text.includes("\u3010\u8DE8\u4F1A\u8BDD\u56DE\u6267")) return "\u3010\u4F1A\u8BDD\u56DE\u6267\u3011\n" + clipPushText(text, 6e3);
+    const marker = text.indexOf("\n---\n");
+    const body = marker >= 0 ? text.slice(marker + 5).trim() : text;
+    const from = /来自:\s*([^\n(]+?)\s*\(/.exec(text);
+    const fromTitle = from && from[1] ? from[1].trim() : "\u5176\u4ED6\u4F1A\u8BDD";
+    return "\u3010\u4F1A\u8BDD\u6D88\u606F \xB7 \u6765\u81EA " + fromTitle + "\u3011\n" + clipPushText(body, 4e3);
+  }
   async function tickClaudeDesktopPush() {
     const w = claudePushWatch;
-    if (w.busy || disposed || !wechatPushSink) return;
+    if (w.busy || disposed) return;
     w.busy = true;
     try {
       const link = await ledger.getLink("wechat");
@@ -3309,9 +3354,10 @@ function apply(ctx) {
         w.rawId = null;
         w.file = null;
         w.offset = 0;
-        w.wechatInFlight = false;
-        w.desktopSeen = false;
-        w.lastText = "";
+        w.turnKind = null;
+        w.turnText = "";
+        w.turnPushed = false;
+        w.wechatPending = false;
         return;
       }
       if (w.rawId !== target.rawId) {
@@ -3319,9 +3365,10 @@ function apply(ctx) {
         w.rawId = target.rawId;
         w.file = cursor?.file || null;
         w.offset = cursor?.offset || 0;
-        w.wechatInFlight = false;
-        w.desktopSeen = false;
-        w.lastText = "";
+        w.turnKind = null;
+        w.turnText = "";
+        w.turnPushed = false;
+        w.wechatPending = false;
         return;
       }
       if (!w.file) {
@@ -3358,6 +3405,12 @@ function apply(ctx) {
       } finally {
         await handle.close();
       }
+      const pushClaudeReply = (kind, text) => {
+        if (w.turnPushed || !text) return;
+        w.turnPushed = true;
+        const label = kind === "desktop" ? "\u7535\u8111\u7AEF\u56DE\u590D" : "\u4F1A\u8BDD\u56DE\u590D";
+        void pushWechatText("\u3010" + label + "\u3011\n" + clipPushText(text, 6e3));
+      };
       for (const line of chunk.split("\n")) {
         if (!line.trim()) continue;
         let event;
@@ -3369,40 +3422,44 @@ function apply(ctx) {
         if (event.isSidechain === true) continue;
         if (event.type === "attachment") {
           const prompt = String(event.attachment?.prompt ?? "");
-          if (prompt.includes("\u3010\u5FAE\u4FE1\u6D88\u606F \xB7 \u6765\u81EA\u5FAE\u4FE1\u7528\u6237\u3011")) w.wechatInFlight = true;
+          if (prompt.includes("\u3010\u5FAE\u4FE1\u6D88\u606F \xB7 \u6765\u81EA\u5FAE\u4FE1\u7528\u6237\u3011")) w.wechatPending = true;
           continue;
         }
         if (event.type === "user") {
-          const text = cleanDesktopText(claudeEventText(event));
+          const raw = claudeEventText(event);
+          const text = cleanDesktopText(raw);
           if (!text) continue;
-          if (event.origin?.kind === "human") {
-            w.desktopSeen = true;
-            w.lastText = "";
-            void pushWechatText("\u3010\u7535\u8111\u7AEF\u6D88\u606F\u3011\n" + clipPushText(text, 4e3));
-          } else if (text.includes("\u3010\u5FAE\u4FE1\u6D88\u606F \xB7 \u6765\u81EA\u5FAE\u4FE1\u7528\u6237\u3011")) {
-            w.wechatInFlight = true;
+          w.turnText = "";
+          w.turnPushed = false;
+          if (w.wechatPending || text.includes("\u3010\u5FAE\u4FE1\u6D88\u606F \xB7 \u6765\u81EA\u5FAE\u4FE1\u7528\u6237\u3011")) {
+            w.wechatPending = false;
+            w.turnKind = "wechat";
+            continue;
           }
+          if (text.includes("\u3010\u8DE8\u4F1A\u8BDD\u8BF7\u6C42") || text.includes("\u3010\u8DE8\u4F1A\u8BDD\u56DE\u6267") || text.includes("\u3010\u8DE8\u4F1A\u8BDD\u6D88\u606F")) {
+            w.turnKind = "session";
+            void pushWechatText(claudeSessionMirrorText(text));
+            continue;
+          }
+          if (event.origin?.kind === "human") {
+            w.turnKind = "desktop";
+            void pushWechatText("\u3010\u7535\u8111\u7AEF\u6D88\u606F\u3011\n" + clipPushText(text, 4e3));
+            continue;
+          }
+          w.turnKind = "session";
           continue;
         }
         if (event.type === "assistant") {
           const text = cleanDesktopText(claudeEventText(event));
-          if (text) w.lastText = text;
+          if (text) w.turnText = text;
           const stop = event.message?.stop_reason;
           if (text && stop && stop !== "tool_use") {
-            if (w.desktopSeen && !w.wechatInFlight) void pushWechatText("\u3010\u7535\u8111\u7AEF\u56DE\u590D\u3011\n" + clipPushText(text, 6e3));
-            w.desktopSeen = false;
-            w.wechatInFlight = false;
-            w.lastText = "";
+            if (w.turnKind && w.turnKind !== "wechat") pushClaudeReply(w.turnKind, text);
           }
           continue;
         }
         if (event.type === "system" && event.subtype === "stop_hook_summary") {
-          if (w.desktopSeen && w.lastText && !w.wechatInFlight) {
-            void pushWechatText("\u3010\u7535\u8111\u7AEF\u56DE\u590D\u3011\n" + clipPushText(w.lastText, 6e3));
-          }
-          w.desktopSeen = false;
-          w.wechatInFlight = false;
-          w.lastText = "";
+          if (w.turnKind && w.turnKind !== "wechat" && w.turnText) pushClaudeReply(w.turnKind, w.turnText);
         }
       }
     } catch (error) {
@@ -5685,12 +5742,23 @@ function apply(ctx) {
       if (wechatPushSink === registered) wechatPushSink = null;
     };
   }
-  async function pushWechatText(text) {
-    if (!wechatPushSink || !text) return;
+  function currentWechatPush() {
     try {
-      await wechatPushSink(String(text));
+      const service = typeof ctx.get === "function" ? ctx.get("sessionManagerWechatPush") : null;
+      if (service && typeof service.push === "function") return service.push.bind(service);
+    } catch {
+    }
+    return wechatPushSink;
+  }
+  async function pushWechatText(text) {
+    const push = currentWechatPush();
+    if (!push || !text) return false;
+    try {
+      await push(String(text));
+      return true;
     } catch (error) {
       logWarn("session-manager: \u5FAE\u4FE1\u63A8\u9001\u5931\u8D25", error);
+      return false;
     }
   }
   function setWechatFileSink(sink) {
@@ -6214,7 +6282,7 @@ function apply(ctx) {
       waiters.clear();
       currentTurns.clear();
       lastText.clear();
-      desktopTurnText.clear();
+      turnPushKinds.clear();
       wechatTurnKeys.clear();
       for (const id of publishedDsh) {
         void removePresence("dsh", id, process.env).catch(() => {
