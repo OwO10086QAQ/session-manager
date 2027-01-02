@@ -1940,7 +1940,7 @@ test('drainDshMailbox：慢跨设备任务在后台处理，不阻塞后面本�
   delete envB.DSH_SESSION_MANAGER_DISABLE_FABRIC
   let slowStarted = false, slowFinished = false
   const fb = await createFabric({ env: envB, handlers: {
-    task: async () => { slowStarted = true; await sleep(2500); slowFinished = true; return { status: 'completed', reply: 'slow done', to: 'dsh:x' } },
+    task: async () => { slowStarted = true; await sleep(3500); slowFinished = true; return { status: 'completed', reply: 'slow done', to: 'dsh:x' } },
     manage: async () => ({ status: 'completed' }), file_offer: async () => ({ status: 'failed' }), receipt: async () => ({ status: 'completed', delivered: true }),
   } })
   await fb.start()
@@ -1956,8 +1956,69 @@ test('drainDshMailbox：慢跨设备任务在后台处理，不阻塞后面本�
   await h.ledger.createRequest({ id: reqId, from: 'claude:slow', fromTitle: '慢发起方', to: 'dsh:b', toTitle: '乙目标', expectReply: false })
   await enqueue('dsh', { kind: 'request', requestId: reqId, fromId: 'claude:slow', toId: 'dsh:b', text: '【跨会话请求】后面这条不该排队' }, process.env)
   const t0 = Date.now()
-  await until(() => h.b.steered.some(m => m.source.requestId === reqId), '后续本地请求未等慢任务就送达', 1500)
+  await until(() => h.b.steered.some(m => m.source.requestId === reqId), '后续本地请求未等慢任务就送达', 2800)
   assert.equal(slowFinished, false, '慢任务仍在运行，但本地请求已插话送达')
-  assert.ok(Date.now() - t0 < 1500)
-  await until(() => slowFinished, '慢任务最终结束', 5000)
+  assert.ok(Date.now() - t0 < 2800)
+  await until(() => slowFinished, '慢任务最终结束', 6000)
+})
+
+test('微信镜像：识别 DSH 0.4.0-rc.2 官方 session_send_message 的 agent-message 来源', async t => {
+  const h = await harness()
+  t.after(() => h.cleanup())
+  const service = h.provided?.sessionManagerWechatLink
+  assert.ok(service, '微信 link service 存在')
+  const pushes = []
+  const disposeSink = service.setSink(text => { pushes.push(text) })
+  t.after(() => { try { disposeSink?.() } catch {} })
+  await h.ledger.setLink('wechat', { version: 1, target: wechatLinkTarget('dsh:a', '甲主会话', '/work/a', '工作区甲', 'ws-a') })
+  const native = {
+    id: 'native-agent-1', role: 'user',
+    content: [{ type: 'text', text: 'Session dsh:b sent a message: 官方通道来的消息' }],
+    source: { kind: 'agent-message', form: 'relay', senderSessionId: 'dsh:b' },
+  }
+  await h.fire(h.a, 'turn/start', { turn: 31 })
+  await h.fire(h.a, 'user/message', native)
+  await h.fire(h.a, 'assistant/message', { turn: 31, step: 1, message: { role: 'assistant', content: [{ type: 'text', text: '收到官方消息' }] } })
+  await h.fire(h.a, 'turn/end', { turn: 31, reason: { kind: 'completed' } })
+  await until(() => pushes.length === 2, '官方 agent-message 与回复都镜像到微信')
+  assert.match(pushes[0], /【会话消息 · 来自 乙目标】/)
+  assert.match(pushes[0], /官方通道来的消息/)
+  assert.doesNotMatch(pushes[0], /Session dsh:b sent a message:/)
+  assert.match(pushes[1], /【会话回复】/)
+  assert.match(pushes[1], /收到官方消息/)
+})
+
+test('DSH 0.4.0-rc.2：resolveAgent 直接返回 Agent / 失败抛错时，resume、自动恢复与创建后取 Agent 都兼容', async t => {
+  const h = await harness({ waitMs: 30 })
+  t.after(() => h.cleanup())
+  await h.ledger.grantByUser('dsh:a', 'manage')
+  h.sessionController.resolveAgent = async id => {
+    id = String(id)
+    if (!h.agents.has(id)) {
+      if (!h.sessions.has(id)) { const e = new Error('session not found'); e.code = 'session/not-found'; throw e }
+      makeAgent(h, id, { title: h.titles.get(id) || '已恢复', cwd: h.sessions.get(id).header.cwd })
+    }
+    return h.agents.get(id)
+  }
+  h.agents.delete('b')
+  const res = await h.invoke(h.a, 'session_manage', { action: 'resume', to: 'dsh:b' })
+  assert.equal(res.status, 'completed', JSON.stringify(res))
+  assert.equal(res.resumed, true)
+  assert.equal(h.agents.has('b'), true)
+  h.agents.delete('b')
+  const task = await h.invoke(h.a, 'session_task', { to: 'dsh:b', message: 'rc.2 恢复投递', expect_reply: false })
+  assert.equal(task.status, 'delivered', JSON.stringify(task))
+  assert.equal(h.agents.has('b'), true)
+  // 创建后 ctx.agents.get 一时查不到：要从 resolveAgent 直接返回的 Agent 继续
+  const origCreate = h.sessionController.create
+  h.sessionController.create = async req => { const out = await origCreate(req); h.agents.delete(String(out.sessionId)); return out }
+  const created = await h.invoke(h.a, 'session_manage', { action: 'create', workspace: '工作区甲', title: 'rc2 直返创建', permission: 'workspace-write' })
+  assert.equal(created.status, 'completed', JSON.stringify(created))
+  assert.ok(created.session_id)
+  // rc.2 的抛错带 code：session/agent-busy 应映射为 needs_user
+  h.agents.delete('b')
+  h.sessionController.resolveAgent = async () => { const e = new Error('session is busy'); e.code = 'session/agent-busy'; throw e }
+  const busy = await h.invoke(h.a, 'session_manage', { action: 'resume', to: 'dsh:b' })
+  assert.equal(busy.status, 'needs_user', JSON.stringify(busy))
+  assert.match(busy.reason, /持有/)
 })

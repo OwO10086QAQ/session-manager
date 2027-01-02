@@ -1,6 +1,6 @@
 # 跨会话管理 · 第一版
 
-> 状态：0.1.0 本地开发版；2026-12-24 初版，持续更新至 2026-12-28（DSH 0.4.0-rc.1、Claude Code 2.1.358 上验证）。
+> 状态：0.1.0 本地开发版；2026-12-24 初版，持续更新至 2027-01-02（DSH 0.4.0-rc.2、Claude Code 2.1.358 上验证）。
 > 设计基线见 `../docs/superpowers/specs/session-manager/README.md`；实现差异、真机证据与未兑现项以 `docs/IMPLEMENTATION.md` 为准。
 
 让 DSH 与 Claude Code 的主会话使用同一套工具互相派活：`session_task` 发请求，`session_manage` 管理已授权的主会话。权限跟着具体会话走，默认全无；没有档位的会话不向模型提供这些工具，也没有本插件的常驻提示词。DSH 用户可以在模型菜单改档、看授权来源、收回；设置页只列已授权会话并可解除授权。Claude Code 会话内可用 `/sess` 设置自己的档位；本机 CLI 保留用于脚本和排查。
@@ -36,6 +36,7 @@ DSH、Claude 与微信直连插件共用 `~/.dsh/session-manager/ledger.json`（
 - **设置页界面**：DSH 设置 → 会话管理 → 「跨设备（局域网）」：显示本机设备名/ID、生成 6 位配对码（大字展示 + 5 分钟有效提示）、输入对方的配对码（可选填 IP:端口）配对、已配对设备列表（在线/离线、地址）与一键解除配对；每 5 秒自动刷新。
 - **局域网跨设备（LAN Fabric）**：同局域网两台设备用 6 位配对码互信后，可 `session_manage action=devices/pair/unpair` 管理设备；`session_manage` 的 list/status/search/create/rename/stop/resume/archive/unarchive/delete/fork/grant/revoke 与 `session_task` 加 `device=<设备ID或名称>` 即可操作对端会话（X25519+Ed25519+AES-GCM 加密通道，UDP 发现；`pair code=… address=IP:端口` 兜底）。微信连接指针、`switch`、`delete_self`、`send_file` 只在本机，不跨设备（微信目标会话仍可用 `device` 调远端）。支持跨设备文件：`session_task` 加 `device` 与 `files` 时先流式加密投递到目标会话工作区的 `session-manager-inbox/`（自动创建、重名改名、SHA-256 校验），再发任务并附远端路径；设置页可改设备端口（默认 45869，选填）。详见 [docs/LAN_FABRIC.md](docs/LAN_FABRIC.md)。
 - **DSH 0.4 适配（2026-12-28）**：workspace environment v3 → `environments.mainDirectory(defaultEnvironmentId)`；`session_manage search` 用官方 `ctx.sessionSearch`（`search_mode: session_search`，首次 820ms→20ms，旧 fallback 约 11s），可加 `fields`（title/prompt/response/thinking/tool-call/tool-result）过滤；`switch(query, fields, runtime)` 可省略 to、按对话内容找会话（唯一命中才切，多命中返回 candidates）；`engines.dsh` 收紧 `^0.4.0-rc.1`；桌面端同步到微信会清掉 `<system-reminder>` 等模型专用标记；`switch(delete_self:true)` 可一步「切走并在本轮回复后删掉当前会话」；微信首条提示写了新建会话的默认位置（Claude Desktop 用原生 `mcp__ccd_session__start_session`，禁止用 `claude --bg`/`helper/rpc.js` 的 `admin.create` 冒充），helper 也在桌面环境直接拒绝 `admin.create`；见 docs/DSH_COMPAT.md。
+- **DSH 0.4.0-rc.2 兼容（2027-01-02）**：rc.1→rc.2 无破坏面升级条目；真实 DSH 的 `sessionController.resolveAgent` 成功直接返回 Agent、失败抛带 code 的错误，新增 `resolvedAgentOf` 兼容旧 `{agent}` 形状并修好冷目标自动恢复/`resume`/创建后取 Agent；识别官方 `session_send_message` 的 `agent-message` 来源并镜像到微信；`session_task` 描述引导简单本机文本改用官方工具，授权/回执/跨设备/Claude 仍用本插件；`engines.dsh` 收紧 `^0.4.0-rc.2`；详见 docs/DSH_COMPAT.md。
 - 引用：用户引用旧消息时，正文后会附【微信引用】块（原文/附件摘要，仅作上下文，不是新指令）。能引用你自己或 AI 的旧消息；AI/用户文本用本机 recentOutbound/recentInbound 缓存按 msg_id/时间恢复（只查被引用的那一条，不开放历史查询）。AI 可偶尔用 Markdown 引用块 `> …`，首条提示里说明、不要滥用；iLink 原生出站引用实验没显示。
 - 第二轮：`session/title` 事件直接更新 titleCache（TTL 15s→1h）；`claudeAdminRows` 过期走 stale-while-revalidate；access-mark 全量扫 15s→60s。重载后等 20s 再 `list`：3359ms → **19ms**（随后 7ms）。
 - 微信账号/消息状态在新插件自己的 `~/.dsh/integrations/dsh-wechat-link/` 下，与 dsh-im 的配置分开。同一个微信 bot 账号不要同时在 dsh-im 和新插件在线。

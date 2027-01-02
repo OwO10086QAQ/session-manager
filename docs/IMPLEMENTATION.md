@@ -480,3 +480,10 @@
 - 保留边界：Claude 原生 peer socket（`live:false + occupied_by` 的外部 Claude 桌面会话）没有 wait/steer 参数，仍可能排队；steer 只在下一个 step 合入，不会强杀进行中的工具调用（若当前 step 是长工具调用，合入要等它结束）。
 - 验证：DSH 插件 47 条（新增“慢 `device_task` 不阻塞后续本地请求”的并发用例；超时/停止/合并/跨设备回执断言 `steered`）+ Claude 18 条（请求与回执都 `promptSubmit wait:false`，不再走 `session.send`）全过。
 - Windows 端需更新到本提交并重启 DSH 才会让它的接收方向也使用新逻辑；Mac 端已重载插件。
+
+## 2027-01-02：DSH 0.4.0-rc.2 兼容与官方能力衔接
+
+- 升级验证：rc.1→rc.2 无破坏面指南（仅新文本文件 0644，与本插件无关）；逐项核对 sessionController/workspaceRegistry/sessionQuery/permissionPresets/agentPresets/agentLoop/sessionPersistence/agentTeams/webServer 均在。
+- 真实兼容修复：`sessionController.resolveAgent` 在 rc.2 成功直接返回 Agent、失败抛错，旧 mock 的 `{agent}` 掩盖了这点。加 `dsh-compat.resolvedAgentOf` 兼容两种形状，修 `ensureDshTargetActive`、`manageResume`、`manageCreate`（含 error code 映射）。
+- 官方能力衔接：`tool-session-control` 的 `session_send_message` 已启用 → 识别官方 `agent-message` 来源并镜像微信；`session_task` 描述引导简单本机文本用官方工具；保留本插件请求的 user 气泡（官方 agent-message 是折叠 trigger 卡）；本地投递继续用官方 resolveAgent + agent.steer。session-auto-resume/tool-session-query/agent-team/device-hub 核对后保留各自边界（详见 docs/DSH_COMPAT.md）。
+- 测试：`npm run build`、`npm test` 97 条、`npm run test:claude` 18 条、`claude plugin validate` 全过；rc.2 烟测 list_workspaces/devices/list/search/team_mode/微信调试 /help 正常。

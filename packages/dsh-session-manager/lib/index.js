@@ -2371,6 +2371,12 @@ function optionalSessionSearch(ctx) {
     return null;
   }
 }
+function resolvedAgentOf(result) {
+  if (!result || typeof result !== "object") return null;
+  if (result.agent && typeof result.agent === "object") return result.agent;
+  if (result.error) return null;
+  return result.session || typeof result.steer === "function" ? result : null;
+}
 
 // packages/dsh-session-manager/src/index.js
 var name = "dsh-session-manager";
@@ -3233,6 +3239,30 @@ function apply(ctx) {
       logWarn("session-manager: \u63A8\u9001\u8DE8\u4F1A\u8BDD\u6D88\u606F\u5931\u8D25", error);
     }
   }
+  async function pushDshNativeAgentMessage(sid, key, event, source, turn) {
+    try {
+      const tk = turnKeyOf(sid, turn);
+      if (tk && !wechatTurnKeys.has(tk)) turnPushKinds.set(tk, "session");
+      if (!await isWechatTarget(key)) return;
+      const raw = cleanDesktopText(eventSearchText(event));
+      if (!raw) return;
+      const prefix = /^Session\s+(\S+)\s+sent a message:\s*/i.exec(raw);
+      const senderRaw = String(source?.senderSessionId || (prefix ? prefix[1] : "")).trim();
+      const body = prefix && prefix.index === 0 ? raw.slice(prefix[0].length).trim() : raw;
+      let fromTitle = "";
+      if (senderRaw) {
+        try {
+          fromTitle = await titleOf(rawIdOf(senderRaw)) || "";
+        } catch {
+        }
+        if (!fromTitle) fromTitle = senderRaw;
+      }
+      if (!fromTitle) fromTitle = "\u5176\u4ED6\u4F1A\u8BDD";
+      await pushWechatText("\u3010\u4F1A\u8BDD\u6D88\u606F \xB7 \u6765\u81EA " + fromTitle + "\u3011\n" + clipPushText(body, 4e3));
+    } catch (error) {
+      logWarn("session-manager: \u63A8\u9001\u5B98\u65B9\u4F1A\u8BDD\u6D88\u606F\u5931\u8D25", error);
+    }
+  }
   async function onSessionEvent(session, event) {
     if (disposed) return;
     const sid = String(session.id);
@@ -3267,6 +3297,10 @@ function apply(ctx) {
       }
       if (managerMsg && source.purpose === "receipt") {
         void pushDshSessionRelay(sid, key, event, source, turn2);
+        return;
+      }
+      if (!managerMsg && source?.kind === "agent-message") {
+        void pushDshNativeAgentMessage(sid, key, event, source, turn2);
         return;
       }
       if (!managerMsg && (source?.kind === "user" || source?.kind === "human")) {
@@ -4677,7 +4711,7 @@ function apply(ctx) {
     if (!createdAgent) {
       try {
         const found = await ctx.sessionController.resolveAgent(rawId);
-        if (found?.agent) createdAgent = found.agent;
+        createdAgent = resolvedAgentOf(found) || createdAgent;
       } catch {
       }
     }
@@ -4925,9 +4959,14 @@ function apply(ctx) {
     try {
       result = await ctx.sessionController.resolveAgent(target.rawId);
     } catch (error) {
-      return fail("\u6062\u590D\u5931\u8D25\uFF1A" + errorText(error));
+      const code2 = String(error?.code || "");
+      const message = errorText(error);
+      if (code2 === "session/agent-busy" || code2 === "session/writer-held") return { status: "needs_user", to: target.id, reason: "\u4F1A\u8BDD\u8FD8\u88AB\u5176\u4ED6\u6D3B\u8FDB\u7A0B\u6301\u6709\uFF0C\u4E0D\u80FD\u5E76\u53D1\u6062\u590D\uFF1A" + message };
+      if (code2 === "session/not-found") return { status: "unreachable", to: target.id, reason: "\u627E\u4E0D\u5230\u4F1A\u8BDD\uFF1A" + message };
+      return fail("\u6062\u590D\u5931\u8D25\uFF1A" + message);
     }
-    if (result?.agent) {
+    const agent = resolvedAgentOf(result);
+    if (agent) {
       await publishDshSessionPresence(target.rawId);
       await syncAll();
       return { status: "completed", to: target.id, resumed: true, note: "\u5DF2\u6062\u590D\u4F46\u672A\u53D1\u9001\u4EFB\u4F55\u6D88\u606F\uFF1B\u539F\u4F1A\u8BDD ID \u4E0E\u6388\u6743\u4FDD\u7559\u3002" };
@@ -5370,15 +5409,16 @@ function apply(ctx) {
     try {
       resolved = await ctx.sessionController.resolveAgent(rawId);
     } catch (error) {
-      return { record, activated: false, error: errorText(error) };
+      return { record, activated: false, error: errorText(error), code: String(error?.code || "") };
     }
-    if (!resolved?.agent) {
+    const resolvedAgent = resolvedAgentOf(resolved);
+    if (!resolvedAgent) {
       const code = resolved?.error?.code || "";
       const reason = resolved?.error?.message || code || "\u5BBF\u4E3B\u6CA1\u6709\u8FD4\u56DE\u6D3B Agent";
       return { record, activated: false, error: String(reason), code };
     }
     for (let i = 0; i < 20; i += 1) {
-      const agent = liveMain() || (isMainAgent(resolved.agent) ? resolved.agent : null);
+      const agent = liveMain() || (isMainAgent(resolvedAgent) ? resolvedAgent : null);
       if (agent) {
         try {
           await publishDshSessionPresence(rawId);
@@ -6151,7 +6191,7 @@ function apply(ctx) {
   };
   const sessionTask = {
     name: "session_task",
-    description: "\u5411\u53E6\u4E00\u4E2A\u4E3B\u4F1A\u8BDD\uFF08DSH \u6216\u5DF2\u63A5\u5165\u7684 Claude Code\uFF0C\u53EF\u8DE8\u5DE5\u4F5C\u533A\uFF09\u53D1\u4E00\u6761\u5177\u4F53\u8BF7\u6C42\u6216\u544A\u77E5\u3002files \u53EF\u9009\uFF1A\u9644\u4E0A\u540C\u673A\u7EDD\u5BF9\u8DEF\u5F84\u6570\u7EC4\uFF08\u6700\u591A 20 \u4E2A\uFF09\uFF0C\u53EA\u4F20\u5730\u5740\u4E0D\u590D\u5236\u6587\u4EF6\uFF0C\u8BA9\u76EE\u6807\u76F4\u63A5\u8BFB\u3002to \u7528\u7A33\u5B9A ID \u6216\u552F\u4E00\u6807\u9898\uFF1B\u7ED3\u679C\u6A21\u7CCA\u4F1A\u8FD4\u56DE candidates \u4E14\u4E0D\u53D1\u9001\u3002expect_reply \u9ED8\u8BA4 true\uFF1ADSH \u76EE\u6807\u672C\u8F6E\u7ED3\u675F\u53EF\u76F4\u63A5\u8FD4\u56DE\u6700\u7EC8\u7B54\u590D\uFF1B\u8D85\u65F6\u6216\u8DE8\u5BBF\u4E3B\u65F6\u8FD4\u56DE accepted \u548C request_id\uFF0C\u4E0D\u7528\u8F6E\u8BE2\u6216\u91CD\u53D1\uFF0C\u5BBF\u4E3B\u4F1A\u9001\u4E00\u6B21\u53EF\u89C1\u56DE\u6267\u3002\u6536\u5230 accepted \u540E\u8BF7\u5148\u7ED3\u675F\u672C\u8F6E\uFF0C\u7B49\u5BBF\u4E3B\u628A\u56DE\u6267\u4F5C\u4E3A\u4E0B\u4E00\u6761\u6D88\u606F\u9001\u6765\u518D\u7EE7\u7EED\uFF0C\u4E0D\u8981\u5728\u540C\u4E00\u56DE\u5408 sleep \u7B49\u3002expect_reply=false \u6295\u9012\u6210\u529F\u5373 delivered\u3002\u82E5\u76EE\u6807\u662F\u88AB Claude Code \u684C\u9762\u7AEF\u7B49\u5916\u90E8\u8FDB\u7A0B\u5360\u7528\u3001live:false \u7684 Claude \u4F1A\u8BDD\uFF0C\u4F1A\u81EA\u52A8\u901A\u8FC7 Claude Code \u539F\u751F peer socket \u6295\u9012\uFF1A\u6709\u53EF\u8DDF\u8E2A transcript \u65F6\u8FD4\u56DE status=accepted\u3001via=claude-peer-socket\u3001reply_receipt:auto\uFF08\u6B63\u5E38\u7ED3\u675F\u672C\u8F6E\u7B49\u56DE\u6267\uFF09\uFF1B\u627E\u4E0D\u5230 transcript \u65F6\u8FD4\u56DE status=delivered\u3001reply_receipt:none\uFF0C\u6B64\u65F6\u56DE\u590D\u53EA\u51FA\u73B0\u5728\u76EE\u6807\u4F1A\u8BDD\u91CC\u3002\u53E6\u4E00\u53F0\u5DF2\u914D\u5BF9\u8BBE\u5907\u4E0A\u7684\u4F1A\u8BDD\uFF1A\u52A0 device=\u8BBE\u5907\u540D\u79F0\u6216\u8BBE\u5907 ID\uFF08\u5148\u7528 session_manage action=devices \u770B\u8BBE\u5907\uFF1Baction=pair \u914D\u5BF9\uFF09\uFF0Cto \u7528\u90A3\u53F0\u8BBE\u5907\u4E0A\u7684\u4F1A\u8BDD ID/\u6807\u9898\uFF1B\u8BF7\u6C42\u7528\u540C\u4E00\u5957\u8DE8\u4F1A\u8BDD\u8BED\u8A00\u9001\u5230\u5BF9\u7AEF\u5E76\u540C\u6B65\u7B49\u5F85\u7ED3\u679C\uFF08expect_reply=true \u65F6\u7B49\u5230\u5BF9\u7AEF\u672C\u5730\u8D85\u65F6/\u7B54\u590D\uFF1B\u5BF9\u7AEF\u8D85\u65F6\u8FD4\u56DE accepted\uFF0C\u4E0D\u8981\u91CD\u53D1\uFF09\u3002files \u4E0E device \u4E00\u8D77\u7528\uFF1A\u6587\u4EF6\u4F1A\u5148\u7ECF\u52A0\u5BC6\u901A\u9053\u6D41\u5F0F\u6295\u9012\u5230\u76EE\u6807\u4F1A\u8BDD\u5DE5\u4F5C\u533A\u4E0B\u7684 session-manager-inbox/\uFF08\u81EA\u52A8\u521B\u5EFA\u3001\u91CD\u540D\u81EA\u52A8\u6539\u540D\u3001\u4E0D\u8986\u76D6\uFF09\uFF0C\u6D88\u606F\u91CC\u4F1A\u5E26\u4E0A\u8FDC\u7AEF\u6587\u4EF6\u8DEF\u5F84\u3002",
+    description: "\u5411\u53E6\u4E00\u4E2A\u4E3B\u4F1A\u8BDD\uFF08DSH \u6216\u5DF2\u63A5\u5165\u7684 Claude Code\uFF0C\u53EF\u8DE8\u5DE5\u4F5C\u533A\uFF09\u53D1\u4E00\u6761\u5177\u4F53\u8BF7\u6C42\u6216\u544A\u77E5\u3002files \u53EF\u9009\uFF1A\u9644\u4E0A\u540C\u673A\u7EDD\u5BF9\u8DEF\u5F84\u6570\u7EC4\uFF08\u6700\u591A 20 \u4E2A\uFF09\uFF0C\u53EA\u4F20\u5730\u5740\u4E0D\u590D\u5236\u6587\u4EF6\uFF0C\u8BA9\u76EE\u6807\u76F4\u63A5\u8BFB\u3002to \u7528\u7A33\u5B9A ID \u6216\u552F\u4E00\u6807\u9898\uFF1B\u7ED3\u679C\u6A21\u7CCA\u4F1A\u8FD4\u56DE candidates \u4E14\u4E0D\u53D1\u9001\u3002expect_reply \u9ED8\u8BA4 true\uFF1ADSH \u76EE\u6807\u672C\u8F6E\u7ED3\u675F\u53EF\u76F4\u63A5\u8FD4\u56DE\u6700\u7EC8\u7B54\u590D\uFF1B\u8D85\u65F6\u6216\u8DE8\u5BBF\u4E3B\u65F6\u8FD4\u56DE accepted \u548C request_id\uFF0C\u4E0D\u7528\u8F6E\u8BE2\u6216\u91CD\u53D1\uFF0C\u5BBF\u4E3B\u4F1A\u9001\u4E00\u6B21\u53EF\u89C1\u56DE\u6267\u3002\u6536\u5230 accepted \u540E\u8BF7\u5148\u7ED3\u675F\u672C\u8F6E\uFF0C\u7B49\u5BBF\u4E3B\u628A\u56DE\u6267\u4F5C\u4E3A\u4E0B\u4E00\u6761\u6D88\u606F\u9001\u6765\u518D\u7EE7\u7EED\uFF0C\u4E0D\u8981\u5728\u540C\u4E00\u56DE\u5408 sleep \u7B49\u3002expect_reply=false \u6295\u9012\u6210\u529F\u5373 delivered\u3002\u82E5\u76EE\u6807\u662F\u88AB Claude Code \u684C\u9762\u7AEF\u7B49\u5916\u90E8\u8FDB\u7A0B\u5360\u7528\u3001live:false \u7684 Claude \u4F1A\u8BDD\uFF0C\u4F1A\u81EA\u52A8\u901A\u8FC7 Claude Code \u539F\u751F peer socket \u6295\u9012\uFF1A\u6709\u53EF\u8DDF\u8E2A transcript \u65F6\u8FD4\u56DE status=accepted\u3001via=claude-peer-socket\u3001reply_receipt:auto\uFF08\u6B63\u5E38\u7ED3\u675F\u672C\u8F6E\u7B49\u56DE\u6267\uFF09\uFF1B\u627E\u4E0D\u5230 transcript \u65F6\u8FD4\u56DE status=delivered\u3001reply_receipt:none\uFF0C\u6B64\u65F6\u56DE\u590D\u53EA\u51FA\u73B0\u5728\u76EE\u6807\u4F1A\u8BDD\u91CC\u3002\u53E6\u4E00\u53F0\u5DF2\u914D\u5BF9\u8BBE\u5907\u4E0A\u7684\u4F1A\u8BDD\uFF1A\u52A0 device=\u8BBE\u5907\u540D\u79F0\u6216\u8BBE\u5907 ID\uFF08\u5148\u7528 session_manage action=devices \u770B\u8BBE\u5907\uFF1Baction=pair \u914D\u5BF9\uFF09\uFF0Cto \u7528\u90A3\u53F0\u8BBE\u5907\u4E0A\u7684\u4F1A\u8BDD ID/\u6807\u9898\uFF1B\u8BF7\u6C42\u7528\u540C\u4E00\u5957\u8DE8\u4F1A\u8BDD\u8BED\u8A00\u9001\u5230\u5BF9\u7AEF\u5E76\u540C\u6B65\u7B49\u5F85\u7ED3\u679C\uFF08expect_reply=true \u65F6\u7B49\u5230\u5BF9\u7AEF\u672C\u5730\u8D85\u65F6/\u7B54\u590D\uFF1B\u5BF9\u7AEF\u8D85\u65F6\u8FD4\u56DE accepted\uFF0C\u4E0D\u8981\u91CD\u53D1\uFF09\u3002files \u4E0E device \u4E00\u8D77\u7528\uFF1A\u6587\u4EF6\u4F1A\u5148\u7ECF\u52A0\u5BC6\u901A\u9053\u6D41\u5F0F\u6295\u9012\u5230\u76EE\u6807\u4F1A\u8BDD\u5DE5\u4F5C\u533A\u4E0B\u7684 session-manager-inbox/\uFF08\u81EA\u52A8\u521B\u5EFA\u3001\u91CD\u540D\u81EA\u52A8\u6539\u540D\u3001\u4E0D\u8986\u76D6\uFF09\uFF0C\u6D88\u606F\u91CC\u4F1A\u5E26\u4E0A\u8FDC\u7AEF\u6587\u4EF6\u8DEF\u5F84\u3002\u672C\u673A DSH \u4F1A\u8BDD\u4E4B\u95F4\u53EA\u53D1\u6587\u672C\u3001\u4E0D\u9700\u8981\u56DE\u6267\u65F6\uFF0C\u4E5F\u53EF\u7528 DSH \u5B98\u65B9 session_send_message\uFF08\u5B98\u65B9\u8DE8\u4F1A\u8BDD\u63D2\u8BDD\u5DE5\u5177\uFF09\uFF1B\u9700\u8981\u6388\u6743\u6863\u4F4D\u3001\u7B49\u5F85\u7B54\u590D/\u56DE\u6267\u3001\u8DE8\u8BBE\u5907\u6216 Claude \u4F1A\u8BDD\u65F6\u7528\u672C\u5DE5\u5177\u3002",
     parameters: {
       type: "object",
       properties: {

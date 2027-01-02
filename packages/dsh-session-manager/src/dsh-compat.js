@@ -27,3 +27,13 @@ export function optionalSessionSearch(ctx) {
     return null
   }
 }
+
+/** DSH 0.4.0-rc.2 and newer: sessionController.resolveAgent() returns the Agent
+ * directly on success and throws on failure. Older hosts/mocks may return
+ * { agent } or { error }. Normalize both shapes to the Agent or null. */
+export function resolvedAgentOf(result) {
+  if (!result || typeof result !== 'object') return null
+  if (result.agent && typeof result.agent === 'object') return result.agent
+  if (result.error) return null
+  return (result.session || typeof result.steer === 'function') ? result : null
+}

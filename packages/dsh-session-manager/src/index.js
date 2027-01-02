@@ -12,7 +12,7 @@ import { stripAccessTitleMark, titleWithAccessMark } from '../../core/src/access
 import { claudeTranscriptCursor, pollClaudePeerReply } from '../../claude-session-manager/helper/peer-message.js'
 import { listDesktopSessions, desktopFolderOf } from '../../claude-session-manager/helper/claude-desktop.js'
 import { searchClaudeTranscripts } from '../../claude-session-manager/helper/claude-transcript-search.js'
-import { workspaceMainDirectoryOf, optionalSessionSearch } from './dsh-compat.js'
+import { workspaceMainDirectoryOf, optionalSessionSearch, resolvedAgentOf } from './dsh-compat.js'
 
 export const name = 'dsh-session-manager'
 export const inject = [
@@ -946,6 +946,30 @@ export function apply(ctx) {
     } catch (error) { logWarn('session-manager: 推送跨会话消息失败', error) }
   }
 
+  // DSH 0.4.0-rc.2's official session_send_message delivers a steer user message
+  // with source { kind:'agent-message', form:'relay', senderSessionId }. Mirror
+  // those to WeChat too when the receiving session is the linked target, and
+  // use the sender session's title when it can be resolved.
+  async function pushDshNativeAgentMessage(sid, key, event, source, turn) {
+    try {
+      const tk = turnKeyOf(sid, turn)
+      if (tk && !wechatTurnKeys.has(tk)) turnPushKinds.set(tk, 'session')
+      if (!(await isWechatTarget(key))) return
+      const raw = cleanDesktopText(eventSearchText(event))
+      if (!raw) return
+      const prefix = /^Session\s+(\S+)\s+sent a message:\s*/i.exec(raw)
+      const senderRaw = String(source?.senderSessionId || (prefix ? prefix[1] : '')).trim()
+      const body = prefix && prefix.index === 0 ? raw.slice(prefix[0].length).trim() : raw
+      let fromTitle = ''
+      if (senderRaw) {
+        try { fromTitle = (await titleOf(rawIdOf(senderRaw))) || '' } catch {}
+        if (!fromTitle) fromTitle = senderRaw
+      }
+      if (!fromTitle) fromTitle = '其他会话'
+      await pushWechatText('【会话消息 · 来自 ' + fromTitle + '】\n' + clipPushText(body, 4000))
+    } catch (error) { logWarn('session-manager: 推送官方会话消息失败', error) }
+  }
+
   async function onSessionEvent(session, event) {
     if (disposed) return
     const sid = String(session.id)
@@ -980,6 +1004,12 @@ export function apply(ctx) {
       }
       if (managerMsg && source.purpose === 'receipt') {
         void pushDshSessionRelay(sid, key, event, source, turn)
+        return
+      }
+      // Official DSH cross-session message (session_send_message): source
+      // kind 'agent-message' with the sender's Session id. Not human input.
+      if (!managerMsg && source?.kind === 'agent-message') {
+        void pushDshNativeAgentMessage(sid, key, event, source, turn)
         return
       }
       // Human input typed on the computer (DSH UI): source.kind 'user' (or
@@ -2271,7 +2301,7 @@ export function apply(ctx) {
     if (!createdAgent) {
       try {
         const found = await ctx.sessionController.resolveAgent(rawId)
-        if (found?.agent) createdAgent = found.agent
+        createdAgent = resolvedAgentOf(found) || createdAgent
       } catch {}
     }
     if (!createdAgent) {
@@ -2492,8 +2522,17 @@ export function apply(ctx) {
     if (target.archived) return { status: 'needs_user', to: target.id, reason: '目标已归档；请先 session_manage action=unarchive，再 resume。' }
     if (ctx.agents.get(target.rawId) || target.live) return { status: 'failed', to: target.id, reason: '该会话已有活进程（可能有人正在用），不能重复恢复。' }
     let result
-    try { result = await ctx.sessionController.resolveAgent(target.rawId) } catch (error) { return fail('恢复失败：' + errorText(error)) }
-    if (result?.agent) {
+    try { result = await ctx.sessionController.resolveAgent(target.rawId) }
+    catch (error) {
+      // DSH 0.4.0-rc.2 throws on failure; map its error codes like the old {error} shape.
+      const code = String(error?.code || '')
+      const message = errorText(error)
+      if (code === 'session/agent-busy' || code === 'session/writer-held') return { status: 'needs_user', to: target.id, reason: '会话还被其他活进程持有，不能并发恢复：' + message }
+      if (code === 'session/not-found') return { status: 'unreachable', to: target.id, reason: '找不到会话：' + message }
+      return fail('恢复失败：' + message)
+    }
+    const agent = resolvedAgentOf(result)
+    if (agent) {
       await publishDshSessionPresence(target.rawId)
       await syncAll()
       return { status: 'completed', to: target.id, resumed: true, note: '已恢复但未发送任何消息；原会话 ID 与授权保留。' }
@@ -2903,14 +2942,15 @@ export function apply(ctx) {
     if (typeof ctx.sessionController?.resolveAgent !== 'function') return { record, activated: false, error: '宿主没有 sessionController.resolveAgent，无法自动恢复' }
     let resolved = null
     try { resolved = await ctx.sessionController.resolveAgent(rawId) }
-    catch (error) { return { record, activated: false, error: errorText(error) } }
-    if (!resolved?.agent) {
+    catch (error) { return { record, activated: false, error: errorText(error), code: String(error?.code || '') } }
+    const resolvedAgent = resolvedAgentOf(resolved)
+    if (!resolvedAgent) {
       const code = resolved?.error?.code || ''
       const reason = resolved?.error?.message || code || '宿主没有返回活 Agent'
       return { record, activated: false, error: String(reason), code }
     }
     for (let i = 0; i < 20; i += 1) {
-      const agent = liveMain() || (isMainAgent(resolved.agent) ? resolved.agent : null)
+      const agent = liveMain() || (isMainAgent(resolvedAgent) ? resolvedAgent : null)
       if (agent) {
         try { await publishDshSessionPresence(rawId) } catch {}
         return { record: { ...record, live: true }, activated: true, agent }
@@ -3576,7 +3616,7 @@ export function apply(ctx) {
 
   const sessionTask = {
     name: 'session_task',
-    description: '向另一个主会话（DSH 或已接入的 Claude Code，可跨工作区）发一条具体请求或告知。files 可选：附上同机绝对路径数组（最多 20 个），只传地址不复制文件，让目标直接读。to 用稳定 ID 或唯一标题；结果模糊会返回 candidates 且不发送。expect_reply 默认 true：DSH 目标本轮结束可直接返回最终答复；超时或跨宿主时返回 accepted 和 request_id，不用轮询或重发，宿主会送一次可见回执。收到 accepted 后请先结束本轮，等宿主把回执作为下一条消息送来再继续，不要在同一回合 sleep 等。expect_reply=false 投递成功即 delivered。若目标是被 Claude Code 桌面端等外部进程占用、live:false 的 Claude 会话，会自动通过 Claude Code 原生 peer socket 投递：有可跟踪 transcript 时返回 status=accepted、via=claude-peer-socket、reply_receipt:auto（正常结束本轮等回执）；找不到 transcript 时返回 status=delivered、reply_receipt:none，此时回复只出现在目标会话里。另一台已配对设备上的会话：加 device=设备名称或设备 ID（先用 session_manage action=devices 看设备；action=pair 配对），to 用那台设备上的会话 ID/标题；请求用同一套跨会话语言送到对端并同步等待结果（expect_reply=true 时等到对端本地超时/答复；对端超时返回 accepted，不要重发）。files 与 device 一起用：文件会先经加密通道流式投递到目标会话工作区下的 session-manager-inbox/（自动创建、重名自动改名、不覆盖），消息里会带上远端文件路径。',
+    description: '向另一个主会话（DSH 或已接入的 Claude Code，可跨工作区）发一条具体请求或告知。files 可选：附上同机绝对路径数组（最多 20 个），只传地址不复制文件，让目标直接读。to 用稳定 ID 或唯一标题；结果模糊会返回 candidates 且不发送。expect_reply 默认 true：DSH 目标本轮结束可直接返回最终答复；超时或跨宿主时返回 accepted 和 request_id，不用轮询或重发，宿主会送一次可见回执。收到 accepted 后请先结束本轮，等宿主把回执作为下一条消息送来再继续，不要在同一回合 sleep 等。expect_reply=false 投递成功即 delivered。若目标是被 Claude Code 桌面端等外部进程占用、live:false 的 Claude 会话，会自动通过 Claude Code 原生 peer socket 投递：有可跟踪 transcript 时返回 status=accepted、via=claude-peer-socket、reply_receipt:auto（正常结束本轮等回执）；找不到 transcript 时返回 status=delivered、reply_receipt:none，此时回复只出现在目标会话里。另一台已配对设备上的会话：加 device=设备名称或设备 ID（先用 session_manage action=devices 看设备；action=pair 配对），to 用那台设备上的会话 ID/标题；请求用同一套跨会话语言送到对端并同步等待结果（expect_reply=true 时等到对端本地超时/答复；对端超时返回 accepted，不要重发）。files 与 device 一起用：文件会先经加密通道流式投递到目标会话工作区下的 session-manager-inbox/（自动创建、重名自动改名、不覆盖），消息里会带上远端文件路径。本机 DSH 会话之间只发文本、不需要回执时，也可用 DSH 官方 session_send_message（官方跨会话插话工具）；需要授权档位、等待答复/回执、跨设备或 Claude 会话时用本工具。',
     parameters: {
       type: 'object',
       properties: {
