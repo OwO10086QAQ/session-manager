@@ -252,14 +252,14 @@ test('desktop 用户本人打字回合：create 同样走 admin.create 后台会
   await clock.advance(1200)
 })
 
-test('session_task 经 Claude 官方 send 投递给同宿主目标，结束时用 prompt.submit 送一次回执', async ($, on) => {
+test('session_task 给另一个 Claude 会话：目标自己用 prompt.submit(wait:false) 插话，回执同样插话', async ($, on) => {
   const backend = makeBackend()
   const current = { id: 'c1' }
   const sent = []
   const submitted = []
   const clock = await startHost($, on, { backend, current, setup(register) {
     register('session.send', ($, e) => { sent.push(e); return { isDelivered: true } })
-    register('prompt.submit', ($, e) => { submitted.push(e.text); return { text: e.text } })
+    register('prompt.submit', ($, e) => { submitted.push(e); return { text: e.text } })
   } })
   backend.grantUser('claude:c1', 'manage')
   backend.publishPresence({ runtime: 'claude', id: 'claude:c2', rawId: 'c2', title: 'Claude 目标', cwd: '/work/c2', live: true })
@@ -269,32 +269,39 @@ test('session_task 经 Claude 官方 send 投递给同宿主目标，结束时�
   if (out.status !== 'accepted') throw new Error('task handler: ' + JSON.stringify(out))
   expect(out.status).toBe('accepted')
   const requestId = out.request_id
+  // 非目标会话不抢这封信，也不能用会排队的 session.send 代投。
   await clock.advance(1200)
-  expect(sent.length).toBe(1)
-  expect(sent[0].to).toBe('c2')
-  expect(sent[0].text).toContain('请给一句答复')
-  expect(backend.getRequest(requestId).status).toBe('accepted')
-  // Simulate delivery to the target by switching the current session ID.
+  expect(sent.length).toBe(0)
+  expect(submitted.length).toBe(0)
+  expect(backend.getRequest(requestId).status).toBe('queued')
+  // 目标会话自己 tick：prompt.submit(wait:false) 插话（繁忙时进入当前 turn 的下一步）。
   current.id = 'c2'
-  await $.session.receive({ origin: { kind: 'peer-send-message' }, text: sent[0].text })
+  await clock.advance(1200)
+  expect(sent.length).toBe(0)
+  expect(submitted.length).toBe(1)
+  expect(submitted[0].text).toContain('请给一句答复')
+  expect(submitted[0].wait).toBe(false)
+  expect(backend.getRequest(requestId).status).toBe('accepted')
   await $.turn.start({ turnId: 't1', agentId: undefined })
   await $.turn.complete({ turnId: 't1', reason: 'answer', answer: '这是最终答复', durationMs: 1, isAborted: false })
   expect(backend.getRequest(requestId).status).toBe('completed')
-  // Switch back to the origin: tick picks up the receipt and makes it visible.
+  // 回到发起会话：tick 领到回执，同样 wait:false 插话。
   current.id = 'c1'
   await clock.advance(1200)
-  expect(submitted.length).toBe(1)
-  expect(submitted[0]).toContain('这是最终答复')
-  expect(submitted[0]).toContain(requestId)
+  expect(submitted.length).toBe(2)
+  expect(submitted[1].text).toContain('这是最终答复')
+  expect(submitted[1].text).toContain(requestId)
+  expect(submitted[1].wait).toBe(false)
   expect(backend.getRequest(requestId).receiptSentAt).toBeGreaterThan(0)
 })
-
-test('session_task files：同机绝对路径附在请求文本里，相对路径被拒绝', async ($, on) => {
+test('session_task files：同机绝对路径附在请求文本里，相对路径被拒绝；目标会话自己插话领取', async ($, on) => {
   const backend = makeBackend()
   const current = { id: 'c1' }
   const sent = []
+  const submitted = []
   const clock = await startHost($, on, { backend, current, setup(register) {
     register('session.send', ($, e) => { sent.push(e); return { isDelivered: true } })
+    register('prompt.submit', ($, e) => { submitted.push(e); return { text: e.text } })
   } })
   backend.grantUser('claude:c1', 'manage')
   backend.publishPresence({ runtime: 'claude', id: 'claude:c2', rawId: 'c2', title: 'Claude 目标', cwd: '/work/c2', live: true })
@@ -302,14 +309,16 @@ test('session_task files：同机绝对路径附在请求文本里，相对路�
   const raw = await $.tool.call({ tool: TASK_FULL, to: 'Claude 目标', message: '看看这个文件', files: ['/tmp/from-claude.txt'] })
   const out = JSON.parse(raw.result)
   expect(out.status).toBe('accepted')
+  current.id = 'c2'
   await clock.advance(1200)
-  expect(sent.length).toBe(1)
-  expect(sent[0].text).toContain('/tmp/from-claude.txt')
-  expect(sent[0].text).toContain('同机文件路径 · 未复制，可直接读取')
+  expect(sent.length).toBe(0)
+  expect(submitted.length).toBe(1)
+  expect(submitted[0].text).toContain('/tmp/from-claude.txt')
+  expect(submitted[0].text).toContain('同机文件路径 · 未复制，可直接读取')
+  expect(submitted[0].wait).toBe(false)
   const bad = JSON.parse((await $.tool.call({ tool: TASK_FULL, to: 'Claude 目标', message: 'x', files: ['relative/file.txt'] })).result)
   expect(bad.status).toBe('failed')
 })
-
 test('随行权 send_file：linked Claude 会话经 relay.manage 发当前微信文件', async ($, on) => {
   const backend = makeBackend()
   const current = { id: 'c1' }
@@ -558,14 +567,13 @@ test('Claude 管理者 delete：调用 admin.delete，成功后撤授权且不�
   expect(backend.adminCalls.filter(c => c.method === 'admin.delete').length).toBe(1)
   await clock.advance(1200)
 })
-test('同轮多个 Claude 请求完成只发一条合并回执；已有 receiptSentAt 的请求跳过', async ($, on) => {
+test('同轮多个 Claude 请求完成只发一条合并回执（steer 插话）；已有 receiptSentAt 的请求跳过', async ($, on) => {
   const backend = makeBackend()
   const current = { id: 'c1' }
-  const sent = []
   const submitted = []
   const clock = await startHost($, on, { backend, current, setup(register) {
-    register('session.send', ($, e) => { sent.push(e); return { isDelivered: true } })
-    register('prompt.submit', ($, e) => { submitted.push(e.text); return { text: e.text } })
+    register('session.send', () => ({ isDelivered: true }))
+    register('prompt.submit', ($, e) => { submitted.push(e); return { text: e.text } })
   } })
   backend.grantUser('claude:c1', 'manage')
   backend.publishPresence({ runtime: 'claude', id: 'claude:c2', rawId: 'c2', title: 'Claude 合并目标', cwd: '/work/c2', live: true })
@@ -576,24 +584,27 @@ test('同轮多个 Claude 请求完成只发一条合并回执；已有 receiptS
   }
   for (const out of outs) expect(out.status).toBe('accepted')
   await clock.advance(1200)
-  expect(sent.length).toBe(3)
+  expect(submitted.length).toBe(0)
   backend.handle('ledger.updateRequest', { id: outs[0].request_id, patch: { receiptSentAt: 1 } })
   current.id = 'c2'
-  for (const item of sent) await $.session.receive({ origin: { kind: 'peer-send-message' }, text: item.text })
+  await clock.advance(1200)
+  expect(submitted.length).toBe(3)
+  expect(submitted.every(e => e.wait === false)).toBe(true)
   await $.turn.start({ turnId: 't-multi', agentId: undefined })
   await $.turn.complete({ turnId: 't-multi', reason: 'answer', answer: '合并回答', durationMs: 1, isAborted: false })
   current.id = 'c1'
   await clock.advance(1200)
-  expect(submitted.length).toBe(1)
-  expect(submitted[0]).toContain(outs[1].request_id)
-  expect(submitted[0]).toContain(outs[2].request_id)
-  expect(submitted[0]).not.toContain(outs[0].request_id)
-  expect(submitted[0]).toContain('已合并 2 条')
+  expect(submitted.length).toBe(4)
+  const receipt = submitted[3]
+  expect(receipt.wait).toBe(false)
+  expect(receipt.text).toContain(outs[1].request_id)
+  expect(receipt.text).toContain(outs[2].request_id)
+  expect(receipt.text).not.toContain(outs[0].request_id)
+  expect(receipt.text).toContain('已合并 2 条')
   expect(backend.getRequest(outs[0].request_id).receiptSentAt).toBe(1)
   expect(backend.getRequest(outs[1].request_id).receiptSentAt).toBeGreaterThan(0)
   expect(backend.getRequest(outs[2].request_id).receiptSentAt).toBeGreaterThan(0)
 })
-
 test('session_task 的 fromTitle 优先用真实 Claude 会话标题，不用 /reload-plugins 命令文本或工作区名', async ($, on) => {
   const backend = makeBackend()
   backend.grantUser('claude:c1', 'contact')

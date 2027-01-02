@@ -727,7 +727,7 @@ export function apply(ctx) {
               fromSessionId: first.to, fromTitle: first.toTitle || '（未命名目标）',
             },
           }
-          try { await originAgent.followup(message); sent = true } catch (error) { logWarn('session-manager: 无法投递回执 ' + ids.join(','), error) }
+          try { await originAgent.steer(message); sent = true } catch (error) { logWarn('session-manager: 无法投递回执 ' + ids.join(','), error) }
         }
       }
       if (!sent) continue
@@ -832,7 +832,7 @@ export function apply(ctx) {
     }
     try {
       // Requests are steering input: if the target is busy, deliver at its next
-      // step instead of waiting for the next turn. Receipts below stay queued.
+      // step instead of waiting for the next turn. Receipts are steering input too.
       await targetAgent.steer(relay)
     } catch (error) {
       await ledger.updateRequest(requestId, { status: 'failed', finishedAt: Date.now(), reason: '投递失败：' + errorText(error) })
@@ -975,17 +975,17 @@ export function apply(ctx) {
           }
         }
         if (source.purpose === 'wechat') return
-        await pushDshSessionRelay(sid, key, event, source, turn)
+        void pushDshSessionRelay(sid, key, event, source, turn)
         return
       }
       if (managerMsg && source.purpose === 'receipt') {
-        await pushDshSessionRelay(sid, key, event, source, turn)
+        void pushDshSessionRelay(sid, key, event, source, turn)
         return
       }
       // Human input typed on the computer (DSH UI): source.kind 'user' (or
       // 'human') without the sessionManager flag. rpcId is optional.
       if (!managerMsg && (source?.kind === 'user' || source?.kind === 'human')) {
-        await pushDshDesktopUser(sid, key, event, turn)
+        void pushDshDesktopUser(sid, key, event, turn)
         return
       }
       return
@@ -1018,9 +1018,14 @@ export function apply(ctx) {
     if (tk) { turnPushKinds.delete(tk); wechatTurnKeys.delete(tk) }
     // Mirror every final reply of the linked session except the turn that a
     // WeChat message itself started (the reply path already answers that one).
-    if (!wechatThisTurn && status === 'completed' && reply && await isWechatTarget(key)) {
+    if (!wechatThisTurn && status === 'completed' && reply) {
       const label = turnKind === 'desktop' ? '电脑端回复' : '会话回复'
-      void pushWechatText('【' + label + '】\n' + clipPushText(reply, 6000))
+      // Mirroring must never hold up the session event queue (ledger anchoring,
+      // waiter settlement and receipt delivery). The WeChat sink is fire-and-forget.
+      void (async () => {
+        try { if (await isWechatTarget(key)) await pushWechatText('【' + label + '】\n' + clipPushText(reply, 6000)) }
+        catch (error) { logWarn('session-manager: 推送会话回复失败', error) }
+      })()
     }
     const pendingReceipts = []
     for (const request of requests) {
@@ -1038,7 +1043,9 @@ export function apply(ctx) {
         pendingReceipts.push({ request: updated.request || request, status, reply, reason: summary })
       }
     }
-    if (pendingReceipts.length) await deliverReceiptEntries(pendingReceipts)
+    // Receipt delivery may involve a cross-device RPC; never block the event
+    // queue behind it. Delivery itself is steered and durable in the ledger.
+    if (pendingReceipts.length) void deliverReceiptEntries(pendingReceipts).catch(error => logWarn('session-manager: 投递回执失败', error))
     currentTurns.delete(sid)
     for (const mapKey of [...lastText.keys()]) {
       if (mapKey.startsWith(sid + '\0') && mapKey.endsWith('\0' + String(turn))) lastText.delete(mapKey)
@@ -1333,55 +1340,69 @@ export function apply(ctx) {
 
   // Background transport glue. It never creates a model turn: it only writes
   // this host's presence and drains envelopes addressed to live DSH sessions.
+  // These handlers can wait for a long remote call (up to the fabric RPC
+  // timeout). They run detached from the mailbox scan so ordinary requests
+  // and receipts behind them are not held up; claim() is the atomic arbiter.
+  async function processDshMailboxManagerAction(item) {
+    const env = item.envelope
+      const hold = await claim('dsh', item.path)
+      if (!hold) return
+      let result
+      try {
+        if (!Number.isFinite(env.expiresAt) || Date.now() <= env.expiresAt) {
+          if (Number.isFinite(env.expiresAt) && Date.now() > env.expiresAt) result = { status: 'failed', reason: '跨宿主管理请求已过期，未执行。' }
+          else result = await handleRemoteManagerAction(env)
+        } else result = { status: 'failed', reason: '跨宿主管理请求已过期，未执行。' }
+      } catch (error) { result = fail('DSH 处理跨宿主管理请求失败：' + errorText(error)) }
+      try {
+        if (typeof env.callId === 'string' && String(env.fromId || '').startsWith('claude:')) {
+          await enqueue('claude', { kind: 'manager_result', callId: env.callId, toId: env.fromId, result }, process.env)
+        }
+        await hold.discard()
+      } catch (error) {
+        try { await hold.release() } catch {}
+        logWarn('session-manager: 回传跨宿主管理结果失败 ' + String(env.callId || ''), error)
+      }
+  }
+
+  async function processDshMailboxDeviceTask(item) {
+    const env = item.envelope
+      const hold = await claim('dsh', item.path)
+      if (!hold) return
+      let result
+      try {
+        if (Number.isFinite(env.expiresAt) && Date.now() > env.expiresAt) result = { status: 'failed', reason: '跨设备任务已过期，未执行。' }
+        else if (typeof env.fromId !== 'string' || !env.fromId.startsWith('claude:')) result = { status: 'failed', reason: '跨设备任务缺少有效的发起会话。' }
+        else {
+          const level = await ledger.levelOf(env.fromId)
+          const linked = (await ledger.getLink('wechat'))?.target?.id === env.fromId
+          if (level !== 'contact' && level !== 'manage' && !linked) result = { status: 'failed', reason: '发起会话已没有有效的授权；未执行这个跨设备任务。' }
+          else result = await taskHandler(env.args, { remote: { fromId: env.fromId, fromTitle: env.fromTitle || '', fromCwd: env.fromCwd || '' } })
+        }
+      } catch (error) { result = fail('DSH 处理跨设备任务失败：' + errorText(error)) }
+      try {
+        if (typeof env.callId === 'string' && String(env.fromId || '').startsWith('claude:')) {
+          await enqueue('claude', { kind: 'device_task_result', callId: env.callId, toId: env.fromId, result }, process.env)
+        }
+        await hold.discard()
+      } catch (error) {
+        try { await hold.release() } catch {}
+        logWarn('session-manager: 回传跨设备任务结果失败 ' + String(env.callId || ''), error)
+      }
+  }
+
+
   async function drainDshMailbox() {
     let items
     try { items = await listEnvelopes('dsh', process.env) } catch { return }
     for (const item of items) {
       const env = item.envelope
       if (env && env.kind === 'manager_action') {
-        const hold = await claim('dsh', item.path)
-        if (!hold) continue
-        let result
-        try {
-          if (!Number.isFinite(env.expiresAt) || Date.now() <= env.expiresAt) {
-            if (Number.isFinite(env.expiresAt) && Date.now() > env.expiresAt) result = { status: 'failed', reason: '跨宿主管理请求已过期，未执行。' }
-            else result = await handleRemoteManagerAction(env)
-          } else result = { status: 'failed', reason: '跨宿主管理请求已过期，未执行。' }
-        } catch (error) { result = fail('DSH 处理跨宿主管理请求失败：' + errorText(error)) }
-        try {
-          if (typeof env.callId === 'string' && String(env.fromId || '').startsWith('claude:')) {
-            await enqueue('claude', { kind: 'manager_result', callId: env.callId, toId: env.fromId, result }, process.env)
-          }
-          await hold.discard()
-        } catch (error) {
-          try { await hold.release() } catch {}
-          logWarn('session-manager: 回传跨宿主管理结果失败 ' + String(env.callId || ''), error)
-        }
+        void processDshMailboxManagerAction(item).catch(error => logWarn('session-manager: 管理信封处理失败', error))
         continue
       }
       if (env && env.kind === 'device_task') {
-        const hold = await claim('dsh', item.path)
-        if (!hold) continue
-        let result
-        try {
-          if (Number.isFinite(env.expiresAt) && Date.now() > env.expiresAt) result = { status: 'failed', reason: '跨设备任务已过期，未执行。' }
-          else if (typeof env.fromId !== 'string' || !env.fromId.startsWith('claude:')) result = { status: 'failed', reason: '跨设备任务缺少有效的发起会话。' }
-          else {
-            const level = await ledger.levelOf(env.fromId)
-            const linked = (await ledger.getLink('wechat'))?.target?.id === env.fromId
-            if (level !== 'contact' && level !== 'manage' && !linked) result = { status: 'failed', reason: '发起会话已没有有效的授权；未执行这个跨设备任务。' }
-            else result = await taskHandler(env.args, { remote: { fromId: env.fromId, fromTitle: env.fromTitle || '', fromCwd: env.fromCwd || '' } })
-          }
-        } catch (error) { result = fail('DSH 处理跨设备任务失败：' + errorText(error)) }
-        try {
-          if (typeof env.callId === 'string' && String(env.fromId || '').startsWith('claude:')) {
-            await enqueue('claude', { kind: 'device_task_result', callId: env.callId, toId: env.fromId, result }, process.env)
-          }
-          await hold.discard()
-        } catch (error) {
-          try { await hold.release() } catch {}
-          logWarn('session-manager: 回传跨设备任务结果失败 ' + String(env.callId || ''), error)
-        }
+        void processDshMailboxDeviceTask(item).catch(error => logWarn('session-manager: 跨设备任务信封处理失败', error))
         continue
       }
       if (!env || (env.kind !== 'request' && env.kind !== 'receipt')) continue
@@ -1426,7 +1447,7 @@ export function apply(ctx) {
               fromSessionId: env.fromId || request.to, fromTitle: request.toTitle || '',
             },
           }
-          await origin.followup(receipt)
+          await origin.steer(receipt)
           forwarded = true
           await ledger.updateRequest(env.requestId, { receiptSentAt: Date.now() })
           await hold.discard()
@@ -3446,7 +3467,8 @@ export function apply(ctx) {
 
   // A paired device sends a finished task's receipt back to the local session
   // that originated it. Long cross-device tasks time out on the synchronous
-  // HTTP path; this is the asynchronous delivery that wakes the origin.
+  // HTTP path; this is the asynchronous delivery that steers the origin at its
+  // next step (or starts a turn when idle).
   async function handleRemoteDeviceReceipt(params, fromDevice) {
     if (!isPlainObject(params) || typeof params.toId !== 'string' || typeof params.text !== 'string') return fail('跨设备回执缺少有效的 toId/text。')
     const toId = params.toId
@@ -3460,7 +3482,7 @@ export function apply(ctx) {
         id: randomUUID(), role: 'user', content: [{ type: 'text', text: params.text }],
         source: { kind: 'user', sessionManager: true, form: 'relay', purpose: 'receipt', requestId, fromSessionId: fromId, fromTitle },
       }
-      try { await origin.followup(message) } catch (error) { return fail('投递跨设备回执失败：' + errorText(error)) }
+      try { await origin.steer(message) } catch (error) { return fail('投递跨设备回执失败：' + errorText(error)) }
       return { status: 'completed', delivered: true }
     }
     if (toId.startsWith('claude:')) {

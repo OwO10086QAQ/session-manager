@@ -436,17 +436,14 @@ function register(on) {
     for (const item of items) {
       const env = item.envelope;
       if (!env || typeof env !== "object") continue;
+      if (env.kind === "request" && (runtimeOf(env.toId) !== "claude" || env.toId !== self)) continue;
       if (env.kind === "receipt" && env.toId !== self) continue;
       if (env.kind !== "request" && env.kind !== "receipt") continue;
       const hold = await claim("claude", item.path);
       if (!hold) continue;
       try {
         if (env.kind === "request") {
-          if (runtimeOf(env.toId) !== "claude") {
-            await hold.discard();
-            continue;
-          }
-          if (env.toId === self) {
+          {
             const submitted = await host.promptSubmit({ text: env.text, asUser: true, wait: false });
             if (submitted?.drop) {
               await ledger.updateRequest(env.requestId, { status: "failed", finishedAt: Date.now(), reason: "\u5BBF\u4E3B\u672A\u4EA4\u4ED8\uFF1A" + String(submitted.drop) }, { ifStatusIn: ["queued", "anchored"] });
@@ -458,20 +455,9 @@ function register(on) {
             if (req && req.expectReply === false) await ledger.updateRequest(req.id, { status: "delivered", finishedAt: Date.now() }, { ifStatusIn: ["queued", "anchored"] });
             else await ledger.updateRequest(env.requestId, { status: "accepted" }, { ifStatusIn: ["queued", "anchored"] });
             await hold.discard();
-          } else {
-            const sent = await host.send({ to: { sessionId: rawIdOf(env.toId) }, text: env.text });
-            if (sent?.isDelivered) {
-              const req = await ledger.getRequest(env.requestId);
-              if (req && req.expectReply === false) await ledger.updateRequest(req.id, { status: "delivered", finishedAt: Date.now() }, { ifStatusIn: ["queued", "anchored"] });
-              else await ledger.updateRequest(env.requestId, { status: "accepted" }, { ifStatusIn: ["queued", "anchored"] });
-              await hold.discard();
-            } else {
-              await ledger.updateRequest(env.requestId, { status: "failed", finishedAt: Date.now(), reason: "\u5BBF\u4E3B\u672A\u4EA4\u4ED8\uFF1A" + String(sent?.reason ?? "\u672A\u77E5\u539F\u56E0") }, { ifStatusIn: ["queued", "anchored"] });
-              await hold.discard();
-            }
           }
         } else {
-          const submitted = host.promptSubmit({ text: env.text });
+          const submitted = host.promptSubmit({ text: env.text, wait: false });
           await submitted;
           await hold.discard();
         }

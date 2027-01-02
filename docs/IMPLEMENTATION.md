@@ -166,6 +166,7 @@
 - 用户反馈测试消息“好像在排队，要不把排队改成插话”。按 DSH `dsh-agent` README：`followup()` 排 next-turn；`steer()` 提交 next-step input 并唤醒。Claude Code `prompt.submit` 类型：`wait` 缺省或 true 是等空闲，`wait:false` 会 “enters the running turn … at next step”。
 - 改法：DSH `deliverRequest` 与 `drainDshMailbox` 的请求投递由 `targetAgent.followup(relay)` 改 `targetAgent.steer(relay)`（2 处）；Claude 插件 `processMailbox` 的 request/self `host.promptSubmit({ text, asUser:true })` 加 `wait:false`。**回执路径（DSH deliverReceiptEntries / drain receipt 与 Claude 的 receipt promptSubmit）保持 followup/默认 wait，没有改。**
 - 边界：Claude→Claude 走官方 `host.send`（`SessionSendArgs` 只有 to/text），没有 wait/steer 参数，仍排队；DSH→Claude 的 self 路径和 DSH→DSH 请求都已是插话。steer 不会强杀正在进行的工具调用，只在下一个 step 合入。
+- **2027-01-02 更新**：回执与 Claude 跨会话也已改为插话；见文末「跨设备/跨会话/微信统一插话」。
 - 测试（Node 62 / Claude 13）：harness agent 加 `steer()` 记 `steered` 并同步进 `followups`；‘唯一标题’用例断言请求 `h.b.steered.length===1`、回执 `h.a.steered.length===0`；Claude 自投递用例断言 `submitted[0].wait === false`。原有测试全部通过。
 
 ### Claude 后台主会话 stop 后请求卡 accepted（2026-12-24 巡检，已修）
@@ -465,3 +466,17 @@
   - 任意非 /flush 的微信入站消息先 await flushPendingPushes() 再继续处理（指令立即处理，普通消息随后投递给会话），因此旧积压一定先于这次入站消息的回复/指令输出。
   - /flush 先补发完成再发送结果回执（回执同样经过串行锁）；flush 进行中再次调用会复用同一个 Promise，不会并发插队。
 - 帮助文本（/help）与设置页待补发提示已同步；/flush 与状态可见性相关字段 pending_push_count / last_push_error 一起工作。
+
+## 2027-01-02：跨设备/跨会话/微信统一插话（根治回执排队）
+
+- 现象：昨夜 Windows「M · Synido W25 Play 固件恢复」→ Mac「M · MIDI键盘固件改造」的消息在 MIDI 会话里都是“排队发送”（等当前 turn 结束才处理），而不是插话。查账本/会话日志确认：Mac MIDI 发给 Windows 的 8 个跨设备任务本身是 steer 请求；Windows 完成后回传的是**回执**（receipt），DSH 本地回执走 `originAgent.followup`（next-turn），所以全部排队。
+- 全量排查后统一修复的路径：
+  1. DSH `deliverReceiptEntries`（本地 DSH origin）`followup → steer`；
+  2. DSH `drainDshMailbox` 本地 receipt `origin.followup → steer`；
+  3. DSH `handleRemoteDeviceReceipt`（跨设备回执）`origin.followup → steer`；Claude origin 的回执经邮箱交给 Claude 插件，插件改为 `promptSubmit({ text, wait:false })`；
+  4. Claude 插件 `processMailbox`：不再由任意 live Claude 会话抢走别人的请求并用 `host.send`（只能排队）代投；改为只领取 `toId === self` 的请求/回执，统一 `promptSubmit({ wait:false })` 插话（请求保留 `asUser:true`）；
+  5. DSH `drainDshMailbox` 不再串行 `await` 慢操作：`manager_action` / `device_task`（要经 fabric 等远端，最长 150s）改为后台独立处理，同轮里的本地请求/回执立即投递（`claim()` 原子 rename 保证不重复）；
+  6. DSH `onSessionEvent` 的微信镜像推送与 turn/end 回执投递改为 fire-and-forget（原来 `await pushDshSessionRelay` / `await isWechatTarget` 会卡住全局事件队列；turn/end 的 `await deliverReceiptEntries` 可能被跨设备 15s RPC 阻塞）。
+- 保留边界：Claude 原生 peer socket（`live:false + occupied_by` 的外部 Claude 桌面会话）没有 wait/steer 参数，仍可能排队；steer 只在下一个 step 合入，不会强杀进行中的工具调用（若当前 step 是长工具调用，合入要等它结束）。
+- 验证：DSH 插件 47 条（新增“慢 `device_task` 不阻塞后续本地请求”的并发用例；超时/停止/合并/跨设备回执断言 `steered`）+ Claude 18 条（请求与回执都 `promptSubmit wait:false`，不再走 `session.send`）全过。
+- Windows 端需更新到本提交并重启 DSH 才会让它的接收方向也使用新逻辑；Mac 端已重载插件。

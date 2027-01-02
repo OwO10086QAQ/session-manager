@@ -349,7 +349,7 @@ test('重名标题返回候选且不发送；唯一标题可送达并只回传�
   assert.equal(out.status, 'completed')
   assert.equal(out.reply, '这是最终答复。')
   assert.equal(h.a.followups.length, 0)
-  assert.equal(h.a.steered.length, 0, '回执仍排队，不走 steer')
+  assert.equal(h.a.steered.length, 0, '同步拿到结果，不再补发回执')
   const req = (await h.ledger.listRequests())[0]
   assert.equal(req.status, 'completed')
   assert.ok(req.receiptSentAt, '同步拿到的结果标记为已交付，不再补回执')
@@ -370,6 +370,7 @@ test('等待超时返回 accepted，结束该轮后自动投递一次可见回�
   await h.completeTurn(h.b, 3, '迟到的答复', relay)
   await until(() => h.a.followups.length === 1, '收到回执')
   const receipt = h.a.followups[0]
+  assert.equal(h.a.steered.length, 1, '异步回执走 steer 插话')
   assert.equal(receipt.source.purpose, 'receipt')
   assert.match(receipt.content[0].text, /迟到的答复/)
   assert.match(receipt.content[0].text, /跨会话回执/)
@@ -417,6 +418,7 @@ test('expect_reply=false 投递即 delivered；管理动作可转授、按来源
   assert.equal(h.b.cancelled, 1)
   assert.equal((await h.ledger.getRequest(pending.request_id)).status, 'stopped')
   await until(() => h.a.followups.length === 1, '停止回执')
+  assert.equal(h.a.steered.length, 1, '停止回执走 steer 插话')
 
   const archived = await h.invoke(h.a, 'session_manage', { action: 'archive', to: 'dsh:b' })
   assert.equal(archived.status, 'completed')
@@ -572,6 +574,7 @@ test('跨宿主：发布 DSH presence，DSH→Claude 请求进 Claude 信箱，C
   await enqueue('dsh', { kind: 'receipt', requestId: toClaude.request_id, fromId: 'claude:cc1', toId: 'dsh:a', text: '【跨会话回执 · 宿主自动投递，不是新的用户请求】\n最终答复：核对完成' }, process.env)
   await until(() => h.a.followups.length === 1, 'DSH 收到 Claude 回执', 4000)
   assert.equal(h.a.followups[0].source.purpose, 'receipt')
+  assert.ok(h.a.steered.some(m => m.source.requestId === toClaude.request_id), 'DSH 信箱里的 Claude 回执走 steer 插话')
   assert.match(h.a.followups[0].content[0].text, /核对完成/)
   assert.equal(h.a.followups[0].source.requestId, toClaude.request_id)
 
@@ -953,6 +956,7 @@ test('回执去重+合并：receiptSentAt 已有跳过，同 origin 多条完成
   await h.fire(h.b, 'assistant/message', { turn: 22, step: 1, message: { role: 'assistant', content: [{ type: 'text', text: '合并回执答复' }] } })
   await h.fire(h.b, 'turn/end', { turn: 22, reason: { kind: 'completed' } })
   await until(() => h.a.followups.length === 1, '合并回执到达')
+  assert.equal(h.a.steered.length, 1, '合并回执走 steer 插话')
   const text = h.a.followups[0].content[0].text
   assert.match(text, /已合并 2 条/)
   assert.ok(text.includes(outs[1].request_id))
@@ -1421,6 +1425,7 @@ test('局域网跨设备：配对后 list/session_task 经加密设备通道路�
   assert.equal(pushed.delivered, true)
   await until(() => h.a.followups.length > beforeReceipt, '本机发起会话收到跨设备回执')
   assert.equal(h.a.followups[beforeReceipt].source.purpose, 'receipt')
+  assert.equal(h.a.steered.at(-1).source.purpose, 'receipt', '跨设备回执走 steer 插话')
   assert.match(h.a.followups[beforeReceipt].content[0].text, /远端长任务完成/)
   // 反向长任务：远端向本机 dsh:b 发任务，本机超时后完成 → 写 reply + 回执回传远端
   const beforeB = h.b.followups.length
@@ -1921,4 +1926,38 @@ test('电脑端同步：Claude transcript 的 human 用户消息与最终回复�
   assert.match(pushes[2], /请汇总报告/)
   assert.match(pushes[3], /【会话回复】/)
   assert.match(pushes[3], /Claude 给跨会话的答复/)
+})
+
+test('drainDshMailbox：慢跨设备任务在后台处理，不阻塞后面本地请求（并发）', async t => {
+  const h = await harness({ waitMs: 60, fabric: true })
+  t.after(() => h.cleanup())
+  await h.ledger.grantByUser('dsh:a', 'manage')
+  await h.ledger.grantByUser('claude:slow', 'contact')
+  await until(() => !!h.tool(h.a, 'session_manage'), '管理工具')
+  await h.invoke(h.a, 'session_manage', { action: 'devices' })
+  const dirB = await mkdtemp(join(tmpdir(), 'dsm-fabric-slow-'))
+  const envB = { ...process.env, DSH_SESSION_MANAGER_LEDGER: join(dirB, 'ledger.json'), DSH_SESSION_MANAGER_FABRIC_PORT: '0', DSH_SESSION_MANAGER_FABRIC_DISCOVERY_PORT: '0', DSH_SESSION_MANAGER_DEVICE_NAME: '慢设备' }
+  delete envB.DSH_SESSION_MANAGER_DISABLE_FABRIC
+  let slowStarted = false, slowFinished = false
+  const fb = await createFabric({ env: envB, handlers: {
+    task: async () => { slowStarted = true; await sleep(2500); slowFinished = true; return { status: 'completed', reply: 'slow done', to: 'dsh:x' } },
+    manage: async () => ({ status: 'completed' }), file_offer: async () => ({ status: 'failed' }), receipt: async () => ({ status: 'completed', delivered: true }),
+  } })
+  await fb.start()
+  t.after(async () => { await fb.stop(); await rm(dirB, { recursive: true, force: true }) })
+  const code = fb.createPairingCode().code
+  const paired = await h.invoke(h.a, 'session_manage', { action: 'pair', code, address: '127.0.0.1:' + fb.port })
+  assert.equal(paired.status, 'completed')
+  // 一个会等待 2.5 秒的 device_task 信封（Claude 发起、要经本机 DSH 转发到对端）
+  await enqueue('dsh', { kind: 'device_task', callId: 'dvt-slow', fromId: 'claude:slow', fromTitle: '慢发起方', args: { to: 'dsh:x', message: '慢任务', device: fb.deviceId }, createdAt: Date.now(), expiresAt: Date.now() + 60000 }, process.env)
+  await until(() => slowStarted, '慢任务已交给对端', 4000)
+  // 后面再入队的普通请求必须马上被投递，不能等慢任务结束
+  const reqId = 'req-after-slow'
+  await h.ledger.createRequest({ id: reqId, from: 'claude:slow', fromTitle: '慢发起方', to: 'dsh:b', toTitle: '乙目标', expectReply: false })
+  await enqueue('dsh', { kind: 'request', requestId: reqId, fromId: 'claude:slow', toId: 'dsh:b', text: '【跨会话请求】后面这条不该排队' }, process.env)
+  const t0 = Date.now()
+  await until(() => h.b.steered.some(m => m.source.requestId === reqId), '后续本地请求未等慢任务就送达', 1500)
+  assert.equal(slowFinished, false, '慢任务仍在运行，但本地请求已插话送达')
+  assert.ok(Date.now() - t0 < 1500)
+  await until(() => slowFinished, '慢任务最终结束', 5000)
 })

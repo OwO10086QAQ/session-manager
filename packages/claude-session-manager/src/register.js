@@ -395,20 +395,23 @@ export function register(on) {
     for (const item of items) {
       const env = item.envelope
       if (!env || typeof env !== 'object') continue
+      // Only the addressed session handles its mail: it can use promptSubmit
+      // with wait:false (steering/insertion) on itself. Delivery from another
+      // host went through session.send, which always queues behind the turn.
+      if (env.kind === 'request' && (runtimeOf(env.toId) !== 'claude' || env.toId !== self)) continue
       if (env.kind === 'receipt' && env.toId !== self) continue
       if (env.kind !== 'request' && env.kind !== 'receipt') continue
       const hold = await claim('claude', item.path)
       if (!hold) continue
       try {
         if (env.kind === 'request') {
-          if (runtimeOf(env.toId) !== 'claude') { await hold.discard(); continue }
-          if (env.toId === self) {
+          {
             // session.send only reaches another live peer; a -p session is not
             // a peer of itself. Use the official background prompt route for
             // mail addressed to this session. It resolves once the new turn
             // starts, so register the request before any later turn.complete.
             // wait:false = steering input: enter the running turn at its next
-            // step instead of waiting for a new turn. Receipts stay queued.
+            // step instead of waiting for a new turn.
             const submitted = await host.promptSubmit({ text: env.text, asUser: true, wait: false })
             if (submitted?.drop) {
               await ledger.updateRequest(env.requestId, { status: 'failed', finishedAt: Date.now(), reason: '宿主未交付：' + String(submitted.drop) }, { ifStatusIn: ['queued', 'anchored'] })
@@ -420,24 +423,13 @@ export function register(on) {
             if (req && req.expectReply === false) await ledger.updateRequest(req.id, { status: 'delivered', finishedAt: Date.now() }, { ifStatusIn: ['queued', 'anchored'] })
             else await ledger.updateRequest(env.requestId, { status: 'accepted' }, { ifStatusIn: ['queued', 'anchored'] })
             await hold.discard()
-          } else {
-            // Other live Claude hosts use the official programmatic send. The
-            // receiving session's session.receive hook tracks the turn.
-            const sent = await host.send({ to: { sessionId: rawIdOf(env.toId) }, text: env.text })
-            if (sent?.isDelivered) {
-              const req = await ledger.getRequest(env.requestId)
-              if (req && req.expectReply === false) await ledger.updateRequest(req.id, { status: 'delivered', finishedAt: Date.now() }, { ifStatusIn: ['queued', 'anchored'] })
-              else await ledger.updateRequest(env.requestId, { status: 'accepted' }, { ifStatusIn: ['queued', 'anchored'] })
-              await hold.discard()
-            } else {
-              await ledger.updateRequest(env.requestId, { status: 'failed', finishedAt: Date.now(), reason: '宿主未交付：' + String(sent?.reason ?? '未知原因') }, { ifStatusIn: ['queued', 'anchored'] })
-              await hold.discard()
-            }
           }
         } else {
           // Only the origin session may make its own transcript continue. Other
           // live Claude sessions leave this envelope for that session's timer.
-          const submitted = host.promptSubmit({ text: env.text })
+          // wait:false = steering input: the receipt enters the running turn
+          // at its next step instead of waiting for the turn to end.
+          const submitted = host.promptSubmit({ text: env.text, wait: false })
           await submitted
           await hold.discard()
         }

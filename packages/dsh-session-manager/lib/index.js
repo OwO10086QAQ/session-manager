@@ -3039,7 +3039,7 @@ function apply(ctx) {
             }
           };
           try {
-            await originAgent.followup(message);
+            await originAgent.steer(message);
             sent = true;
           } catch (error) {
             logWarn("session-manager: \u65E0\u6CD5\u6295\u9012\u56DE\u6267 " + ids.join(","), error);
@@ -3262,15 +3262,15 @@ function apply(ctx) {
           }
         }
         if (source.purpose === "wechat") return;
-        await pushDshSessionRelay(sid, key, event, source, turn2);
+        void pushDshSessionRelay(sid, key, event, source, turn2);
         return;
       }
       if (managerMsg && source.purpose === "receipt") {
-        await pushDshSessionRelay(sid, key, event, source, turn2);
+        void pushDshSessionRelay(sid, key, event, source, turn2);
         return;
       }
       if (!managerMsg && (source?.kind === "user" || source?.kind === "human")) {
-        await pushDshDesktopUser(sid, key, event, turn2);
+        void pushDshDesktopUser(sid, key, event, turn2);
         return;
       }
       return;
@@ -3305,9 +3305,15 @@ function apply(ctx) {
       turnPushKinds.delete(tk);
       wechatTurnKeys.delete(tk);
     }
-    if (!wechatThisTurn && status === "completed" && reply && await isWechatTarget(key)) {
+    if (!wechatThisTurn && status === "completed" && reply) {
       const label = turnKind === "desktop" ? "\u7535\u8111\u7AEF\u56DE\u590D" : "\u4F1A\u8BDD\u56DE\u590D";
-      void pushWechatText("\u3010" + label + "\u3011\n" + clipPushText(reply, 6e3));
+      void (async () => {
+        try {
+          if (await isWechatTarget(key)) await pushWechatText("\u3010" + label + "\u3011\n" + clipPushText(reply, 6e3));
+        } catch (error) {
+          logWarn("session-manager: \u63A8\u9001\u4F1A\u8BDD\u56DE\u590D\u5931\u8D25", error);
+        }
+      })();
     }
     const pendingReceipts = [];
     for (const request of requests) {
@@ -3323,7 +3329,7 @@ function apply(ctx) {
         pendingReceipts.push({ request: updated.request || request, status, reply, reason: summary });
       }
     }
-    if (pendingReceipts.length) await deliverReceiptEntries(pendingReceipts);
+    if (pendingReceipts.length) void deliverReceiptEntries(pendingReceipts).catch((error) => logWarn("session-manager: \u6295\u9012\u56DE\u6267\u5931\u8D25", error));
     currentTurns.delete(sid);
     for (const mapKey of [...lastText.keys()]) {
       if (mapKey.startsWith(sid + "\0") && mapKey.endsWith("\0" + String(turn))) lastText.delete(mapKey);
@@ -3636,6 +3642,62 @@ function apply(ctx) {
       fromTitle: fromTitle || "Claude \u4E3B\u4F1A\u8BDD"
     } });
   }
+  async function processDshMailboxManagerAction(item) {
+    const env = item.envelope;
+    const hold = await claim("dsh", item.path);
+    if (!hold) return;
+    let result;
+    try {
+      if (!Number.isFinite(env.expiresAt) || Date.now() <= env.expiresAt) {
+        if (Number.isFinite(env.expiresAt) && Date.now() > env.expiresAt) result = { status: "failed", reason: "\u8DE8\u5BBF\u4E3B\u7BA1\u7406\u8BF7\u6C42\u5DF2\u8FC7\u671F\uFF0C\u672A\u6267\u884C\u3002" };
+        else result = await handleRemoteManagerAction(env);
+      } else result = { status: "failed", reason: "\u8DE8\u5BBF\u4E3B\u7BA1\u7406\u8BF7\u6C42\u5DF2\u8FC7\u671F\uFF0C\u672A\u6267\u884C\u3002" };
+    } catch (error) {
+      result = fail("DSH \u5904\u7406\u8DE8\u5BBF\u4E3B\u7BA1\u7406\u8BF7\u6C42\u5931\u8D25\uFF1A" + errorText(error));
+    }
+    try {
+      if (typeof env.callId === "string" && String(env.fromId || "").startsWith("claude:")) {
+        await enqueue("claude", { kind: "manager_result", callId: env.callId, toId: env.fromId, result }, process.env);
+      }
+      await hold.discard();
+    } catch (error) {
+      try {
+        await hold.release();
+      } catch {
+      }
+      logWarn("session-manager: \u56DE\u4F20\u8DE8\u5BBF\u4E3B\u7BA1\u7406\u7ED3\u679C\u5931\u8D25 " + String(env.callId || ""), error);
+    }
+  }
+  async function processDshMailboxDeviceTask(item) {
+    const env = item.envelope;
+    const hold = await claim("dsh", item.path);
+    if (!hold) return;
+    let result;
+    try {
+      if (Number.isFinite(env.expiresAt) && Date.now() > env.expiresAt) result = { status: "failed", reason: "\u8DE8\u8BBE\u5907\u4EFB\u52A1\u5DF2\u8FC7\u671F\uFF0C\u672A\u6267\u884C\u3002" };
+      else if (typeof env.fromId !== "string" || !env.fromId.startsWith("claude:")) result = { status: "failed", reason: "\u8DE8\u8BBE\u5907\u4EFB\u52A1\u7F3A\u5C11\u6709\u6548\u7684\u53D1\u8D77\u4F1A\u8BDD\u3002" };
+      else {
+        const level = await ledger.levelOf(env.fromId);
+        const linked = (await ledger.getLink("wechat"))?.target?.id === env.fromId;
+        if (level !== "contact" && level !== "manage" && !linked) result = { status: "failed", reason: "\u53D1\u8D77\u4F1A\u8BDD\u5DF2\u6CA1\u6709\u6709\u6548\u7684\u6388\u6743\uFF1B\u672A\u6267\u884C\u8FD9\u4E2A\u8DE8\u8BBE\u5907\u4EFB\u52A1\u3002" };
+        else result = await taskHandler(env.args, { remote: { fromId: env.fromId, fromTitle: env.fromTitle || "", fromCwd: env.fromCwd || "" } });
+      }
+    } catch (error) {
+      result = fail("DSH \u5904\u7406\u8DE8\u8BBE\u5907\u4EFB\u52A1\u5931\u8D25\uFF1A" + errorText(error));
+    }
+    try {
+      if (typeof env.callId === "string" && String(env.fromId || "").startsWith("claude:")) {
+        await enqueue("claude", { kind: "device_task_result", callId: env.callId, toId: env.fromId, result }, process.env);
+      }
+      await hold.discard();
+    } catch (error) {
+      try {
+        await hold.release();
+      } catch {
+      }
+      logWarn("session-manager: \u56DE\u4F20\u8DE8\u8BBE\u5907\u4EFB\u52A1\u7ED3\u679C\u5931\u8D25 " + String(env.callId || ""), error);
+    }
+  }
   async function drainDshMailbox() {
     let items;
     try {
@@ -3646,59 +3708,11 @@ function apply(ctx) {
     for (const item of items) {
       const env = item.envelope;
       if (env && env.kind === "manager_action") {
-        const hold2 = await claim("dsh", item.path);
-        if (!hold2) continue;
-        let result;
-        try {
-          if (!Number.isFinite(env.expiresAt) || Date.now() <= env.expiresAt) {
-            if (Number.isFinite(env.expiresAt) && Date.now() > env.expiresAt) result = { status: "failed", reason: "\u8DE8\u5BBF\u4E3B\u7BA1\u7406\u8BF7\u6C42\u5DF2\u8FC7\u671F\uFF0C\u672A\u6267\u884C\u3002" };
-            else result = await handleRemoteManagerAction(env);
-          } else result = { status: "failed", reason: "\u8DE8\u5BBF\u4E3B\u7BA1\u7406\u8BF7\u6C42\u5DF2\u8FC7\u671F\uFF0C\u672A\u6267\u884C\u3002" };
-        } catch (error) {
-          result = fail("DSH \u5904\u7406\u8DE8\u5BBF\u4E3B\u7BA1\u7406\u8BF7\u6C42\u5931\u8D25\uFF1A" + errorText(error));
-        }
-        try {
-          if (typeof env.callId === "string" && String(env.fromId || "").startsWith("claude:")) {
-            await enqueue("claude", { kind: "manager_result", callId: env.callId, toId: env.fromId, result }, process.env);
-          }
-          await hold2.discard();
-        } catch (error) {
-          try {
-            await hold2.release();
-          } catch {
-          }
-          logWarn("session-manager: \u56DE\u4F20\u8DE8\u5BBF\u4E3B\u7BA1\u7406\u7ED3\u679C\u5931\u8D25 " + String(env.callId || ""), error);
-        }
+        void processDshMailboxManagerAction(item).catch((error) => logWarn("session-manager: \u7BA1\u7406\u4FE1\u5C01\u5904\u7406\u5931\u8D25", error));
         continue;
       }
       if (env && env.kind === "device_task") {
-        const hold2 = await claim("dsh", item.path);
-        if (!hold2) continue;
-        let result;
-        try {
-          if (Number.isFinite(env.expiresAt) && Date.now() > env.expiresAt) result = { status: "failed", reason: "\u8DE8\u8BBE\u5907\u4EFB\u52A1\u5DF2\u8FC7\u671F\uFF0C\u672A\u6267\u884C\u3002" };
-          else if (typeof env.fromId !== "string" || !env.fromId.startsWith("claude:")) result = { status: "failed", reason: "\u8DE8\u8BBE\u5907\u4EFB\u52A1\u7F3A\u5C11\u6709\u6548\u7684\u53D1\u8D77\u4F1A\u8BDD\u3002" };
-          else {
-            const level = await ledger.levelOf(env.fromId);
-            const linked = (await ledger.getLink("wechat"))?.target?.id === env.fromId;
-            if (level !== "contact" && level !== "manage" && !linked) result = { status: "failed", reason: "\u53D1\u8D77\u4F1A\u8BDD\u5DF2\u6CA1\u6709\u6709\u6548\u7684\u6388\u6743\uFF1B\u672A\u6267\u884C\u8FD9\u4E2A\u8DE8\u8BBE\u5907\u4EFB\u52A1\u3002" };
-            else result = await taskHandler(env.args, { remote: { fromId: env.fromId, fromTitle: env.fromTitle || "", fromCwd: env.fromCwd || "" } });
-          }
-        } catch (error) {
-          result = fail("DSH \u5904\u7406\u8DE8\u8BBE\u5907\u4EFB\u52A1\u5931\u8D25\uFF1A" + errorText(error));
-        }
-        try {
-          if (typeof env.callId === "string" && String(env.fromId || "").startsWith("claude:")) {
-            await enqueue("claude", { kind: "device_task_result", callId: env.callId, toId: env.fromId, result }, process.env);
-          }
-          await hold2.discard();
-        } catch (error) {
-          try {
-            await hold2.release();
-          } catch {
-          }
-          logWarn("session-manager: \u56DE\u4F20\u8DE8\u8BBE\u5907\u4EFB\u52A1\u7ED3\u679C\u5931\u8D25 " + String(env.callId || ""), error);
-        }
+        void processDshMailboxDeviceTask(item).catch((error) => logWarn("session-manager: \u8DE8\u8BBE\u5907\u4EFB\u52A1\u4FE1\u5C01\u5904\u7406\u5931\u8D25", error));
         continue;
       }
       if (!env || env.kind !== "request" && env.kind !== "receipt") continue;
@@ -3770,7 +3784,7 @@ function apply(ctx) {
               fromTitle: request.toTitle || ""
             }
           };
-          await origin.followup(receipt);
+          await origin.steer(receipt);
           forwarded = true;
           await ledger.updateRequest(env.requestId, { receiptSentAt: Date.now() });
           await hold.discard();
@@ -6013,7 +6027,7 @@ function apply(ctx) {
         source: { kind: "user", sessionManager: true, form: "relay", purpose: "receipt", requestId, fromSessionId: fromId, fromTitle }
       };
       try {
-        await origin.followup(message);
+        await origin.steer(message);
       } catch (error) {
         return fail("\u6295\u9012\u8DE8\u8BBE\u5907\u56DE\u6267\u5931\u8D25\uFF1A" + errorText(error));
       }
