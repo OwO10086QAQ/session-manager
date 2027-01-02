@@ -20,6 +20,36 @@ DSH、Claude 与微信直连插件共用 `~/.dsh/session-manager/ledger.json`（
 
 > DSH 兼容/升级步骤与用到的 API 清单见 [docs/DSH_COMPAT.md](docs/DSH_COMPAT.md)。
 
+## 安装（按需，不用拆仓库）
+
+本仓库是 monorepo；DSH 插件市场支持直接指向子目录，三个 DSH 插件各自成条目，**按需安装即可，不需要整仓下载，也不用拆仓库**。`packages/core` 是内部共享库，会打进各插件的发布 bundle，不用单独安装。
+
+| 组件 | 是否必装 | 说明 |
+|---|---|---|
+| `packages/dsh-session-manager` | 核心（跨会话功能必装） | `session_task` / `session_manage` / `session_workspaces`：跨会话任务、按会话授权、回执、会话管理与局域网配对；用 Claude Code 互通时另装 Claude Code 侧插件 |
+| `packages/dsh-wechat-link` | 可选（依赖核心） | 扫码直连微信、收发消息/附件、`/flush` 补发、会话切换；没装/没启用就不出现微信入口 |
+| `packages/dsh-team-autonomy` | 可选（独立） | 给根主 Agent `team_mode` 工具，按需开关官方 Team 模式 |
+| `packages/claude-session-manager` | 可选（Claude Code 侧） | **不是 DSH 插件**（没有 `dsh.bundle`），由 Claude Code 加载；只给 DSH↔Claude Code 互通时需要，普通 DSH 或只用微信不需要 |
+
+**DSH 安装**（三选一；命令行示例中的 `<COMMIT_SHA>` 替换为当前提交或市场锁定的提交）：
+
+1. 在插件市场（dsh-market / awesome-dsh-plugin）搜对应插件名，一键安装对应条目；市场会从 monorepo 子目录安装。
+2. 命令行从 GitHub 子目录安装：
+
+```sh
+dsh plugin --profile web add "git+https://github.com/OwO10086QAQ/session-manager.git#<COMMIT_SHA>&path:/packages/dsh-session-manager"
+# 可选微信（先装核心）
+dsh plugin --profile web add "git+https://github.com/OwO10086QAQ/session-manager.git#<COMMIT_SHA>&path:/packages/dsh-wechat-link"
+# 可选 Team 开关
+dsh plugin --profile web add "git+https://github.com/OwO10086QAQ/session-manager.git#<COMMIT_SHA>&path:/packages/dsh-team-autonomy"
+```
+
+3. 或者 clone 仓库后按本地目录安装：`dsh plugin --profile web add /你的路径/session-manager/packages/dsh-session-manager`（其余子包同理）。
+
+只想用核心就只装 `dsh-session-manager`；其余都可以后补，或在 DSH 插件页禁用/卸载。仓库里的 `lib/`、`hooks/`、`helper-dist/` 构建产物已提交，从仓库直接安装不需要再跑构建脚本。
+
+**Claude Code 配套安装（可选）**：在仓库 clone 目录执行 `claude plugin marketplace add "$PWD"`，再 `claude plugin install session-manager@session-manager-local --scope user`；Claude Desktop 的 Code 会话还需注册 MCP（见下面「Claude Code 用户级安装」）。只装 DSH 插件不会把任何东西装进 Claude Code。
+
 ## 微信直连（2026-12-27，v1）
 
 设置 → 微信 → 扫描二维码连接。只用微信，不经过 dsh-im，也不需要先选会话。
@@ -112,7 +142,7 @@ node packages/dsh-session-manager/lib/access-cli.js revoke dsh:<sessionId>
 cd "/Volumes/1T/AI 空间/session-manager"
 npm install
 npm run build          # 生成 DSH 的 lib、Claude 的 hooks 和 DSH 浏览器 bundle
-npm run test:all       # Node 94 条 + Claude mods 18 条
+npm run test:all       # Node 97 条 + Claude mods 18 条
 node packages/claude-session-manager/scripts/install-short-command.js   # 给当前用户安装 `/sess` 快捷命令
 npm run test:claude    # 需要 PATH 中有支持 mods 的 claude 2.1.287+
 claude plugin validate packages/claude-session-manager
